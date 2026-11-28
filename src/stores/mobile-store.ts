@@ -121,6 +121,32 @@ export interface SpeechSession {
   language: string | null;
 }
 
+/** The recording being played back right now, app-wide (recordings PRD,
+ *  phase 3).
+ *
+ *  Like `SpeechSession`, it belongs to the app rather than to a screen: it
+ *  starts from a row in `Recordings/`, from an audio file, or from the
+ *  transcript open in the Reader, and all of them render this one session.
+ *  A mirror of the native player, which is the truth — not persisted, since
+ *  the player does not survive a relaunch. */
+export interface AudioSession {
+  /** The audio FILE: what the native player opened, and the key a position
+   *  is remembered under. */
+  relPath: string;
+  /** The row that started it — a recording's folder, or the audio file
+   *  itself — so the list knows which row wears the ring. */
+  rowRelPath: string;
+  title: string;
+  /** `loading`: opening the file. `downloading`: fetching it from iCloud
+   *  first. `ready`: there is something to play, pause and scrub. */
+  status: "loading" | "downloading" | "ready";
+  playing: boolean;
+  positionSecs: number;
+  /** 0 until the file has been opened. */
+  durationSecs: number;
+  rate: number;
+}
+
 const RECENT_CAP = 20;
 /**
  * How many documents deep the link trail can go before the oldest is dropped.
@@ -383,6 +409,26 @@ interface MobileStore {
    *  speed is a preference, not a property of one article. */
   speechRate: number;
   setSpeechRate: (rate: number) => void;
+
+  /** The one recording being played back, or null. Written by
+   *  `audio-controller`. */
+  audio: AudioSession | null;
+  setAudio: (patch: Partial<AudioSession> | null) => void;
+  /** Where each recording was left, in SECONDS, keyed by the audio file.
+   *
+   *  Persisted on this device, like `speechPositions`, and for the same
+   *  reason: an hour-long meeting is not listened to in one sitting. Kept
+   *  OUT of the synced library on purpose — the shared reading-progress
+   *  sidecar is keyed by file name, feeds the Inbox's unread weight and is
+   *  rewritten for every device on each change, none of which a playhead
+   *  that moves every second should be doing to iCloud. */
+  audioPositions: Record<string, number>;
+  rememberAudioPosition: (relPath: string, secs: number) => void;
+  /** The playback speed the user settled on. Persisted: a preference, not a
+   *  property of one recording — and separate from `speechRate`, because a
+   *  synthesiser at 1.5× and a meeting at 1.5× are not the same choice. */
+  audioRate: number;
+  setAudioRate: (rate: number) => void;
 
   /** How far through each document the reader has scrolled, 0…1 (#836).
    *  Persisted: it is what turns a file list into a read-later list —
@@ -657,6 +703,9 @@ export const useMobileStore = create<MobileStore>()(
       speechVoices: {},
       speech: null,
       speechRate: 1.0,
+      audio: null,
+      audioPositions: {},
+      audioRate: 1.0,
       readingProgress: {},
       readingResets: {},
       inboxOpened: {},
@@ -1032,6 +1081,44 @@ export const useMobileStore = create<MobileStore>()(
           return { speech: { ...s.speech, ...patch } };
         }),
 
+      setAudioRate: (rate) => set((s) => ({ audioRate: rate, audio: s.audio ? { ...s.audio, rate } : s.audio })),
+
+      setAudio: (patch) =>
+        set((s) => {
+          if (patch === null) return { audio: null };
+          if (!s.audio) {
+            // Same rule as `setSpeech`: a fresh session names its file, and a
+            // stray patch with no session to land on is dropped.
+            if (!patch.relPath) return {};
+            return {
+              audio: {
+                relPath: patch.relPath,
+                rowRelPath: patch.rowRelPath ?? patch.relPath,
+                title: patch.title ?? "",
+                status: patch.status ?? "loading",
+                playing: patch.playing ?? false,
+                positionSecs: patch.positionSecs ?? 0,
+                durationSecs: patch.durationSecs ?? 0,
+                rate: patch.rate ?? 1.0,
+              },
+            };
+          }
+          return { audio: { ...s.audio, ...patch } };
+        }),
+
+      rememberAudioPosition: (relPath, secs) =>
+        set((s) => {
+          const next = { ...s.audioPositions, [relPath]: secs };
+          // Capped like `speechPositions`, and for the same reason.
+          const keys = Object.keys(next);
+          if (keys.length > MAX_SPEECH_POSITIONS) {
+            for (const stale of keys.slice(0, keys.length - MAX_SPEECH_POSITIONS)) {
+              delete next[stale];
+            }
+          }
+          return { audioPositions: next };
+        }),
+
       rememberSpeechPosition: (relPath, index) =>
         set((s) => {
           const next = { ...s.speechPositions, [relPath]: index };
@@ -1108,6 +1195,7 @@ export const useMobileStore = create<MobileStore>()(
             openDoc: s.openDoc && under(s.openDoc.relPath) ? moveRef(s.openDoc) : s.openDoc,
             docStack: s.docStack.map((d) => (under(d.relPath) ? moveRef(d) : d)),
             speechPositions: swapKeys(s.speechPositions),
+            audioPositions: swapKeys(s.audioPositions),
             readingResets: swapKeys(s.readingResets),
             speech: s.speech && under(s.speech.relPath) ? { ...s.speech, relPath: swap(s.speech.relPath) } : s.speech,
             readingProgress: swapKeys(s.readingProgress),
@@ -1179,6 +1267,7 @@ export const useMobileStore = create<MobileStore>()(
           readingProgress: dropKeys(s.readingProgress),
           inboxOpened: dropKeys(s.inboxOpened),
           speechPositions: dropKeys(s.speechPositions),
+          audioPositions: dropKeys(s.audioPositions),
           readingResets: dropKeys(s.readingResets),
           recentlyRead: s.recentlyRead.filter((p) => !under(p)),
           docStack: s.docStack.filter((d) => !under(d.relPath)),
@@ -1232,6 +1321,8 @@ export const useMobileStore = create<MobileStore>()(
           scrollOffsets: {},
           speechPositions: {},
           speechVoices: {},
+          audio: null,
+          audioPositions: {},
           readingProgress: {},
         inboxOpened: {},
           readingResets: {},
@@ -1266,6 +1357,8 @@ export const useMobileStore = create<MobileStore>()(
         speechPositions: s.speechPositions,
         speechVoices: s.speechVoices,
         speechRate: s.speechRate,
+        audioPositions: s.audioPositions,
+        audioRate: s.audioRate,
         readingProgress: s.readingProgress,
         inboxOpened: s.inboxOpened,
         readingResets: s.readingResets,

@@ -26,9 +26,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use crate::{
     build_article_html_document, build_article_note, build_capture_note,
     build_card_html_document, build_video_note, extract_page_card,
-    build_x_article_note, build_x_note, document_fallback_name, enrich_x_article,
-    article_card_meta, extract_article, extract_meta_title,
-    filename_from_content_disposition, is_x_chrome_title, linked_document_for_content_type,
+    build_x_article_note, build_x_note, build_x_preview_html_document, document_fallback_name,
+    article_card_meta, extract_article, extract_meta_title, extract_x_article, x_title,
+    filename_from_content_disposition, is_x_chrome_title_of, linked_document_for_content_type,
     meaningful_title, oembed_url, parse_oembed, parse_x_post, timestamps, viewer_document_url,
     x_syndication_url, Article, CaptureInput, XPost,
 };
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn notesage_capture_card_html_contents(
 // ---------------------------------------------------------------------------
 // X posts
 //
-// Four exports, mirroring the video trio's shape: one that names an endpoint
+// Mirroring the video trio's shape: one export that names an endpoint
 // for the caller to fetch, and builders that take the returned JSON.
 //
 // The syndication JSON is METADATA, never the capture. Read the module note
@@ -370,12 +370,8 @@ pub unsafe extern "C" fn notesage_capture_x_rel_path(
     catch_unwind(AssertUnwindSafe(|| {
         let mut input = input_from(url, title, std::ptr::null(), std::ptr::null());
         let post = x_post_from(x_json);
-        if input.title.as_deref().map(is_x_chrome_title).unwrap_or(false) {
-            input.title = None;
-        }
-        if meaningful_title(input.title.as_deref()).is_none() {
-            input.title = post.article_title.clone();
-        }
+        // Chrome never names the file; `x_title` says what does instead.
+        input.title = x_title(input.title.as_deref(), &post);
         let (now, _stamp) = timestamps();
         into_c_string(build_capture_note(&input, &now).rel_path)
     }))
@@ -387,8 +383,10 @@ pub unsafe extern "C" fn notesage_capture_x_rel_path(
 /// handle / posted-at that only syndication knows.
 ///
 /// Falls back to the metadata-only note when extraction declines — a post with
-/// no article to extract still deserves a note. Returns NULL only on panic, so
-/// unlike the plain article export this one always yields something.
+/// no article to extract still deserves a note — and when the extraction is
+/// not the Article syndication describes (X's login wall; see
+/// `extract_x_article`). Returns NULL only on panic, so unlike the plain
+/// article export this one always yields something.
 ///
 /// # Safety
 /// All pointers must be NUL-terminated C strings or NULL, valid for the call.
@@ -421,9 +419,17 @@ pub unsafe extern "C" fn notesage_capture_x_contents(
 /// Contents of an X capture as a self-contained HTML document, with the same
 /// enrichment as the markdown path.
 ///
-/// Returns NULL when extraction declines — an HTML document with no article in
-/// it is not worth writing, and the caller falls back to the markdown note
-/// (which still has the metadata) or the link note.
+/// When there is no article to be had — `html` is NULL, extraction declines,
+/// or what it extracted is not the Article syndication describes — an X
+/// ARTICLE still yields a document: its preview, with the title, author, date
+/// and cover, saying plainly that the full text is on X. That is the HTML
+/// format's counterpart of the markdown preview note.
+///
+/// Returns NULL for anything else without an article (a plain post, or no
+/// metadata): the caller falls back to the markdown note, which still has the
+/// metadata, or the link note. Callers that are still willing to try another
+/// source must ask `notesage_capture_x_has_article` first — this export no
+/// longer declines just because the article is missing.
 ///
 /// # Safety
 /// All pointers must be NUL-terminated C strings or NULL, valid for the call.
@@ -439,14 +445,53 @@ pub unsafe extern "C" fn notesage_capture_x_html_contents(
         let post = x_post_from(x_json);
         let article = match x_article_from(html, &input.url, &post) {
             Some(a) => a,
-            None => return std::ptr::null_mut(),
+            None => {
+                return match build_x_preview_html_document(&input, &post) {
+                    Some(doc) => into_c_string(doc),
+                    None => std::ptr::null_mut(),
+                }
+            }
         };
         let title = meaningful_title(input.title.as_deref())
-            .filter(|t| !is_x_chrome_title(t))
+            .filter(|t| !is_x_chrome_title_of(t, &post))
             .or_else(|| article.title.clone());
         into_c_string(build_article_html_document(&article, title.as_deref(), &input.url))
     }))
     .unwrap_or(std::ptr::null_mut())
+}
+
+/// Does `html` hold this X post's ARTICLE — a genuine extraction that is also
+/// the Article syndication describes?
+///
+/// Returns 1 when it does, 0 otherwise (including NULL `html`). This is the
+/// gate for the "try harder" attempts in both share extensions: the X content
+/// builders are built never to fail, so they cannot say whether they wrote the
+/// article or a fallback, and the chain needs to know in order to move on to
+/// the rendered DOM.
+///
+/// It replaces a gate that asked `notesage_capture_article_contents`, the
+/// GENERIC extractor, which has no idea what the post is supposed to say. X's
+/// logged-out login wall passed it, so the chain stopped at the first source
+/// and saved the wall. Asking here keeps the decision — extraction AND the
+/// preview check — in the crate, in the one function the builders use.
+///
+/// `x_json` may be NULL: with no metadata there is nothing to check against,
+/// and this is exactly the generic extraction.
+///
+/// # Safety
+/// All pointers must be NUL-terminated C strings or NULL, valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn notesage_capture_x_has_article(
+    url: *const c_char,
+    html: *const c_char,
+    x_json: *const c_char,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let url = opt_str(url).unwrap_or_default();
+        let post = x_post_from(x_json);
+        u8::from(x_article_from(html, &url, &post).is_some())
+    }))
+    .unwrap_or(0)
 }
 
 /// Is this syndication payload a long-form X ARTICLE, rather than a plain post?
@@ -477,13 +522,12 @@ unsafe fn x_post_from(x_json: *const c_char) -> XPost {
     opt_str(x_json).map(|j| parse_x_post(&j)).unwrap_or_default()
 }
 
-/// Extract and enrich in one step — the two always travel together, and doing
-/// them separately at each call site is how one path ends up un-enriched.
+/// Extract, check against the preview and enrich in one step — the three
+/// always travel together, and doing them separately at each call site is how
+/// one path ends up un-enriched (or, worse, unchecked).
 unsafe fn x_article_from(html: *const c_char, url: &str, post: &XPost) -> Option<Article> {
     let html = opt_str(html)?;
-    let mut article = extract_article(&html, url)?;
-    enrich_x_article(&mut article, post);
-    Some(article)
+    extract_x_article(&html, url, post)
 }
 
 /// Free a string returned by this module. Passing NULL is a no-op.
@@ -737,12 +781,21 @@ mod x_ffi_tests {
         .unwrap()
     }
 
-    /// Enough prose to clear the extractor's 400-character floor.
+    /// Enough prose to clear the extractor's 400-character floor — and it
+    /// OPENS the way syndication says the Article opens, as the real page
+    /// does. An extraction that does not is refused (`extract_x_article`).
     fn article_html() -> CString {
         let body = "This is the real body of the article, server-rendered on the status page. "
             .repeat(12);
-        CString::new(format!("<html><body><article><h1>Ignored</h1><p>{body}</p></article></body></html>"))
-            .unwrap()
+        CString::new(format!(
+            "<html><body><article><h1>Ignored</h1>\
+<p>The opening lines of the piece. {body}</p></article></body></html>"
+        ))
+        .unwrap()
+    }
+
+    fn c(s: &str) -> CString {
+        CString::new(s).unwrap()
     }
 
     unsafe fn take(ptr: *mut c_char) -> Option<String> {
@@ -861,19 +914,209 @@ mod x_ffi_tests {
     }
 
     #[test]
-    fn the_html_format_declines_when_there_is_no_article() {
-        // Unlike the markdown path, an HTML document with no article in it is
-        // not worth writing — NULL tells Swift to try the next fallback.
+    fn the_html_format_declines_for_a_plain_post_with_no_article() {
+        // A plain post has nothing long-form to stand in for, so there is no
+        // document worth writing — NULL tells Swift to write the markdown
+        // metadata note instead.
         unsafe {
             let url = CString::new(URL).unwrap();
-            let json = syndication_json();
+            let json = c(r#"{"text":"a short post","user":{"name":"Rania","screen_name":"rvaniaaaa"}}"#);
             let ptr = notesage_capture_x_html_contents(
                 url.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 json.as_ptr(),
             );
-            assert!(ptr.is_null(), "should decline with no html");
+            assert!(ptr.is_null(), "a plain post has no preview document");
+            // And with no metadata at all.
+            let ptr = notesage_capture_x_html_contents(
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            assert!(ptr.is_null(), "no metadata, no html: nothing to write");
+        }
+    }
+
+    #[test]
+    fn the_html_format_writes_an_articles_preview_when_there_is_no_page() {
+        // The fetch failed outright. Syndication still knows the title, the
+        // author, the cover and how the piece opens — and the user picked HTML.
+        unsafe {
+            let url = CString::new(URL).unwrap();
+            let json = syndication_json();
+            let out = take(notesage_capture_x_html_contents(
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                json.as_ptr(),
+            ))
+            .expect("the preview document");
+            assert!(out.starts_with("<!doctype html>"), "{out}");
+            assert!(out.contains("<h1>A community is what sharing bread means</h1>"), "{out}");
+            assert!(out.contains("The opening lines of the piece."), "{out}");
+            assert!(out.contains("The full text is on X."), "{out}");
+        }
+    }
+
+    // ---- X's logged-out login wall ---------------------------------------
+    //
+    // The reported capture: a long-form Article shared from a Swedish-locale
+    // iPhone was saved as three headings ("Artikel", "Artikel",
+    // "Konversation"), each over "Logga inÖppna i appen". These run the wall
+    // through the same exports Swift calls.
+
+    use crate::x_login_wall_fixture as wall;
+
+    const WALL_TITLE: &str =
+        "Katelyn Lesse på X: The new set of problems for engineers to solve / X";
+
+    #[test]
+    fn the_login_wall_is_not_the_article_and_the_gate_says_so() {
+        // `requireArticle` asks this. It used to ask the generic extractor,
+        // which accepted the wall — so the chain stopped at the first source.
+        unsafe {
+            let url = c(wall::URL);
+            let json = c(&wall::x_json());
+            let walled = c(&wall::page());
+            let real = c(&wall::logged_in_page());
+            assert_eq!(
+                notesage_capture_x_has_article(url.as_ptr(), walled.as_ptr(), json.as_ptr()),
+                0,
+                "the login wall passed as the article"
+            );
+            assert_eq!(
+                notesage_capture_x_has_article(url.as_ptr(), real.as_ptr(), json.as_ptr()),
+                1,
+                "the real article — what a logged-in Safari shares — was refused"
+            );
+            // Without metadata it is the generic check, and the wall fails
+            // that too now.
+            assert_eq!(
+                notesage_capture_x_has_article(url.as_ptr(), walled.as_ptr(), std::ptr::null()),
+                0
+            );
+            assert_eq!(
+                notesage_capture_x_has_article(url.as_ptr(), real.as_ptr(), std::ptr::null()),
+                1
+            );
+            assert_eq!(
+                notesage_capture_x_has_article(url.as_ptr(), std::ptr::null(), json.as_ptr()),
+                0,
+                "no page, no article"
+            );
+        }
+    }
+
+    #[test]
+    fn the_login_wall_saves_as_the_preview_note_in_markdown() {
+        unsafe {
+            let url = c(wall::URL);
+            let title = c(WALL_TITLE);
+            let json = c(&wall::x_json());
+            let walled = c(&wall::page());
+            let out = take(notesage_capture_x_contents(
+                url.as_ptr(),
+                title.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                walled.as_ptr(),
+                json.as_ptr(),
+            ))
+            .expect("contents");
+
+            assert!(out.contains("capture_format: x-post"), "not the preview note: {out}");
+            assert!(out.contains("x_article: true"), "{out}");
+            assert!(
+                out.contains("title: \"The new set of problems for engineers to solve\""),
+                "page chrome kept as the title: {out}"
+            );
+            assert!(out.contains("author: \"Katelyn Lesse\""), "{out}");
+            assert!(out.contains("author_handle: \"@katelyn_lesse\""), "{out}");
+            assert!(out.contains("posted_at: \"2026-10-26T15:04:05.000Z\""), "{out}");
+            assert!(out.contains("![](https://pbs.twimg.com/media/HCoverOriginal.jpg)"), "{out}");
+            assert!(out.contains("For most of the last decade"), "preview missing: {out}");
+            assert!(out.contains("The full text is on X."), "{out}");
+            for chrome in ["Logga in", "Öppna i appen", "Artikel", "Konversation"] {
+                assert!(!out.contains(chrome), "wall chrome `{chrome}` was saved: {out}");
+            }
+
+            let path = take(notesage_capture_x_rel_path(url.as_ptr(), title.as_ptr(), json.as_ptr()))
+                .expect("a path");
+            assert_eq!(path, "Inbox/The new set of problems for engineers to solve.md");
+        }
+    }
+
+    #[test]
+    fn the_login_wall_saves_as_the_preview_document_in_html() {
+        unsafe {
+            let url = c(wall::URL);
+            let title = c(WALL_TITLE);
+            let json = c(&wall::x_json());
+            let walled = c(&wall::page());
+            let out = take(notesage_capture_x_html_contents(
+                url.as_ptr(),
+                title.as_ptr(),
+                walled.as_ptr(),
+                json.as_ptr(),
+            ))
+            .expect("the preview document");
+
+            assert!(out.starts_with("<!doctype html>"), "{out}");
+            assert!(
+                out.contains("<title>The new set of problems for engineers to solve</title>"),
+                "{out}"
+            );
+            assert!(out.contains("By Katelyn Lesse (@katelyn_lesse) · Oct 26, 2026 · X"), "{out}");
+            assert!(
+                out.contains("<img class=\"hero\" src=\"https://pbs.twimg.com/media/HCoverOriginal.jpg\""),
+                "{out}"
+            );
+            assert!(out.contains("For most of the last decade"), "preview missing: {out}");
+            assert!(out.contains("The full text is on X."), "{out}");
+            for chrome in ["Logga in", "Öppna i appen", "Artikel", "Konversation"] {
+                assert!(!out.contains(chrome), "wall chrome `{chrome}` was saved: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_logged_in_share_keeps_the_full_article_in_both_formats() {
+        // The other half, and the one that must not regress: when the page
+        // DOES carry the article, the preview never displaces it.
+        unsafe {
+            let url = c(wall::URL);
+            let title = c(WALL_TITLE);
+            let json = c(&wall::x_json());
+            let real = c(&wall::logged_in_page());
+
+            let md = take(notesage_capture_x_contents(
+                url.as_ptr(),
+                title.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                real.as_ptr(),
+                json.as_ptr(),
+            ))
+            .expect("contents");
+            assert!(md.contains("capture_format: markdown"), "{md}");
+            assert!(md.contains("Section 7 of the argument"), "body lost: {md}");
+            assert!(!md.contains("The full text is on X."), "{md}");
+
+            let html = take(notesage_capture_x_html_contents(
+                url.as_ptr(),
+                title.as_ptr(),
+                real.as_ptr(),
+                json.as_ptr(),
+            ))
+            .expect("a document");
+            assert!(html.contains("Section 7 of the argument"), "body lost: {html}");
+            assert!(!html.contains("The full text is on X."), "{html}");
+            assert!(
+                html.contains("<title>The new set of problems for engineers to solve</title>"),
+                "{html}"
+            );
         }
     }
 

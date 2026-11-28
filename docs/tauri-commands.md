@@ -102,13 +102,33 @@ async fn index_open(project_paths: Vec<String>) -> Result<(), String>
 
 Opens the global index database and each given project's database without indexing anything. Startup calls it before the file watchers start, because the index pass itself now runs in the background: a watcher event for a project whose database is not registered yet would otherwise be indexed into the global database and counted twice.
 
+### index_set_library_roots
+
+```rust
+async fn index_set_library_roots(roots: Vec<String>) -> Result<(), String>
+```
+
+Tells the index where the library is. `roots` are absolute paths: the synced (iCloud) library when there is one, then the notes root (`libraryIndexRoots` in `src/lib/library-index-roots.ts` builds the list from `settings.icloudNotesagePath`, `settings.notesRootPath` and the home directory). They decide two things: what the global pass of `index_init` walks, and which folders besides the projects are in scope for the link graph. Nothing is indexed by this command.
+
+The roots live in `IndexState` for the session and are not persisted; until the command is called, and when it is given no usable root, both fall back to `~/Notesage`. The backend drops a root that is not absolute (an unexpanded `~/…`), the home directory or anything above it (the pass is recursive), and a root that lies inside another root.
+
+**Callers:** `reloadTreesBody` at startup, before `index_open` and so before the watchers start; `useProjectIndexSync` when the roots change while the app is running (the library is moved to or from iCloud, the notes root is changed), followed by `index_open` for the current projects and a global `index_init`.
+
+Desktop only, like every other `index_*` command (none of them is in the iOS handler list).
+
 ### index_init
 
 ```rust
 async fn index_init(project_path: Option<String>) -> Result<IndexStats, String>
 ```
 
-Opens one scope's index database and brings it up to date with the files on disk: the project at `project_path`, or the global `~/Notesage` library when it is `None`. Startup runs it once for the global scope and then once per project, in the background and in parallel; `useProjectIndexSync` runs it for a project that joins the workspace later.
+Opens one scope's index database and brings it up to date with the files on disk: the project at `project_path`, or the global scope when it is `None`. Startup runs it once for the global scope and then once per project, in the background and in parallel; `useProjectIndexSync` runs it for a project that joins the workspace later, and runs the global pass again when the library root changes.
+
+**The global scope** is everything in the library root(s) (see `index_set_library_roots`) that belongs to no project: the Inbox, the recordings' transcripts and loose notes. The directories of registered projects are skipped, at any depth: a project inside the library is indexed by its own pass into its own database, and indexing it here as well counted its tags, mentions and tasks twice (every query adds the global database's answer to the projects'). Rows an earlier version left in the global database for such a project are removed when the project's pass, or the global pass, finishes. A root that does not exist contributes no files; the pass still runs, so the rows of a library that moved away are pruned.
+
+**What a pass reads.** Each file is statted; it is read only when its mtime or size differs from the indexed row. A file whose content is not on this Mac (an evicted iCloud file) is never read, so a pass never downloads anything, and whatever is already indexed for it is kept. Rows whose file no longer exists are removed.
+
+**What is indexable.** Markdown (`.md`, `.markdown`, `.mdx`, in any letter case) with its text, tags, mentions, headings and tasks; other text formats (`.txt`, `.html`, `.json`, source code, …) as full text only, HTML by its visible text. Images, PDF, audio and other binary files are not indexed.
 
 **Events emitted** (the scope is `project_path`, `null` for the global pass, in both):
 
@@ -2057,6 +2077,13 @@ init` on a Mac — see `src-tauri/ios/README.md`.
 | `ios_recording_stop` | `(discard?) -> { relPath, manifest }` | Finalise into `Recordings/Recording <stamp>/` (`audio.m4a` + `recording.json`), or discard. |
 | `ios_recording_state` | `() -> { status, elapsedSecs, level, interrupted, micPermission, orphan? }` | The recorder, and any staging folder a force-quit left behind. |
 | `ios_recording_recover` | `(action: keep \| discard, dir) -> Option<relPath>` | Keep (finalise) or discard an orphan. |
+| `ios_audio_play` | `(relPath, title?, subtitle?, startSecs?, rate?) -> ()` | Play an audio FILE from the library (a recording's `audio.m4a`/`audio.wav`, or any lone audio file) from `startSecs`. Resolves when the load is ACCEPTED, not when there is sound: a file still in iCloud is downloaded first, off the main thread. Everything after that arrives as `notesage:audio` window events (below). `relPath` is sanitized and may not be empty; `title`/`subtitle` are the lock screen's words. Error: `recording-in-progress`. |
+| `ios_audio_pause` / `ios_audio_resume` | `() -> ()` | Pause / resume. Resume re-claims the audio session, so it is refused (an `error` event) while a recording runs. |
+| `ios_audio_stop` | `() -> ()` | Stop and release the audio session. Also cancels a load or download in flight. |
+| `ios_audio_seek` | `(position) -> ()` | Absolute position in seconds, clamped natively. |
+| `ios_audio_skip` | `(delta) -> ()` | Relative move in seconds from where the player is NOW (the frontend's mirror is up to a second stale); negative goes back. |
+| `ios_audio_set_rate` | `(rate) -> ()` | Playback speed as a plain multiplier, clamped to 0.5–2.0. |
+| `ios_audio_state` | `() -> { status, relPath, positionSecs, durationSecs, rate, playing }` | The player now; `status` is `idle` \| `loading` \| `downloading` \| `ready`. Asked on every return to the foreground, since the web layer sleeps while the screen is locked. |
 | `ios_notification_status` | `() -> NotificationStatus` | Authorization (`notDetermined` \| `denied` \| `authorized`), Background App Refresh (`available` \| `denied` \| `restricted`), and the badge / new-items preferences. |
 | `ios_notification_request` | `() -> NotificationStatus` | The one system prompt (badge + alert, no sound). |
 | `ios_notification_set_prefs` | `(badge?, newItems?, templates?) -> NotificationStatus` | Preferences plus the localised banner strings the native side posts with. `badge: false` clears the icon badge at once. |
@@ -2071,6 +2098,20 @@ pub struct LibraryGrant { pub display_name: String, pub granted: bool }
 #[serde(rename_all = "lowercase")]
 pub enum DownloadState { Ready, Downloading, Failed }
 ```
+
+**`notesage:audio` events** (a `CustomEvent` on `window`, like `notesage:speech`
+and `notesage:recording` — not a Tauri event). Every one carries the whole
+picture, `{ event, relPath, positionSecs, durationSecs, rate, playing }`, so a
+listener that missed one is correct again after the next:
+
+| `event` | When |
+| --- | --- |
+| `loading` | The load was accepted and the file is being opened. |
+| `downloading` | The file is an iCloud placeholder; the download has been started. |
+| `playing` / `paused` | A transition — including ones made from the lock screen, Control Center, an interruption (a call, Siri) or headphones being unplugged, none of which touch the frontend. |
+| `tick` | Once a second while playing, and after every seek. |
+| `finished` | Playback is over; `reason` is `ended` (played to the end), `stopped` (the user), `yielded` (the app gave the audio session to read-aloud or to a recording) or `replaced` (another file was started). Only `ended` resets the remembered position. |
+| `error` | `message` is `recording-in-progress`, `not-found`, `download-failed`, `unplayable`, or a library error in the native side's words. The player has already let go of everything. |
 
 The capture note format (frontmatter `type: capture` / `source_url` / `title` /
 `date_saved` / `tags`, body = the link plus any shared selection, filename

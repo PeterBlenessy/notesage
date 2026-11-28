@@ -158,6 +158,40 @@ func libraryIsSpeakable(_ entry: LibraryEntry) -> Bool {
     return ["md", "markdown", "txt", "text", "html", "htm"].contains(ext)
 }
 
+/// Audio the in-app player can open, by extension.
+///
+/// Narrower than `LibraryFileKind.media`, which also holds video (QuickLook's
+/// job) and whatever else is merely "media". The same list as
+/// `PLAYABLE_AUDIO_EXTENSIONS` in `src/lib/recording-bundle.ts`: a row that
+/// offers Play here and opens an "unsupported" card there is a bug report.
+func libraryIsAudioFile(_ name: String) -> Bool {
+    let ext = (name as NSString).pathExtension.lowercased()
+    return ["m4a", "mp3", "wav", "aac", "aiff", "aif", "caf", "flac"].contains(ext)
+}
+
+/// Do these file names make their folder a recording?
+///
+/// The desktop's rule (`CONTRACT-NOTE-library.md`): a folder holding a
+/// `recording.json` or an `audio.*` file is a recording, whatever it is
+/// called. An evicted file is still listed — as `.name.icloud` on older
+/// systems — so the stub counts as the file it stands for.
+func libraryNamesMakeRecording(_ names: [String]) -> Bool {
+    names.contains { raw in
+        let name =
+            raw.hasPrefix(".") && raw.hasSuffix(".icloud")
+            ? String(raw.dropFirst().dropLast(7)) : raw
+        return name == "recording.json" || (name.hasPrefix("audio.") && libraryIsAudioFile(name))
+    }
+}
+
+/// Can this be PLAYED — a recording, or a lone audio file?
+///
+/// Decides whether the row carries the Play control. Never both this and
+/// `libraryIsSpeakable`: one is prose, the other is sound.
+func libraryIsPlayable(_ entry: LibraryEntry) -> Bool {
+    entry.isDirectory ? entry.isRecording : libraryIsAudioFile(entry.name)
+}
+
 /// Everything the ordering needs about one entry. A projection of
 /// `FileEntryDTO`, so the logic can be exercised without a library.
 struct LibraryEntry: Equatable {
@@ -172,6 +206,10 @@ struct LibraryEntry: Equatable {
     /// two cards show it; nothing else does (#684 — it rides along with the
     /// listing rather than costing a second read).
     var childCount: Int? = nil
+    /// A FOLDER that is a recording (see `libraryNamesMakeRecording`). Found
+    /// by the screen's listing pass, off the main thread; false for a file
+    /// and for a folder nobody has looked inside.
+    var isRecording = false
 }
 
 /// The settings that drive ordering, plus the two path sets that only the app

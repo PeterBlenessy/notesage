@@ -83,6 +83,11 @@ const BUILDER_REACHABILITY: &[(&str, Option<&str>, &str)] = &[
         Some("notesage_capture_x_contents"),
         "X article, markdown format: extraction enriched with syndication metadata",
     ),
+    (
+        "build_x_preview_html_document",
+        Some("notesage_capture_x_html_contents"),
+        "X Article preview, HTML format — the fallback when the full text could not be had",
+    ),
 ];
 
 #[test]
@@ -255,6 +260,7 @@ const EXPORT_CALL_SITES: &[(&str, &str, MacExpectation)] = &[
     ("notesage_capture_x_rel_path", "LibraryCapture.swift", Ok("ShareCapture.swift")),
     ("notesage_capture_x_contents", "LibraryCapture.swift", Ok("ShareCapture.swift")),
     ("notesage_capture_x_html_contents", "LibraryCapture.swift", Ok("ShareCapture.swift")),
+    ("notesage_capture_x_has_article", "LibraryCapture.swift", Ok("ShareCapture.swift")),
     (
         "notesage_capture_x_is_article",
         "ShareViewController.swift",
@@ -447,6 +453,166 @@ fn both_platforms_retry_a_failed_extraction_against_a_rendered_dom() {
         ios_src("LibraryCapture.swift").contains("requireArticle: Bool"),
         "iOS's writeXCapture cannot be gated; the retry is unreachable for X"
     );
+}
+
+#[test]
+fn the_x_retry_gate_asks_the_crate_whether_this_is_the_article() {
+    // `requireArticle` decides whether an attempt "found the article" or the
+    // chain should try its next source. It used to ask the GENERIC extractor
+    // (`notesage_capture_article_contents`), which knows nothing about the
+    // post. X's logged-out login wall — three headings over "Log in / Open in
+    // the app" links — passed it, so the chain stopped at the first source and
+    // saved the wall as the article.
+    //
+    // `notesage_capture_x_has_article` runs the same extraction AND checks it
+    // against the opening syndication reports. The gate must ask that one, on
+    // both platforms, and must not ask the generic one.
+    let ios = strip_swift_comments(&ios_src("LibraryCapture.swift"));
+    let ios_gate = block_after(
+        swift_body(&ios, "static func writeXCapture("),
+        "if requireArticle",
+        "iOS writeXCapture lost its requireArticle gate",
+    );
+    let mac = strip_swift_comments(&macos_src("ShareCapture.swift"));
+    let mac_gate = block_after(
+        swift_body(&mac, "private static func build("),
+        "if requireArticle",
+        "macOS build lost its requireArticle gate",
+    );
+    for (label, gate) in [("iOS", &ios_gate), ("macOS", &mac_gate)] {
+        assert!(
+            mentions(gate, "notesage_capture_x_has_article"),
+            "{label}'s requireArticle gate does not ask the crate whether the HTML holds\n\
+             THIS post's article. Without the preview check a login wall counts as\n\
+             the article and the rendered-DOM retry and the preview note are never\n\
+             reached.\n\n{gate}"
+        );
+        assert!(
+            !mentions(gate, "notesage_capture_article_contents"),
+            "{label}'s requireArticle gate asks the generic extractor, which cannot tell\n\
+             X's login wall from the article.\n\n{gate}"
+        );
+    }
+}
+
+#[test]
+fn a_walled_x_article_reaches_the_x_fallback_not_the_generic_card() {
+    // The HTML format has a rung the markdown format does not: the saved-link
+    // card (#839), built from the page's own og: tags. It ran BEFORE the X
+    // fallback and it succeeds on any page with a title — so for an X Article
+    // behind the login wall, "Article (HTML)" saved a card titled with page
+    // chrome ("Katelyn Lesse på X: … / X"), with no author, date or preview,
+    // while syndication held all four and the fallback that uses them was
+    // unreachable.
+    let src = ios_src("ShareViewController.swift");
+    let body = swift_code(swift_body(&src, "private func saveCardOrLink("));
+    let x_at = body.find("snapshot.isX").unwrap_or_else(|| {
+        panic!(
+            "iOS saveCardOrLink no longer diverts X shares, so a walled X Article\n\
+             is saved as the wall's own og: card.\n\n{body}"
+        )
+    });
+    let card_at = body
+        .find("LibraryAccess.writeCardHtml(")
+        .expect("saveCardOrLink no longer writes the card — this guard watches a renamed symbol");
+    assert!(
+        x_at < card_at,
+        "iOS saveCardOrLink checks for an X share only AFTER writing the generic card.\n\n{body}"
+    );
+    let diverted = &body[x_at..card_at];
+    assert!(
+        diverted.contains("saveArticleFallback(url: url, asHtml: snapshot.format == .html)"),
+        "the X branch of saveCardOrLink does not hand over to saveArticleFallback in the\n\
+         format the user picked.\n\n{body}"
+    );
+
+    // And the fallback honours it: the preview DOCUMENT when HTML was picked,
+    // the markdown note otherwise — and the markdown note still when the crate
+    // declines the document (a plain post has none).
+    let fallback = swift_code(swift_body(&src, "private func saveArticleFallback("));
+    assert!(
+        fallback.contains("asHtml: true") && fallback.contains("asHtml: false"),
+        "saveArticleFallback must try the HTML preview document and keep the markdown\n\
+         note as its floor.\n\n{fallback}"
+    );
+    let html_at = fallback.find("asHtml: true").unwrap();
+    let md_at = fallback.find("asHtml: false").unwrap();
+    assert!(html_at < md_at, "the markdown note must be the floor, not the first choice");
+
+    // Every route into the fallback from the article chain carries the format.
+    let chain = swift_code(swift_body(&src, "private func saveArticle("));
+    assert_eq!(
+        chain.matches("saveArticleFallback(url: url)").count(),
+        0,
+        "a route out of saveArticle drops the picked format, so an X Article whose\n\
+         page could not be had saves as markdown under \"Article (HTML)\".\n\n{chain}"
+    );
+
+    // macOS has no card rung; its last X attempt builds with no HTML, in the
+    // picked format, and the crate returns the preview document for it.
+    let mac = strip_swift_comments(&macos_src("ShareCapture.swift"));
+    assert!(
+        mac.contains("url: url, title: title, html: nil, format: format, xJson: xJson)"),
+        "macOS no longer ends an X share on the metadata build in the picked format"
+    );
+}
+
+#[test]
+fn the_login_wall_never_survives_the_whole_chain_as_an_article() {
+    // End to end over the crate's public surface, in the order both extensions
+    // walk it: every source is the wall, so every attempt must decline, and
+    // what is left is the preview — never the wall, in either format.
+    const URL: &str = "https://x.com/katelyn_lesse/status/2050000000000000001";
+    let login = format!("https://x.com/i/flow/login?redirect_after_login={}", "%2Fa".repeat(60));
+    let app = format!("https://x.com/i/redirect?url={}", "%2Fb".repeat(60));
+    let buttons = format!("<div><a href=\"{login}\">Logga in</a><a href=\"{app}\">Öppna i appen</a></div>");
+    let wall = format!(
+        "<html lang=\"sv\"><head><title>Katelyn Lesse på X: A Title / X</title>\
+<meta property=\"og:type\" content=\"article\">\
+<meta property=\"og:image\" content=\"https://pbs.twimg.com/media/wall.jpg\"></head>\
+<body><main><article><section><h2>Artikel</h2>{buttons}</section>\
+<section><h2>Artikel</h2><img src=\"https://pbs.twimg.com/media/wall.jpg\" width=\"900\" height=\"506\">{buttons}</section>\
+<section><h2>Konversation</h2>{buttons}</section></article></main></body></html>"
+    );
+    let post = notesage_capture::parse_x_post(
+        r#"{"text":"https://t.co/a","created_at":"2026-10-26T15:04:05.000Z",
+            "user":{"name":"Katelyn Lesse","screen_name":"katelyn_lesse"},
+            "article":{"title":"A Title","preview_text":"The first two hundred characters of the real piece, which the wall does not contain anywhere.",
+                       "cover_media":{"media_info":{"original_img_url":"https://cdn.example/cover.jpg"}}}}"#,
+    );
+
+    assert!(
+        notesage_capture::extract_article(&wall, URL).is_none(),
+        "the generic extractor accepts the login wall as an article"
+    );
+    assert!(
+        notesage_capture::extract_x_article(&wall, URL, &post).is_none(),
+        "the X path accepts the login wall as the article"
+    );
+
+    let shared = notesage_capture::CaptureInput {
+        title: Some("Katelyn Lesse på X: A Title / X".into()),
+        ..input(URL)
+    };
+    let note = notesage_capture::build_x_note(&shared, &post, NOW);
+    assert_eq!(note.rel_path, "Inbox/A Title.md", "page chrome named the file");
+    let doc = notesage_capture::build_x_preview_html_document(&shared, &post)
+        .expect("an X Article always has a preview document");
+    for (label, saved) in [("markdown", &note.contents), ("html", &doc)] {
+        assert!(saved.contains("The full text is on X."), "{label}: not marked as a preview\n{saved}");
+        assert!(saved.contains("The first two hundred characters"), "{label}: preview missing\n{saved}");
+        assert!(saved.contains("https://cdn.example/cover.jpg"), "{label}: cover missing\n{saved}");
+        assert!(saved.contains("Katelyn Lesse"), "{label}: author missing\n{saved}");
+        assert!(!saved.contains("Logga in"), "{label}: the wall was saved\n{saved}");
+        assert!(!saved.contains("på X:"), "{label}: page chrome kept as the title\n{saved}");
+    }
+    // The cover is where the thumbnail sweep looks, in both formats.
+    assert!(notesage_capture::markdown_image_urls(&note.contents)
+        .iter()
+        .any(|u| u == "https://cdn.example/cover.jpg"));
+    assert!(notesage_capture::article_image_urls(&doc)
+        .iter()
+        .any(|u| u == "https://cdn.example/cover.jpg"));
 }
 
 #[test]

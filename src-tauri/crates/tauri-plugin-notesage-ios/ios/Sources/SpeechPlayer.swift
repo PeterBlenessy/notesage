@@ -533,6 +533,24 @@ private let MAX_VOTING_PARAGRAPHS = 60
     /// all, since the plugin's own pre-check happens before an async language
     /// detection during which a recording can start.
     private func activateSession() -> Bool {
+        // A recording being played back gives way first: one owner, and the
+        // last thing the user started is the one that plays. Here rather than
+        // in the plugin's `speechStart`, because this is the one place every
+        // route into speaking passes through — and it is on the main thread,
+        // which stopping a player has to be.
+        //
+        // "On the main thread" is true of every caller but possibly one: a
+        // lock-screen Play reaches `resume()` straight from the remote
+        // command centre, whose handler thread is not documented. The
+        // hand-over asserts its thread, so rather than turn that doubt into
+        // a crash, hop when needed. Stopping the player a moment after
+        // speech has claimed the session is still correct — its release is
+        // by role and releases nothing that is not its own.
+        if Thread.isMainThread {
+            AudioSessionArbiter.shared.yieldPlayback()
+        } else {
+            DispatchQueue.main.async { AudioSessionArbiter.shared.yieldPlayback() }
+        }
         // `.spokenAudio` tells iOS this is speech, so it ducks correctly
         // against navigation prompts instead of fighting them.
         do {

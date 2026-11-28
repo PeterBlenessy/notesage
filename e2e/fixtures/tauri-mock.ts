@@ -503,6 +503,7 @@ export async function setupTauriMock(page: Page, options: TauriMockOptions = {})
         // Document index
         index_init: () => null,
         index_open: () => null,
+        index_set_library_roots: () => null,
         // Legacy mock entries (command names the app does NOT actually invoke).
         // Kept so existing callers don't regress; the real commands below are
         // what TagMode/ReferenceMode/ResearchMode/FileMode call.

@@ -1,7 +1,8 @@
 import AVFoundation
 import Foundation
 
-/// Who holds the process-wide audio session. Speech and recording cannot
+/// Who holds the process-wide audio session: read-aloud (`speech`), the
+/// recorder (`recording`), or playback of a recording (`player`). They cannot
 /// share it: `SpeechPlayer.stop()` used to deactivate the session
 /// unconditionally, which would end a recording in progress, and a recorder
 /// activating `.playAndRecord` under a running article would silence it
@@ -63,10 +64,38 @@ final class AudioSessionArbiter {
     /// stopping is main-thread work and the claiming is not.
     func yieldSpeechForRecording() {
         dispatchPrecondition(condition: .onQueue(.main))
+        // A recording being played back gives way too, for the same reason
+        // and on the same thread. Asked before the owner check below, because
+        // a file still loading (or downloading) owns nothing yet and would
+        // otherwise run its load to the end before the gate refused it.
+        yieldPlayback()
         guard owner == .speech else { return }
         // Named, so the frontend keeps the reader's place: this is the app
         // taking the session for a recording, not an article that ended.
         SpeechPlayer.shared.stop(reason: "yielded")
+    }
+
+    /// Stop a running article so a recording can be PLAYED BACK.
+    ///
+    /// Main-thread only, like the hand-over to the recorder: the last thing
+    /// the user started is the thing that plays, and stopping speech is
+    /// main-thread work. `yielded`, so the reader's place survives.
+    func yieldSpeechForPlayback() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard owner == .speech else { return }
+        SpeechPlayer.shared.stop(reason: "yielded")
+    }
+
+    /// Stop playback of a recording so speech or the recorder can take the
+    /// session. Main-thread only.
+    ///
+    /// Decided on the player's own phase rather than on `owner`: a file that
+    /// is still coming down from iCloud holds no claim yet, and it must not
+    /// start talking minutes later over whatever replaced it.
+    func yieldPlayback() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard AudioPlayer.shared.phase != .idle else { return }
+        AudioPlayer.shared.stop(reason: "yielded")
     }
 
     /// Take the session for `owner`. Starting speech (or playback) while

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useFolderAppearance } from "./useFolderAppearance";
 import { t } from "@/lib/i18n";
 import { ListenButton } from "./ListenButton";
+import { isPlayableEntry } from "@/lib/recording-bundle";
 import { cn } from "@/lib/utils";
 import type { FileEntry } from "@/lib/tauri";
 import { presentEntryMenu, type EntryActionContext } from "@/lib/mobile-entry-actions";
@@ -106,7 +107,9 @@ export function GalleryCard({
   const folder = useFolderAppearance(entry);
   // Read aloud without opening (#833): every saved page's card carries the
   // control on its picture.
-  const listenable = !entry.is_directory && classifyFile(entry.name) === "html";
+  // A recording and a lone audio file carry it too, as Play: the same disc,
+  // so a list row and its gallery card offer the same thing.
+  const listenable = (!entry.is_directory && classifyFile(entry.name) === "html") || isPlayableEntry(entry);
 
   return (
     // The card button and the Listen badge are SIBLINGS (a button may not

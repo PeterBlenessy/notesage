@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
-import { ChevronLeft, CloudDownload, AlertCircle, FileQuestion, FileWarning, Share, Pencil, Check } from "lucide-react";
+import { ChevronLeft, CloudDownload, AlertCircle, FileQuestion, FileWarning, Share, Pencil, Check, Play } from "lucide-react";
 import {
   iosReadFile,
   iosReadBinary,
@@ -46,6 +46,11 @@ import { documentToSpeechText } from "./speech-text";
 import { SpeechPlayerBar } from "./SpeechPlayerBar";
 import { RecordingBar } from "./RecordingBar";
 import { formatElapsed, pauseRecording, resumeRecording, stopRecording } from "@/lib/recording-controller";
+import { AudioPlayerBar } from "./AudioPlayerBar";
+import { useAudioChrome } from "./useAudioChrome";
+import { useTranscriptAudio } from "./transcript-audio";
+import { startAudio } from "@/lib/audio-controller";
+import { recordingForDocument, type ResolvedRecording } from "@/lib/recording-bundle";
 import { useSpeechPlayer } from "@/hooks/useSpeechPlayer";
 import { measureReaderInsets, withReaderInsets, withWideContentGuard } from "./html-insets";
 import { highlightDomMatches, clearDomHighlights } from "@/lib/dom-search";
@@ -667,6 +672,36 @@ export function Reader() {
   // per-document resume position.
   const speech = useSpeechPlayer(relPath);
 
+  // Listening while reading (recordings PRD, phase 3). A transcript lives in
+  // its recording's folder beside the audio, so a note whose folder is a
+  // recording gets a Play control, and the same transport the browser shows
+  // — playback belongs to the app, and is neither started nor stopped by this
+  // screen coming and going.
+  //
+  // One directory listing per opened markdown note that sits in a folder;
+  // nothing for a note at the root, and nothing for any other kind.
+  const [docRecording, setDocRecording] = useState<ResolvedRecording | null>(null);
+  useEffect(() => {
+    setDocRecording(null);
+    if (!relPath || isNew || kind !== "markdown") return;
+    let cancelled = false;
+    void recordingForDocument(relPath).then((found) => {
+      if (!cancelled) setDocRecording(found);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [relPath, isNew, kind]);
+  const audioChrome = useAudioChrome();
+  const playDocRecording = useCallback(() => {
+    // Started under the recording's FOLDER, so the row in the list wears the
+    // ring for it too. Already resolved, so nothing is listed twice.
+    if (docRecording?.bundleRelPath) void startAudio(docRecording.bundleRelPath, docRecording);
+  }, [docRecording]);
+  // Tap a paragraph to hear it, and see which one is being heard — only
+  // while this transcript's own recording is the one playing.
+  useTranscriptAudio(articleRef, articleInnerHtml, docRecording?.audioRelPath ?? null);
+
   /** Prose for the open document, or "" when there is nothing to read. */
   const speechSource = useCallback((): string => {
     if (kind === "html") return documentToSpeechText(rawHtmlRef.current ?? "", "html");
@@ -1010,6 +1045,12 @@ export function Reader() {
                 // omitting it made Listen unreachable for every markdown note
                 // while looking present in the code (#832's failure shape).
                 { id: "listen", title: t("reader.listen"), icon: "headphones" },
+                // A transcript's own recording. Here as well as on the
+                // floating button: that button gives way to the transport
+                // while anything is playing, and the menu is always there.
+                ...(docRecording
+                  ? [{ id: "play-recording", title: t("audio.playRecording"), icon: "play.circle" }]
+                  : []),
                 // Gated on the LANGUAGE being known, not on playback having
                 // started: `active` flips synchronously, `language` arrives
                 // after the native round trip, and in that window the entry
@@ -1066,9 +1107,15 @@ export function Reader() {
       // below: the player is a centred capsule on the bottom safe area and
       // this button sits at its right edge, so the two overlap. Find is one
       // tap away again the moment playback stops.
-      bottomRight: hasNativeReport && !speech.state.active
+      bottomRight: hasNativeReport && !speech.state.active && !audioChrome.active
         ? { id: "findReport", icon: "magnifyingglass" }
-        : undefined,
+        : // A transcript: Play, where the browser keeps its "+". Gone while
+          // anything is playing (the transport is there instead, and would sit
+          // on top of it), while editing, and while a recording runs — one
+          // owner of the audio session.
+          docRecording && !audioChrome.active && !speech.state.active && !editing && recordingStatus === "idle"
+          ? { id: "play-recording", icon: "play.fill" }
+          : undefined,
       // Read-aloud transport (#833), rendered natively so it is visible over a
       // natively-presented report — which is exactly the document kind people
       // want to listen to.
@@ -1092,6 +1139,9 @@ export function Reader() {
             rate: `${speech.state.rate}×`,
           }
         : undefined,
+      // A recording being played back — this transcript's, or one started in
+      // the browser and still running. The same island, the same actions.
+      bottomAudio: audioChrome.spec,
       // The player and the search island are BOTH bottom-centre capsules on
       // the safe area, so offering them together stacks one on top of the
       // other (review finding, Critical). Listening wins while it is running:
@@ -1138,6 +1188,8 @@ export function Reader() {
       "player-forward": () => speech.skip(1),
       "player-rate": () => speech.cycleRate(),
       "player-stop": () => speech.stop(),
+      ...audioChrome.actions,
+      "play-recording": playDocRecording,
       updateSource: () => void updateFromSource(),
       findReport: () => {
         // `false` means the native layer said no report is on screen. Nothing
@@ -1548,6 +1600,19 @@ export function Reader() {
           sit BEHIND a natively-presented report, which is the document kind
           people most want to listen to. */}
       {!nativeChrome && <RecordingBar onStop={() => void stopRecording()} />}
+      {!nativeChrome && recordingStatus === "idle" && <AudioPlayerBar />}
+      {!nativeChrome &&
+        docRecording &&
+        !audioChrome.active &&
+        !speech.state.active &&
+        !editing &&
+        recordingStatus === "idle" && (
+          <Island corner="bottom-right">
+            <ChromeButton label={t("audio.playRecording")} onClick={playDocRecording}>
+              <Play strokeWidth={1.5} className="h-5 w-5" />
+            </ChromeButton>
+          </Island>
+        )}
       {!nativeChrome && (
       <SpeechPlayerBar
         state={speech.state}
@@ -1561,7 +1626,7 @@ export function Reader() {
           top-left island — placement must not depend on the document type.
           Top-right holds Share (issue #582) — the native share sheet over a
           temp copy of the file. */}
-      {!nativeChrome && searchable && !editing && !speech.state.active && (
+      {!nativeChrome && searchable && !editing && !speech.state.active && !audioChrome.active && (
         <SearchIsland
           query={findQuery}
           onQueryChange={setFindQuery}

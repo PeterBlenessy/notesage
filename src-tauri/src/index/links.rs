@@ -586,10 +586,10 @@ pub fn resolve_wikilink(
     Ok(candidates)
 }
 
-/// Basename of a path with a trailing `.md` removed.
+/// Basename of a path with its markdown extension removed.
 fn basename_no_ext(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
-    base.strip_suffix(".md").unwrap_or(base).to_string()
+    super::file_scanner::strip_markdown_extension(base).to_string()
 }
 
 const SCHEMA_SQL: &str = "

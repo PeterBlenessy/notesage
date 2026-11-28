@@ -8,6 +8,8 @@ import {
 } from "@/lib/ios-api";
 import { t, getLocale, type MessageKey } from "@/lib/i18n";
 import { reportActionError } from "@/lib/mobile-action-report";
+import { toggleAudio } from "@/lib/audio-controller";
+import { audioRingFraction, isPlayableAudioName } from "@/lib/recording-bundle";
 import { toggleSpeech } from "@/lib/speech-controller";
 import { useMobileStore, resolveFolderView, screenKeyOf } from "@/stores/mobile-store";
 
@@ -62,6 +64,8 @@ const SECTION_KEYS: MessageKey[] = [
   "action.listen",
   "reader.listenPause",
   "reader.listenResume",
+  // The same disc on a recording says Play, not Listen.
+  "audio.play",
   "recording.inProgress",
   // Home's own rows (#1000 step 4): the way to the uncurated root, and the
   // one-off tip saying where the folders went. The two cards show the
@@ -154,6 +158,16 @@ export function useNativeLibrary(active: boolean): boolean {
       // failure toast. A second player would be a second answer to "where
       // was I".
       else if (detail.kind === "listen") toggleSpeech({ path: detail.relPath, name });
+      // The same disc on a recording, or on an audio file: play it. Which
+      // file a recording's folder means, and where it was left, are the
+      // audio controller's — the native row only reports the tap.
+      else if (detail.kind === "play") toggleAudio({ path: detail.relPath });
+      // An audio file is PLAYED, not opened. The Reader has no view for one,
+      // so tapping `audio.m4a` inside a recording used to land on the
+      // "can't preview this file" card — on the one file in the folder the
+      // user had come for. The transport appears over the list instead.
+      else if (detail.kind === "document" && isPlayableAudioName(name))
+        toggleAudio({ path: detail.relPath });
       else if (detail.kind === "document")
         openDocument({ relPath: detail.relPath, name, title });
       // A card could not open its folder — the name is taken by something
@@ -186,22 +200,36 @@ export function useNativeLibrary(active: boolean): boolean {
  * it and report taps. Nothing native decides anything about playback.
  */
 export function useNativeLibrarySpeech(live: boolean): void {
-  const relPath = useMobileStore((s) => s.speech?.relPath ?? null);
-  const playing = useMobileStore((s) => s.speech?.playing ?? false);
+  const speechRelPath = useMobileStore((s) => s.speech?.relPath ?? null);
+  const speechPlaying = useMobileStore((s) => s.speech?.playing ?? false);
   const index = useMobileStore((s) => s.speech?.index ?? 0);
   const total = useMobileStore((s) => s.speech?.total ?? 0);
+  // A recording being played back wears the SAME disc on its row, so it
+  // travels in the same message: the row that started it (a recording's
+  // folder, or the audio file), and how far through it is. The two sessions
+  // never coexist — the audio session has one owner — so there is never a
+  // second row to describe.
+  const audioRow = useMobileStore((s) => s.audio?.rowRelPath ?? null);
+  const audioPlaying = useMobileStore((s) => s.audio?.playing ?? false);
+  // In hundredths, so this effect runs when the ring would actually move
+  // rather than once a second for the length of a meeting.
+  const audioFraction = useMobileStore((s) =>
+    s.audio ? audioRingFraction(s.audio.positionSecs, s.audio.durationSecs) : 0,
+  );
   // One owner of the audio session: no listening while a recording runs.
   const recording = useMobileStore((s) => s.recording.status !== "idle");
 
   useEffect(() => {
     if (!live) return;
+    const relPath = audioRow ?? speechRelPath;
+    const playing = audioRow !== null ? audioPlaying : speechPlaying;
     // The same count the Reader's transport shows ("4 / 12"): both surfaces
     // are visible at once, so they have to agree.
-    const fraction = total > 0 ? Math.min(1, (index + 1) / total) : 0;
+    const fraction = audioRow !== null ? audioFraction : total > 0 ? Math.min(1, (index + 1) / total) : 0;
     // Rejection is not a failure here: a build without the command keeps the
     // rows exactly as they were.
     void iosSetLibrarySpeech({ relPath, playing, fraction, recording }).catch(() => {});
-  }, [live, relPath, playing, index, total, recording]);
+  }, [live, speechRelPath, speechPlaying, index, total, audioRow, audioPlaying, audioFraction, recording]);
 }
 
 /**

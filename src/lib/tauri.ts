@@ -1772,6 +1772,15 @@ export const tauriApi = {
     await invoke("index_open", { projectPaths });
   },
 
+  /**
+   * Tell the index where the library is (absolute paths, see
+   * `libraryIndexRoots`). Decides what the global `indexInit()` walks and what
+   * the link graph covers besides the projects. Indexes nothing itself.
+   */
+  async indexSetLibraryRoots(roots: string[]): Promise<void> {
+    await invoke("index_set_library_roots", { roots });
+  },
+
   async indexFile(path: string): Promise<void> {
     await invoke("index_file", { path });
   },
