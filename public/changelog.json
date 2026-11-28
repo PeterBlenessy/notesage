@@ -1,6 +1,25 @@
 {
   "releases": [
     {
+      "version": "0.67.0",
+      "date": "2026-11-28",
+      "previousVersion": "0.66.0",
+      "sections": {
+        "improvements": [
+          "**The Inbox and loose notes are indexed at every launch.** With a library in iCloud, or in a folder other than the default, items that arrived while the app was closed were never indexed. Their text, tags and mentions are now picked up at launch, and notes in the Inbox take part in links and backlinks.",
+          "Tags and mentions in a project inside your library are counted once, not twice. The duplicates left by earlier versions are removed at first launch.",
+          "Moving the library to or from iCloud re-indexes it without a restart.",
+          "Files ending in `.MD`, `.markdown` or `.mdx` are indexed as notes."
+        ],
+        "fixes": [
+          "**Long posts shared from X.** When X showed its login page in place of the post, the login page was saved as the article (\"Artikel\", \"Logga in\", \"Öppna i appen\"). Such a post is now saved as a preview with its real title, author, cover and opening lines, and says that the full text is on X. Sharing from Safari while logged in to X saves the whole post.",
+          "Titles of posts shared from X are cleaned up in every language, not only in English.",
+          "Pages that are almost only links and buttons are saved as a link card, not as an empty article.",
+          "Two links next to each other in a saved page no longer run together."
+        ]
+      }
+    },
+    {
       "version": "0.66.0",
       "date": "2026-11-26",
       "previousVersion": "0.65.0",
