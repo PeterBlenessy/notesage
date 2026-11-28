@@ -669,11 +669,28 @@ impl Article {
 ///
 /// Returns `None` when the page does not yield a genuine article — nav-heavy
 /// portals, login walls, near-empty bodies — so the caller can fall back to
-/// the link-only capture note. The bar: at least `MIN_ARTICLE_CHARS` of
-/// extracted markdown, which filters boilerplate-only extractions without
-/// rejecting short-but-real posts.
+/// the link-only capture note. Two bars, and a page has to clear both:
+///
+/// * at least `MIN_ARTICLE_CHARS` of extracted markdown — the original bar,
+///   which filters boilerplate-only extractions without rejecting
+///   short-but-real posts;
+/// * at least `MIN_VISIBLE_CHARS` of text a reader would actually SEE.
+///
+/// The second exists because markdown length counts link targets and image
+/// URLs. X's logged-out wall for a long-form Article is three headings and six
+/// buttons — about sixty characters on screen — but each button's URL runs to
+/// well over a hundred, so it cleared 400 characters of "article" easily and was
+/// saved as one. See [`tidy_link_chrome`] for what counts as visible.
+///
+/// The visible bar is HALF the markdown one on purpose. It is an additional
+/// floor, not a replacement: everything the old bar declined is still
+/// declined, and the only pages newly declined are those whose markdown
+/// cleared 400 while fewer than 200 characters of it were prose — i.e. more
+/// URL than text. A short genuine post with a photo and a couple of links
+/// still passes, which was the whole objection to raising the old bar.
 pub fn extract_article(html: &str, url: &str) -> Option<Article> {
     const MIN_ARTICLE_CHARS: usize = 400;
+    const MIN_VISIBLE_CHARS: usize = 200;
 
     let mut readability = dom_smoothie::Readability::new(html, Some(url), None).ok()?;
     let product = readability.parse().ok()?;
@@ -687,9 +704,18 @@ pub fn extract_article(html: &str, url: &str) -> Option<Article> {
     // Fine as an intermediate for markdown conversion, but nesting an `<html>`
     // inside our template's `<body>` is invalid markup — unwrap it.
     let filtered_content = unwrap_readability_shell(&filtered_content);
+    // Separate run-together links and drop headings over nothing, BEFORE the
+    // markdown conversion so both formats are rendered from the same tidied
+    // DOM — and measure what is left.
+    let (filtered_content, chrome) = tidy_link_chrome(&filtered_content);
     let markdown = htmd::convert(&filtered_content).ok()?;
     let markdown = markdown.trim();
-    if markdown.chars().count() < MIN_ARTICLE_CHARS {
+    // The dropped headings are added back for THIS bar only, so it judges the
+    // same quantity it always did and no page fails it merely for being tidied.
+    if markdown.chars().count() + chrome.dropped_heading_chars < MIN_ARTICLE_CHARS {
+        return None;
+    }
+    if chrome.visible_chars < MIN_VISIBLE_CHARS {
         return None;
     }
     // A page that does not call itself an article, whose "article" is legal
@@ -714,6 +740,218 @@ pub fn extract_article(html: &str, url: &str) -> Option<Article> {
         site_name: non_empty(product.site_name),
         subtitle: non_empty(product.excerpt).filter(|x| !opens_the_body(x, markdown)),
     })
+}
+
+/// What [`tidy_link_chrome`] found while tidying an extraction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LinkChrome {
+    /// Characters of text a reader would see as CONTENT: prose, the headings
+    /// that were kept, and link text that sits inside a sentence. Whitespace is
+    /// collapsed, so this is comparable to a markdown length with the URLs and
+    /// markup taken out.
+    visible_chars: usize,
+    /// Roughly what the dropped headings contributed to the markdown length.
+    dropped_heading_chars: usize,
+}
+
+/// Elements that begin a block of text. A link is judged against the nearest
+/// one: alone in it, it is a button or a nav entry; beside prose, it is part
+/// of a sentence.
+const BLOCK_TAGS: &[&str] = &[
+    "p", "li", "div", "td", "th", "blockquote", "section", "article", "main", "aside", "header",
+    "footer", "nav", "figure", "figcaption", "dd", "dt", "pre", "ul", "ol", "table", "tr",
+    "details", "summary", "body",
+];
+
+/// Elements that are content without being text, for the purpose of deciding
+/// whether a heading has anything under it.
+const MEDIA_TAGS: &[&str] = &["img", "picture", "video", "audio", "iframe", "svg", "canvas", "embed", "object"];
+
+fn heading_level(name: &str) -> Option<u8> {
+    match name {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    }
+}
+
+/// Length of `text` with every run of whitespace collapsed to one space.
+fn collapsed_len(text: &str) -> usize {
+    let mut words = 0usize;
+    let mut chars = 0usize;
+    for word in text.split_whitespace() {
+        words += 1;
+        chars += word.chars().count();
+    }
+    chars + words.saturating_sub(1)
+}
+
+/// Tidy the link-only chrome out of an extraction, and measure what is left.
+///
+/// Three things, in one pass over the extracted DOM so the HTML and the
+/// markdown rendered from it cannot disagree:
+///
+/// 1. **Adjacent links get a space between them.** `<a>Log in</a><a>Open in
+///    the app</a>` is two buttons on the page that served it, kept apart by
+///    that page's CSS. Without the CSS they render as one run-together phrase
+///    ("Logga inÖppna i appen"). A real space in the markup — rather than a
+///    rule in our stylesheet — holds everywhere the file is opened, and
+///    reaches the markdown too. Only links with NOTHING between them are
+///    touched, so a sentence's own spacing and punctuation are never altered.
+///
+/// 2. **A heading with nothing under it is dropped.** "Nothing" means no
+///    prose, no picture, and no list — only loose links, or nothing at all,
+///    up to the next heading of the same or a higher level. A LIST of links
+///    counts as content on purpose: "Further reading" over a bulleted list is
+///    an authored section, while a heading over two bare buttons is page
+///    furniture.
+///
+/// 3. **Visible text is counted** — see [`LinkChrome::visible_chars`]. Link
+///    text counts only when its block also holds prose, so a nav list or a row
+///    of buttons contributes nothing however long its URLs are; image URLs
+///    never count, because they are not text at all.
+fn tidy_link_chrome(html: &str) -> (String, LinkChrome) {
+    use std::collections::HashSet;
+
+    enum Item {
+        Heading { level: u8, id: dom_query::NodeId, chars: usize },
+        /// Text outside any link. `block` is the nearest block ancestor.
+        Prose { block: dom_query::NodeId, chars: usize, wordy: bool },
+        Link { block: dom_query::NodeId, chars: usize, listed: bool },
+        Media,
+    }
+
+    let doc = dom_query::Document::fragment(html);
+    let root = doc.root();
+
+    // 1. Separate links that touch.
+    let touching: Vec<_> = doc
+        .select("a")
+        .nodes()
+        .iter()
+        .filter(|a| {
+            a.next_sibling().is_some_and(|next| next.has_name("a"))
+                && !a.text().trim().is_empty()
+        })
+        .cloned()
+        .collect();
+    for anchor in touching {
+        anchor.insert_after(&doc.tree.new_text(" "));
+    }
+
+    // Flatten to document order. Sections are judged on this flat sequence
+    // rather than on siblings, because real markup puts a heading and its
+    // content in different wrappers as often as not.
+    let mut items: Vec<Item> = Vec::new();
+    for node in root.descendants_it() {
+        if node.is_element() {
+            let Some(name) = node.node_name() else { continue };
+            let name = name.to_ascii_lowercase();
+            if let Some(level) = heading_level(&name) {
+                items.push(Item::Heading {
+                    level,
+                    id: node.id,
+                    chars: collapsed_len(&node.text()),
+                });
+            } else if MEDIA_TAGS.contains(&name.as_str()) {
+                items.push(Item::Media);
+            }
+            continue;
+        }
+        if !node.is_text() {
+            continue;
+        }
+        let text = node.text();
+        let chars = collapsed_len(&text);
+        if chars == 0 {
+            continue;
+        }
+        let mut in_heading = false;
+        let mut in_link = false;
+        let mut listed = false;
+        let mut block = None;
+        for ancestor in node.ancestors_it(None) {
+            let Some(name) = ancestor.node_name() else { continue };
+            let name = name.to_ascii_lowercase();
+            if heading_level(&name).is_some() {
+                in_heading = true;
+                break;
+            }
+            if name == "a" {
+                in_link = true;
+            }
+            if name == "li" {
+                listed = true;
+            }
+            if block.is_none() && BLOCK_TAGS.contains(&name.as_str()) {
+                block = Some(ancestor.id);
+            }
+        }
+        if in_heading {
+            continue; // Counted with its heading, if the heading is kept.
+        }
+        let block = block.unwrap_or(root.id);
+        if in_link {
+            items.push(Item::Link { block, chars, listed });
+        } else {
+            let wordy = text.chars().any(char::is_alphanumeric);
+            items.push(Item::Prose { block, chars, wordy });
+        }
+    }
+
+    // 2. Headings over nothing.
+    let mut dropped: HashSet<dom_query::NodeId> = HashSet::new();
+    let mut found = LinkChrome::default();
+    for (i, item) in items.iter().enumerate() {
+        let Item::Heading { level, id, chars } = item else { continue };
+        let has_content = items[i + 1..]
+            .iter()
+            .take_while(|next| !matches!(next, Item::Heading { level: l, .. } if l <= level))
+            .any(|next| match next {
+                Item::Prose { wordy, .. } => *wordy,
+                Item::Link { listed, .. } => *listed,
+                Item::Media => true,
+                Item::Heading { .. } => false,
+            });
+        if has_content {
+            found.visible_chars += chars;
+        } else {
+            dropped.insert(*id);
+            // "## " plus the blank line that followed it.
+            found.dropped_heading_chars += chars + usize::from(*level) + 3;
+        }
+    }
+    for node in root.descendants() {
+        if dropped.contains(&node.id) {
+            node.remove_from_parent();
+        }
+    }
+
+    // 3. Visible text: all prose, and link text wherever prose shares its block.
+    let wordy_blocks: HashSet<dom_query::NodeId> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Prose { block, wordy: true, .. } => Some(*block),
+            _ => None,
+        })
+        .collect();
+    for item in &items {
+        match item {
+            Item::Prose { chars, .. } => found.visible_chars += chars,
+            Item::Link { block, chars, .. } if wordy_blocks.contains(block) => {
+                found.visible_chars += chars
+            }
+            _ => {}
+        }
+    }
+
+    // A fragment serialises inside an `<html>` wrapper of its own, exactly like
+    // the extractor's output did.
+    (unwrap_readability_shell(&doc.html()), found)
 }
 
 /// Does the page say, in machine-readable metadata, that it IS an article?
@@ -2924,24 +3162,34 @@ mod picture_tests {
 // (their long-form format) a title, a ~200-character preview and a cover
 // image.
 //
-// **It does not return an article's body — but we do not need it to.**
+// **It does not return an article's body.** The body, when we get it, comes
+// from extracting the status page.
 //
-// I first concluded the body was unreachable, from a fetch that 404'd. That
-// fetch was of a DELETED post, and I generalised from it. Retested against a
-// live one: `x.com/<user>/status/<id>` server-renders the COMPLETE article
-// into its HTML, logged out, for any ordinary user-agent — and our existing
-// extractor already reads it. Peter's example yields 7,481 characters over 42
-// paragraphs, ending on the article's real conclusion.
+// That page is NOT a dependable source, and an earlier version of this note
+// said it was. In August 2026 `x.com/<user>/status/<id>` server-rendered the
+// complete article into its HTML, logged out, for any ordinary user-agent —
+// one example yielded 7,481 characters over 42 paragraphs. By October 2026 a
+// logged-out request for an Article was answered with a login wall instead:
+// section headings ("Artikel", "Konversation" on a Swedish device), each over
+// a "Log in" and an "Open in the app" link, and no text. The extractor took
+// that for the article and saved it. So what a logged-out fetch returns is
+// X's decision, per request, and it has already changed once.
 //
-// (The `/article/<id>` URL forms do 404. Only the status URL carries it.)
+// (The `/article/<id>` URL forms 404. Only the status URL ever carried it.)
 //
-// So this endpoint is not the capture path. It is the METADATA path, and it
-// earns its place by fixing the one thing extraction gets wrong: readability
+// What still works is the page a LOGGED-IN browser rendered. On iOS, a share
+// from Safari hands the extension that DOM (`share-preprocess.js`), and the
+// chain tries it before any fetch of its own.
+//
+// So this endpoint is two things. It is the METADATA path — readability
 // titles these "rvaniaaa (@rvaniaaaa) on X", because that is the page's
-// `<title>`. The real title, author and cover live here.
+// `<title>`; the real title, author and cover live here. And it is the CHECK
+// on the extraction: it knows how the Article opens (`preview_text`), so an
+// extraction that does not contain that opening is not the article, whatever
+// it looks like. See [`extract_x_article`].
 //
-// The note builder below is the FALLBACK, for posts with no article to
-// extract. It must never displace a successful extraction — trading 7,481
+// The note builders below are the FALLBACK, for posts with no article to
+// extract. They must never displace a genuine extraction — trading 7,481
 // characters for a 197-character preview would be a straight regression.
 
 /// The embed-data endpoint for an X status URL, or `None` when the URL is not
@@ -3149,8 +3397,59 @@ fn is_self_link_only(text: &str) -> bool {
 /// explicit line saying the rest is on X — because it is, and a note that
 /// quietly ends mid-sentence reads as data loss rather than a summary.
 pub fn build_x_note(input: &CaptureInput, post: &XPost, now_rfc3339: &str) -> CaptureNote {
-    let title = meaningful_title(input.title.as_deref())
+    build_x_note_with_hint(input, post, now_rfc3339, SAFARI_CARRIES_THE_RENDERED_PAGE)
+}
+
+/// Is the capture running where a Safari share carries the rendered page?
+///
+/// Only the iOS share extension has a JavaScript preprocessing step
+/// (`share-preprocess.js`); a macOS share extension receives the URL alone and
+/// fetches it logged out. The "share it from Safari" advice below is therefore
+/// true on iOS and false on the Mac, and a note must not give advice that does
+/// not work on the device that wrote it.
+const SAFARI_CARRIES_THE_RENDERED_PAGE: bool = cfg!(target_os = "ios");
+
+/// The line that makes a preview read as a preview rather than as data loss.
+const X_PREVIEW_NOTICE: &str = "This is the opening of an X Article. The full text is on X.";
+
+/// How to get the rest. One plain sentence, because the note is where the user
+/// finds out the capture was partial and the only place to tell them what to
+/// do about it.
+const X_SAFARI_HINT: &str =
+    "To save the full text, open the post in Safari while logged in to X and share it from there.";
+
+fn x_preview_notice(safari_hint: bool) -> String {
+    if safari_hint {
+        format!("{X_PREVIEW_NOTICE} {X_SAFARI_HINT}")
+    } else {
+        X_PREVIEW_NOTICE.to_string()
+    }
+}
+
+/// The title for an X capture.
+///
+/// A title the sharer supplied wins when it is a real one. Page chrome never
+/// does: the post's own title from syndication replaces it, and when
+/// syndication is unavailable the subject is recovered from the chrome itself
+/// rather than naming the file after a URL.
+fn x_title(input_title: Option<&str>, post: &XPost) -> Option<String> {
+    meaningful_title(input_title)
+        .filter(|t| !is_x_chrome_title_of(t, post))
         .or_else(|| post.article_title.clone())
+        .or_else(|| {
+            input_title
+                .filter(|t| is_x_chrome_title_of(t, post))
+                .and_then(x_subject_from_chrome_title)
+        })
+}
+
+fn build_x_note_with_hint(
+    input: &CaptureInput,
+    post: &XPost,
+    now_rfc3339: &str,
+    safari_hint: bool,
+) -> CaptureNote {
+    let title = x_title(input.title.as_deref(), post)
         .or_else(|| {
             // A plain post has no title, so make one from its opening words —
             // enough to recognise in a listing, not a whole sentence.
@@ -3185,7 +3484,7 @@ pub fn build_x_note(input: &CaptureInput, post: &XPost, now_rfc3339: &str) -> Ca
     }
     if let Some(preview) = post.article_preview.as_deref() {
         body.push_str(preview.trim());
-        body.push_str("\n\n*This is the opening of an X Article. The full text is on X.*\n");
+        body.push_str(&format!("\n\n*{}*\n", x_preview_notice(safari_hint)));
     } else if !is_self_link_only(&post.text) {
         body.push_str(post.text.trim());
         body.push('\n');
@@ -3212,18 +3511,226 @@ pub fn build_x_note(input: &CaptureInput, post: &XPost, now_rfc3339: &str) -> Ca
 /// person collide into `Name-1.md`. The syndication endpoint knows the real
 /// title; this decides when to prefer it.
 ///
-/// Deliberately narrow. A post genuinely titled "Notes on X" must survive, so
-/// the handle-in-parens shape has to be present — matching a bare " on X"
-/// suffix would eat real titles.
+/// Matched on SHAPE, not on words. X localises the connective — "on X", "på
+/// X", "auf X", "sur X" — so an English-only check let every non-English
+/// device keep the chrome as its title. Three shapes, none of which names a
+/// language:
+///
+/// * a trailing ` / X` (or ` / Twitter`), the suffix X appends to every page
+///   title: `Katelyn Lesse på X: The new set of problems… / X`,
+///   `Name on X: "…" / X`, `Name (@handle) / X`;
+/// * `(@handle) <word> X` at the end, or followed by a colon;
+/// * `@handle <word> X`, seen from some share sheets.
+///
+/// Still deliberately narrow. A post genuinely titled "Notes on X" or "On X: a
+/// reckoning" must survive, so a bare " on X" is never enough — it takes the
+/// site suffix or a handle to call a title chrome.
 pub fn is_x_chrome_title(title: &str) -> bool {
-    let t = title.trim();
-    let lower = t.to_lowercase();
-    // `Name (@handle) on X` / `… on Twitter`, the two shapes X has shipped.
-    if t.contains("(@") && (lower.ends_with(") on x") || lower.ends_with(") on twitter")) {
+    let lower = title.trim().to_lowercase();
+    let is_site = |s: &str| s == "x" || s == "twitter";
+
+    if lower.rsplit_once(" / ").is_some_and(|(_, tail)| is_site(tail.trim())) {
         return true;
     }
-    // `@handle on X`, seen from some share sheets.
-    t.starts_with('@') && (lower.ends_with(" on x") || lower.ends_with(" on twitter"))
+
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        let handle_in_parens = token.starts_with("(@") && token.ends_with(')');
+        let leading_handle = i == 0 && token.starts_with('@');
+        if !handle_in_parens && !leading_handle {
+            continue;
+        }
+        // One connective word in most languages; allow two ("no X" / "en el X").
+        for gap in 1..=2 {
+            let Some(site) = tokens.get(i + gap + 1) else { break };
+            let closes_the_title = i + gap + 2 == tokens.len();
+            if is_site(site) && closes_the_title {
+                return true;
+            }
+            // `Name (@handle) on X: "the post"` — the older, suffix-less form.
+            if handle_in_parens && site.strip_suffix(':').is_some_and(is_site) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`is_x_chrome_title`], with the post's metadata to lean on.
+///
+/// One shape cannot be told from a real title on its own: `<name> <word> X:
+/// <subject>`, with no ` / X` after it. Readability produces exactly that — it
+/// strips the site suffix from the page `<title>` — and so does "Why I left X:
+/// three years on". What separates them is the NAME: chrome opens with the
+/// author's display name, and syndication says what that is. So the shape is
+/// accepted only when the title starts with the name of the person who posted
+/// it.
+fn is_x_chrome_title_of(title: &str, post: &XPost) -> bool {
+    if is_x_chrome_title(title) {
+        return true;
+    }
+    let Some(name) = post.author_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let Some(rest) = title.trim().strip_prefix(name) else { return false };
+    // `<connective> X:` — one or two words, then the site and a colon. The
+    // colon may be spaced off, as French typography has it.
+    let before_colon = rest.split(':').next().unwrap_or_default();
+    if before_colon.len() == rest.len() {
+        return false; // No colon at all.
+    }
+    let words: Vec<String> = before_colon.split_whitespace().map(str::to_lowercase).collect();
+    matches!(words.len(), 2 | 3)
+        && words.last().is_some_and(|w| w == "x" || w == "twitter")
+}
+
+/// The post's subject, recovered from X's own page title.
+///
+/// `<name> <word> X: <subject> / X` carries the subject between the colon and
+/// the suffix. It is the fallback for when syndication has no title to offer:
+/// better to name the capture after what the post says than after its URL.
+/// Only meaningful for a title already judged to be chrome.
+fn x_subject_from_chrome_title(title: &str) -> Option<String> {
+    let t = title.trim();
+    let head = match t.rsplit_once(" / ") {
+        Some((head, tail)) if matches!(tail.trim().to_lowercase().as_str(), "x" | "twitter") => head,
+        _ => t,
+    };
+    let (_, subject) = head.split_once(':')?;
+    let subject = subject
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{ab}' | '\u{bb}' | '\u{300c}' | '\u{300d}'))
+        .trim();
+    (!subject.is_empty()).then(|| subject.to_string())
+}
+
+/// Letters and digits only, lower-cased.
+///
+/// What is left when everything two renderings of the same sentence can
+/// disagree about is taken away: whitespace, case, straight versus curly
+/// quotes, dashes, an ellipsis.
+fn letters_only(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Does this extraction contain the Article that syndication describes?
+///
+/// Syndication carries the Article's opening (`preview_text`, ~200
+/// characters). A genuine extraction of the same Article necessarily contains
+/// those words; X's login wall, a cookie interstitial or a "something went
+/// wrong" page does not. That makes the preview a positive check on the
+/// extraction that needs no knowledge of what any particular wall looks like —
+/// which matters, because the wall is X's to redesign.
+///
+/// Compared on letters and digits only, against the extraction's TEXT rather
+/// than its markdown (a link inside the opening would otherwise interleave its
+/// URL). The probe is 40 letters: long enough that page chrome cannot contain
+/// it by accident, short enough to sit well inside the preview's truncation.
+/// The next two 40-letter stretches are accepted as well, in case the preview
+/// opens with something the page renders separately.
+///
+/// `true` whenever there is nothing to check against — a plain post, an
+/// Article with no preview, or a preview too short to be evidence. Missing
+/// metadata must never cost a capture; the endpoint is undocumented.
+fn x_extraction_matches_preview(article: &Article, post: &XPost) -> bool {
+    const PROBE: usize = 40;
+    const MIN_EVIDENCE: usize = 16;
+
+    if post.article_title.is_none() {
+        return true;
+    }
+    let Some(preview) = post.article_preview.as_deref() else { return true };
+    let preview: Vec<char> = letters_only(preview).chars().collect();
+    if preview.len() < MIN_EVIDENCE {
+        return true;
+    }
+    let body = letters_only(&dom_query::Document::fragment(article.html.as_str()).root().text());
+    preview
+        .chunks(PROBE)
+        .take(3)
+        .enumerate()
+        // A trailing partial chunk is too short to prove anything — except the
+        // first, which is all a short preview has.
+        .filter(|(i, chunk)| *i == 0 || chunk.len() == PROBE)
+        .any(|(_, chunk)| body.contains(&chunk.iter().collect::<String>()))
+}
+
+/// Extract an X post's article, enrich it — and refuse it when it is not the
+/// article syndication describes.
+///
+/// The one entry point for every X capture, so the check cannot be skipped by
+/// a caller that extracts for itself. `None` means "no article here": the
+/// caller tries its next source, and ends on the preview note.
+pub fn extract_x_article(html: &str, url: &str, post: &XPost) -> Option<Article> {
+    let mut article = extract_article(html, url)?;
+    if !x_extraction_matches_preview(&article, post) {
+        return None;
+    }
+    enrich_x_article(&mut article, post);
+    Some(article)
+}
+
+/// An X Article's preview as a standalone HTML document — the "Article (HTML)"
+/// counterpart of [`build_x_note`], for when the full text could not be had.
+///
+/// `None` for anything that is not an Article with a preview: a plain post has
+/// no long-form text to stand in for, and keeps the markdown metadata note.
+///
+/// The same shape as the saved-link card (`build_card_html_document`), because
+/// it is the same kind of thing: honest about not being the article, and
+/// written in the format the user picked. Without it the HTML format's
+/// fallback for a walled Article was that generic card, built from the WALL's
+/// `og:` tags — chrome for a title, no author, no date, no preview — while
+/// syndication held all of them.
+pub fn build_x_preview_html_document(input: &CaptureInput, post: &XPost) -> Option<String> {
+    build_x_preview_html_with_hint(input, post, SAFARI_CARRIES_THE_RENDERED_PAGE)
+}
+
+fn build_x_preview_html_with_hint(
+    input: &CaptureInput,
+    post: &XPost,
+    safari_hint: bool,
+) -> Option<String> {
+    post.article_title.as_ref()?;
+    let preview = post.article_preview.as_deref()?.trim();
+    let title = x_title(input.title.as_deref(), post)?;
+
+    let mut meta: Vec<String> = Vec::new();
+    match (post.author_name.as_deref(), post.author_handle.as_deref()) {
+        (Some(name), Some(handle)) => {
+            meta.push(format!("By {} (@{})", escape_html_text(name), escape_html_text(handle)))
+        }
+        (Some(name), None) => meta.push(format!("By {}", escape_html_text(name))),
+        (None, Some(handle)) => meta.push(format!("By @{}", escape_html_text(handle))),
+        (None, None) => {}
+    }
+    if let Some(when) = post.created_at.as_deref() {
+        meta.push(escape_html_text(&friendly_date(when)));
+    }
+    meta.push("X".to_string());
+
+    let cover = post
+        .cover_image_url
+        .as_deref()
+        .map(|src| format!("<img class=\"hero\" src=\"{}\" alt=\"\">", escape_html_text(src)))
+        .unwrap_or_default();
+
+    Some(format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>{title}</title>{ARTICLE_HTML_STYLE}</head><body>\
+<p class=\"kind\">X Article · preview</p>\
+<h1>{title}</h1><p class=\"standfirst\">{preview}</p>\
+<p class=\"byline\">{byline}</p>{cover}\
+<p class=\"note\">{notice}</p>\
+<hr><p class=\"source\">Clipped from <a href=\"{src}\">{src}</a></p>\
+</body></html>\n",
+        title = escape_html_text(&title),
+        preview = escape_html_text(preview),
+        byline = meta.join(" · "),
+        notice = escape_html_text(&x_preview_notice(safari_hint)),
+        src = escape_html_text(&input.url),
+    ))
 }
 
 /// Fold what the syndication endpoint knows into an extraction.
@@ -3251,11 +3758,19 @@ pub fn enrich_x_article(article: &mut Article, post: &XPost) {
         let replaceable = article
             .title
             .as_deref()
-            .map(|t| t.trim().is_empty() || is_x_chrome_title(t))
+            .map(|t| t.trim().is_empty() || is_x_chrome_title_of(t, post))
             .unwrap_or(true);
         if replaceable {
             article.title = Some(real.to_string());
         }
+    } else if let Some(subject) = article
+        .title
+        .as_deref()
+        .filter(|t| is_x_chrome_title_of(t, post))
+        .and_then(x_subject_from_chrome_title)
+    {
+        // No syndication title to prefer, but the chrome carries the subject.
+        article.title = Some(subject);
     }
 
     if let Some(cover) = post.cover_image_url.as_deref() {
@@ -3290,7 +3805,7 @@ pub fn build_x_article_note(
         title: input
             .title
             .as_deref()
-            .filter(|t| !is_x_chrome_title(t))
+            .filter(|t| !is_x_chrome_title_of(t, post))
             .map(str::to_string),
         ..input.clone()
     };
@@ -4271,5 +4786,468 @@ https://example.com/blog/post</a></p></body></html>"
         );
     }
 
+}
+
+/// The logged-out page X serves for a long-form Article, as a share from a
+/// Swedish-locale iPhone received it: no article text at all, only section
+/// headings, each followed by a "Log in" and an "Open in the app" link with
+/// very long targets, plus the cover image and a full set of `og:` tags.
+#[cfg(test)]
+pub(crate) mod x_login_wall_fixture {
+    pub const URL: &str = "https://x.com/katelyn_lesse/status/2050000000000000001";
+    pub const PREVIEW: &str = "For most of the last decade, the hard problems in software \
+were about scale. That is no longer where the difficulty lives — \u{201c}good enough\u{201d} \
+infrastructure is a commodity, and the";
+
+    pub fn page() -> String {
+        let login = "https://x.com/i/flow/login?redirect_after_login=%2Fkatelyn_lesse%2Fstatus%2F2050000000000000001&input_flow_data=%7B%22requested_variant%22%3A%22eyJsYW5nIjoic3YifQ%3D%3D%22%7D";
+        let app = "https://x.com/i/redirect?url=twitter%3A%2F%2Fstatus%3Fid%3D2050000000000000001&t=1&cn=bG9nZ2VkX291dF93YWxs&sig=5f2c9b1e7a4d4c0e9b7f3a2d1c6e8f0a9b4c3d2e&iid=3f6c1d2ab4e94f0c8a7d";
+        let buttons = format!(
+            "<div class=\"css-175oi2r\"><a href=\"{login}\" role=\"link\">Logga in</a>\
+<a href=\"{app}\" role=\"link\">Öppna i appen</a></div>"
+        );
+        format!(
+            "<html lang=\"sv\"><head>\
+<title>Katelyn Lesse på X: The new set of problems for engineers to solve / X</title>\
+<meta property=\"og:title\" content=\"Katelyn Lesse på X: The new set of problems for engineers to solve / X\">\
+<meta property=\"og:description\" content=\"The new set of problems for engineers to solve\">\
+<meta property=\"og:image\" content=\"https://pbs.twimg.com/media/HCoverLoggedOut?format=jpg&amp;name=900x900\">\
+<meta property=\"og:site_name\" content=\"X (formerly Twitter)\">\
+<meta property=\"og:type\" content=\"article\">\
+<meta property=\"article:published_time\" content=\"2026-10-26T15:04:05.000Z\">\
+</head><body><div id=\"react-root\"><main role=\"main\"><article>\
+<section><h2>Artikel</h2>{buttons}</section>\
+<section><h2>Artikel</h2>\
+<img src=\"https://pbs.twimg.com/media/HCoverLoggedOut?format=jpg&amp;name=900x900\" alt=\"\" width=\"900\" height=\"506\">\
+{buttons}</section>\
+<section><h2>Konversation</h2>{buttons}</section>\
+</article></main></div></body></html>"
+        )
+    }
+
+    /// What the syndication endpoint says about the same post.
+    pub fn x_json() -> String {
+        format!(
+            "{{\"text\":\"https://t.co/abcDEF1234\",\
+\"created_at\":\"2026-10-26T15:04:05.000Z\",\
+\"user\":{{\"name\":\"Katelyn Lesse\",\"screen_name\":\"katelyn_lesse\"}},\
+\"article\":{{\"title\":\"The new set of problems for engineers to solve\",\
+\"preview_text\":{preview},\
+\"cover_media\":{{\"media_info\":{{\"original_img_url\":\"https://pbs.twimg.com/media/HCoverOriginal.jpg\"}}}}}}}}",
+            preview = serde_json::to_string(PREVIEW).unwrap()
+        )
+    }
+
+    /// The same post as a logged-in Safari hands it over: the real text.
+    pub fn logged_in_page() -> String {
+        let more: String = (0..8)
+            .map(|i| format!("<p>Section {i} of the argument, which carries on in ordinary prose for a few sentences so that the piece reads like the long-form article it is, with a point and a counterpoint.</p>"))
+            .collect();
+        format!(
+            "<html lang=\"sv\"><head>\
+<title>Katelyn Lesse på X: The new set of problems for engineers to solve / X</title>\
+<meta property=\"og:type\" content=\"article\"></head><body><main><article>\
+<h2>The new set of problems for engineers to solve</h2>\
+<p>For most of the last decade, the hard problems in software were about <a href=\"https://example.com/scale\">scale</a>. \
+That is no longer where the difficulty lives \u{2014} \"good enough\" infrastructure is a commodity, \
+and the interesting failures have moved up the stack.</p>{more}\
+</article></main></body></html>"
+        )
+    }
+}
+
+#[cfg(test)]
+mod x_login_wall_tests {
+    use super::x_login_wall_fixture as wall;
+    use super::*;
+
+    #[test]
+    fn the_login_wall_is_not_an_article() {
+        let got = extract_article(&wall::page(), wall::URL);
+        assert!(
+            got.is_none(),
+            "a login wall was accepted as an article:\n{}",
+            got.map(|a| format!("{}\n---\n{}", a.markdown, a.html)).unwrap_or_default()
+        );
+    }
+
+    fn post() -> XPost {
+        parse_x_post(&wall::x_json())
+    }
+
+    fn shared(title: &str) -> CaptureInput {
+        CaptureInput {
+            url: wall::URL.to_string(),
+            title: Some(title.to_string()),
+            selection_text: None,
+            tags: vec![],
+        }
+    }
+
+    const CHROME: &str = "Katelyn Lesse på X: The new set of problems for engineers to solve / X";
+
+    // ---- the X path --------------------------------------------------------
+
+    #[test]
+    fn the_x_path_refuses_the_login_wall() {
+        assert!(extract_x_article(&wall::page(), wall::URL, &post()).is_none());
+    }
+
+    #[test]
+    fn the_x_path_keeps_an_extraction_that_opens_like_the_article() {
+        // What a logged-in Safari shares. The preview differs from the page in
+        // every way two renderings can — curly quotes against straight, an em
+        // dash, a link in the middle of the sentence — and must still match.
+        let article = extract_x_article(&wall::logged_in_page(), wall::URL, &post())
+            .expect("the real article must be kept");
+        assert!(article.markdown.contains("Section 7 of the argument"), "{}", article.markdown);
+        assert_eq!(
+            article.title.as_deref(),
+            Some("The new set of problems for engineers to solve"),
+            "the Swedish page chrome was kept as the title"
+        );
+        assert!(
+            article.markdown.starts_with("![](https://pbs.twimg.com/media/HCoverOriginal.jpg)"),
+            "enrichment must still run: {}",
+            article.markdown
+        );
+    }
+
+    #[test]
+    fn real_prose_that_is_not_this_article_is_refused() {
+        // The check is not "is there enough text" — the generic bar asks that.
+        // It is "is this the article". A long, perfectly readable page about
+        // something else (an interstitial, a different post) is still refused.
+        let other: String = (0..10)
+            .map(|i| format!("<p>Paragraph {i} of an entirely different piece of writing, long enough and ordinary enough to pass for an article on its own merits.</p>"))
+            .collect();
+        let page = format!("<html><body><article><h1>Something else</h1>{other}</article></body></html>");
+        assert!(extract_article(&page, wall::URL).is_some(), "fixture must be a real article");
+        assert!(extract_x_article(&page, wall::URL, &post()).is_none());
+    }
+
+    #[test]
+    fn nothing_to_check_against_never_costs_a_capture() {
+        // The endpoint is undocumented. No metadata, a plain post, an Article
+        // with no preview, a preview too short to prove anything: each leaves
+        // the extraction exactly as the generic path would have it.
+        let page = wall::logged_in_page();
+        let no_preview = XPost { article_preview: None, ..post() };
+        let tiny_preview = XPost { article_preview: Some("Hello.".into()), ..post() };
+        let plain = XPost { article_title: None, article_preview: None, ..post() };
+        for (label, p) in [
+            ("no metadata", XPost::default()),
+            ("plain post", plain),
+            ("no preview", no_preview),
+            ("tiny preview", tiny_preview),
+        ] {
+            assert!(extract_x_article(&page, wall::URL, &p).is_some(), "{label} lost the capture");
+        }
+    }
+
+    #[test]
+    fn the_preview_may_open_with_something_the_page_renders_separately() {
+        // E.g. the title folded into the preview. The second 40-letter stretch
+        // still places it.
+        let p = XPost {
+            article_preview: Some(format!("A kicker the page shows elsewhere, in its own element. {}", wall::PREVIEW)),
+            ..post()
+        };
+        assert!(extract_x_article(&wall::logged_in_page(), wall::URL, &p).is_some());
+    }
+
+    // ---- the preview note --------------------------------------------------
+
+    #[test]
+    fn the_wall_ends_as_the_preview_note_in_markdown() {
+        let note = build_x_note_with_hint(&shared(CHROME), &post(), "2026-11-28T10:00:00Z", true);
+        let c = &note.contents;
+        assert_eq!(note.rel_path, "Inbox/The new set of problems for engineers to solve.md");
+        assert!(c.contains("title: \"The new set of problems for engineers to solve\""), "{c}");
+        assert!(c.contains("author: \"Katelyn Lesse\""), "{c}");
+        assert!(c.contains("posted_at: \"2026-10-26T15:04:05.000Z\""), "{c}");
+        assert!(c.contains("![](https://pbs.twimg.com/media/HCoverOriginal.jpg)"), "{c}");
+        assert!(c.contains(wall::PREVIEW), "{c}");
+        assert!(c.contains("This is the opening of an X Article. The full text is on X."), "{c}");
+        assert!(c.contains("open the post in Safari while logged in to X"), "{c}");
+    }
+
+    #[test]
+    fn the_wall_ends_as_the_preview_document_in_html() {
+        let doc = build_x_preview_html_with_hint(&shared(CHROME), &post(), true).expect("a document");
+        assert!(doc.starts_with("<!doctype html>"), "{doc}");
+        assert!(doc.contains("<h1>The new set of problems for engineers to solve</h1>"), "{doc}");
+        assert!(doc.contains("By Katelyn Lesse (@katelyn_lesse) · Oct 26, 2026 · X"), "{doc}");
+        assert!(doc.contains("class=\"hero\" src=\"https://pbs.twimg.com/media/HCoverOriginal.jpg\""), "{doc}");
+        assert!(doc.contains("This is the opening of an X Article. The full text is on X."), "{doc}");
+        assert!(doc.contains("open the post in Safari while logged in to X"), "{doc}");
+        // It says what it is, above the title — not dressed as the article.
+        assert!(doc.contains("<p class=\"kind\">X Article · preview</p>"), "{doc}");
+
+        // And it is one of OUR captures: the Inbox row and "Open original"
+        // read the header and the footer back out.
+        let meta = article_card_meta(&doc).expect("a capture the list row can read");
+        assert_eq!(meta.title.as_deref(), Some("The new set of problems for engineers to solve"));
+        assert_eq!(meta.source_url.as_deref(), Some(wall::URL));
+        assert!(meta.excerpt.is_some_and(|x| x.starts_with("For most of the last decade")));
+        // The cover is where the thumbnail sweep looks for it.
+        assert!(article_image_urls(&doc)
+            .iter()
+            .any(|u| u == "https://pbs.twimg.com/media/HCoverOriginal.jpg"));
+    }
+
+    #[test]
+    fn the_safari_advice_is_only_given_where_it_is_true() {
+        // Only the iOS share extension receives the rendered page from Safari.
+        // A note written on a Mac must not send its reader to do something
+        // that will produce this same note again.
+        let note = build_x_note_with_hint(&shared(CHROME), &post(), "2026-11-28T10:00:00Z", false);
+        assert!(note.contents.contains("The full text is on X."), "{}", note.contents);
+        assert!(!note.contents.contains("Safari"), "{}", note.contents);
+        let doc = build_x_preview_html_with_hint(&shared(CHROME), &post(), false).unwrap();
+        assert!(!doc.contains("Safari"), "{doc}");
+        // This test binary is not built for iOS, so the public builders — the
+        // ones the FFI calls — must be the hint-free ones here.
+        assert!(!SAFARI_CARRIES_THE_RENDERED_PAGE);
+        assert_eq!(build_x_preview_html_document(&shared(CHROME), &post()).unwrap(), doc);
+    }
+
+    #[test]
+    fn a_plain_post_has_no_preview_document() {
+        let plain = XPost { article_title: None, article_preview: None, ..post() };
+        assert!(build_x_preview_html_document(&shared(CHROME), &plain).is_none());
+        let no_preview = XPost { article_preview: None, ..post() };
+        assert!(build_x_preview_html_document(&shared(CHROME), &no_preview).is_none());
+    }
+
+    // ---- titles --------------------------------------------------------------
+
+    #[test]
+    fn page_chrome_is_recognised_whatever_language_the_device_speaks() {
+        for t in [
+            // Swedish — the reported capture.
+            CHROME,
+            // English, the same shape.
+            "Katelyn Lesse on X: \"The new set of problems for engineers to solve\" / X",
+            // German, with its own quotes.
+            "Katelyn Lesse auf X: \u{201e}The new set of problems for engineers to solve\u{201c} / X",
+            // French, Spanish, and a two-word connective.
+            "Katelyn Lesse sur X : « Les nouveaux problèmes » / X",
+            "Katelyn Lesse en X: \"Los nuevos problemas\" / X",
+            // The handle shape, localised.
+            "Katelyn Lesse (@katelyn_lesse) på X",
+            "Katelyn Lesse (@katelyn_lesse) auf X",
+            "Katelyn Lesse (@katelyn_lesse) / X",
+            "Katelyn Lesse (@katelyn_lesse) on X: \"The new set of problems\"",
+            "@katelyn_lesse på X",
+            // The old name.
+            "Katelyn Lesse on Twitter: \"hello\" / Twitter",
+        ] {
+            assert!(is_x_chrome_title(t), "should be chrome: {t}");
+        }
+    }
+
+    #[test]
+    fn real_titles_that_mention_x_still_survive() {
+        // Mirrors `a_real_title_that_merely_mentions_x_survives`, extended with
+        // the shapes the wider match could plausibly have eaten.
+        for t in [
+            "Notes on X",
+            "A field guide to X",
+            "What Elon did on Twitter",
+            "On X: a reckoning",
+            "Why I left X: three years on",
+            "Plan X / Plan Y",
+            "The (@mention) problem on social media",
+            "The new set of problems for engineers to solve",
+        ] {
+            assert!(!is_x_chrome_title(t), "wrongly flagged as chrome: {t}");
+        }
+    }
+
+    #[test]
+    fn the_subject_is_recovered_from_chrome_when_syndication_is_down() {
+        // Without the endpoint there is no real title to prefer. Naming the
+        // capture after its URL would be worse than what the chrome itself
+        // says the post is about.
+        for (chrome, subject) in [
+            (CHROME, "The new set of problems for engineers to solve"),
+            ("Name on X: \"A quoted subject\" / X", "A quoted subject"),
+            ("Name auf X: \u{201e}Ein Thema\u{201c} / X", "Ein Thema"),
+        ] {
+            assert_eq!(x_title(Some(chrome), &XPost::default()).as_deref(), Some(subject));
+        }
+        // What readability hands over: the same title with ` / X` stripped.
+        // Only the author's name tells that apart from a real title.
+        let stripped = "Katelyn Lesse på X: The new set of problems for engineers to solve";
+        assert!(!is_x_chrome_title(stripped), "undecidable without the author");
+        assert!(is_x_chrome_title_of(stripped, &post()));
+        assert!(is_x_chrome_title_of("Katelyn Lesse sur X : « Un sujet »", &post()));
+        for real in [
+            "Why I left X: three years on",
+            "Katelyn Lesse: the X interview",
+            "Katelyn Lesse and the trouble with X: a profile",
+        ] {
+            assert!(!is_x_chrome_title_of(real, &post()), "wrongly flagged as chrome: {real}");
+        }
+        // Chrome with no subject in it yields nothing rather than a guess.
+        assert_eq!(x_title(Some("Name (@handle) on X"), &XPost::default()), None);
+        // A real title the sharer supplied still wins over everything.
+        assert_eq!(x_title(Some("My own title"), &post()).as_deref(), Some("My own title"));
+    }
+}
+
+#[cfg(test)]
+mod link_chrome_tests {
+    use super::*;
+
+    const PROSE: &str = "An ordinary paragraph of an ordinary article, long enough to carry \
+a thought from one end to the other and to give the extractor something that reads like \
+writing rather than like a menu, which is the distinction the whole bar exists to draw.";
+
+    fn page(body: &str) -> String {
+        format!(
+            "<html><head><title>A piece</title></head><body><article><h1>A piece</h1>\
+<p>{PROSE}</p>{body}<p>{PROSE}</p></article></body></html>"
+        )
+    }
+
+    fn extract(body: &str) -> Article {
+        extract_article(&page(body), "https://example.com/post").expect("a real article")
+    }
+
+    // ---- adjacent links ----------------------------------------------------
+
+    #[test]
+    fn links_that_touch_are_separated_in_both_formats() {
+        let a = extract(
+            "<p><a href=\"https://example.com/login\">Log in</a><a href=\"https://example.com/app\">Open in the app</a></p>",
+        );
+        assert!(a.html.contains("Log in</a> <a"), "run together in html: {}", a.html);
+        assert!(
+            a.markdown.contains("[Log in](https://example.com/login) [Open in the app]"),
+            "run together in markdown: {}",
+            a.markdown
+        );
+        assert!(!a.markdown.contains(")["), "{}", a.markdown);
+    }
+
+    #[test]
+    fn the_separator_is_in_the_markup_not_the_stylesheet() {
+        // A saved file is opened in Quick Look, Safari, another reader. A CSS
+        // rule holds only where our stylesheet is honoured — and `a + a` would
+        // also push apart two links with words between them, since a text node
+        // is not a sibling as far as CSS is concerned.
+        assert!(!ARTICLE_HTML_STYLE.contains("a+a"), "{ARTICLE_HTML_STYLE}");
+        let a = extract("<p><a href=\"/one\">One</a><a href=\"/two\">Two</a><a href=\"/three\">Three</a></p>");
+        let doc = build_article_html_document(&a, None, "https://example.com/post");
+        assert!(doc.contains("One</a> <a"), "{doc}");
+        assert!(doc.contains("Two</a> <a"), "{doc}");
+    }
+
+    #[test]
+    fn links_inside_a_sentence_are_left_exactly_as_written() {
+        let a = extract(
+            "<p>Read <a href=\"/one\">the first</a> and <a href=\"/two\">the second</a>, \
+then <a href=\"/three\">the third</a>/<a href=\"/four\">fourth</a>.</p>",
+        );
+        assert!(a.html.contains("the first</a> and <a"), "{}", a.html);
+        assert!(a.html.contains("the second</a>, then <a"), "{}", a.html);
+        // Authored punctuation between two links is content, not an accident.
+        assert!(a.html.contains("the third</a>/<a"), "{}", a.html);
+    }
+
+    // ---- headings over nothing --------------------------------------------
+
+    #[test]
+    fn a_heading_over_nothing_but_loose_links_is_dropped() {
+        let a = extract(
+            "<h2>Conversation</h2><div><a href=\"/login\">Log in</a><a href=\"/app\">Open in the app</a></div>\
+<h2>Entirely empty</h2>\
+<h2>A real section</h2><p>With something to say for itself, in words.</p>",
+        );
+        assert!(!a.markdown.contains("Conversation"), "{}", a.markdown);
+        assert!(!a.html.contains("Conversation"), "{}", a.html);
+        assert!(!a.markdown.contains("Entirely empty"), "{}", a.markdown);
+        // Readability usually discards the buttons themselves as link-dense;
+        // what it left behind was the label, promising a section over nothing.
+        // (The login wall is the case where the buttons survive as well.)
+        let (tidied, _) = tidy_link_chrome(
+            "<h2>Conversation</h2><div><a href=\"/login\">Log in</a><a href=\"/app\">Open in the app</a></div>\
+<h2>Kept</h2><p>Words.</p>",
+        );
+        assert!(!tidied.contains("Conversation"), "{tidied}");
+        assert!(tidied.contains("Log in</a> <a"), "the links are not ours to delete: {tidied}");
+        assert!(tidied.contains("<h2>Kept</h2>"), "{tidied}");
+        assert!(a.markdown.contains("## A real section"), "{}", a.markdown);
+    }
+
+    #[test]
+    fn a_heading_over_real_content_is_kept() {
+        let a = extract(
+            "<h2>Further reading</h2><ul><li><a href=\"/a\">A related piece</a></li><li><a href=\"/b\">Another one</a></li></ul>\
+<h2>The chart</h2><img src=\"https://example.com/chart.png\" alt=\"\" width=\"800\" height=\"400\">\
+<h2>Part two</h2><h3>Background</h3><p>Prose under a sub-heading belongs to its parent too.</p>",
+        );
+        // A LIST of links is an authored section, not page furniture.
+        assert!(a.markdown.contains("## Further reading"), "{}", a.markdown);
+        assert!(a.markdown.contains("## The chart"), "{}", a.markdown);
+        assert!(a.markdown.contains("## Part two"), "{}", a.markdown);
+        assert!(a.markdown.contains("### Background"), "{}", a.markdown);
+    }
+
+    // ---- the visible-text bar ---------------------------------------------
+
+    #[test]
+    fn urls_do_not_count_as_article_text() {
+        // The generic form of the login wall: a page of buttons whose targets
+        // are long. Well over 400 characters of markdown, a few dozen of text.
+        let long = "x".repeat(180);
+        let buttons: String = (0..6)
+            .map(|i| format!("<div><a href=\"https://example.com/go?to={long}{i}\">Sign in</a><a href=\"https://example.com/app?to={long}{i}\">Get the app</a></div>"))
+            .collect();
+        let page = format!(
+            "<html><head><title>Members</title></head><body><main><article>\
+<h2>Members only</h2>{buttons}<img src=\"https://example.com/{long}.jpg\" alt=\"\" width=\"800\" height=\"400\">\
+</article></main></body></html>"
+        );
+        assert!(extract_article(&page, "https://example.com/members").is_none());
+    }
+
+    #[test]
+    fn a_short_but_real_post_still_passes() {
+        // The floor is 200 visible characters — half the markdown bar. A post
+        // of two short paragraphs and a photo is over 400 in markdown (as it
+        // always had to be) and well clear of 200 in prose.
+        let page = "<html><head><title>Short</title></head><body><article><h1>Short</h1>\
+<p>We shipped the thing today. It took eleven weeks, three rewrites and one very long \
+weekend, and it is finally the product we set out to make when we started. Nobody on the \
+team expected it to take this long.</p>\
+<img src=\"https://example.com/team.jpg\" alt=\"The team\" width=\"1200\" height=\"800\">\
+<p>Thank you to everyone who tested the early builds and told us, kindly and at length, \
+what was wrong with them. Next week we start on the list you gave us.</p>\
+</article></body></html>";
+        let a = extract_article(page, "https://example.com/short").expect("a short real post");
+        assert!(a.markdown.chars().count() < 600, "fixture should be short: {}", a.markdown.len());
+    }
+
+    #[test]
+    fn link_text_inside_prose_counts_as_text() {
+        // A link-dense paragraph is still writing. Only links ALONE in their
+        // block are discounted — otherwise a well-cited post would be measured
+        // as if its citations were holes.
+        let cited = "<p>As <a href=\"/a\">the first study of the question</a> found, and \
+<a href=\"/b\">a second, larger replication</a> confirmed, and \
+<a href=\"/c\">the authors' own follow-up three years later</a> then complicated, \
+the effect is <a href=\"/d\">real but considerably smaller than first reported</a>, \
+and <a href=\"/e\">depends heavily on how the outcome is measured</a> in practice.</p>";
+        let (_, found) = tidy_link_chrome(cited);
+        assert!(found.visible_chars > 250, "{found:?}");
+        let (_, nav) = tidy_link_chrome(
+            "<ul><li><a href=\"/a\">The first study of the question</a></li>\
+<li><a href=\"/b\">A second, larger replication</a></li></ul>",
+        );
+        assert_eq!(nav.visible_chars, 0, "a list of bare links is not prose");
+    }
 }
 

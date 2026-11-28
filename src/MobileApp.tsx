@@ -12,6 +12,7 @@ import { LibraryBrowser } from "@/components/mobile/LibraryBrowser";
 import { useNotificationRoute } from "@/components/mobile/useNotificationRoute";
 import { RecoverRecordingSheet } from "@/components/mobile/RecoverRecordingSheet";
 import { startRecordingEvents, syncRecordingState } from "@/lib/recording-controller";
+import { startAudioEvents, syncAudioState } from "@/lib/audio-controller";
 import { Reader } from "@/components/mobile/Reader";
 import { useNativeNavShell } from "@/components/mobile/useNativeNavShell";
 import {
@@ -77,6 +78,18 @@ export function MobileApp() {
   useEffect(() => {
     if (grantState === "granted") void syncRecordingState();
   }, [grantState]);
+  // Playing a recording back: the third thing that outlives every screen.
+  // Its events feed the session here, and the native player is asked where
+  // it stands on each return to the foreground — the web layer sleeps while
+  // the screen is locked, which is exactly when a recording plays to its end.
+  useEffect(() => startAudioEvents(), []);
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void syncAudioState();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
 
   useNotificationRoute(grantState);
   // The badge is recounted on every return to the foreground: reading is

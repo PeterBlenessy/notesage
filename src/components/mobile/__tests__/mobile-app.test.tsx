@@ -106,6 +106,16 @@ const ALLOWED = new Set([
   "ios_inbox_unread_count",
   "ios_consume_launch_route",
   "ios_open_settings",
+  // Playing a recording back. Reads one audio file by sanitised rel path and
+  // writes nothing to the library — the position is remembered on the device.
+  "ios_audio_play",
+  "ios_audio_pause",
+  "ios_audio_resume",
+  "ios_audio_stop",
+  "ios_audio_seek",
+  "ios_audio_skip",
+  "ios_audio_set_rate",
+  "ios_audio_state",
 ]);
 
 /** Commands that would mutate paths OUTSIDE the granted library, or reach

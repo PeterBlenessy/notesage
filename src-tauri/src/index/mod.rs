@@ -20,7 +20,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
-use file_scanner::{has_dotfolder_component, is_indexable, scan_files};
+use file_scanner::{has_dotfolder_component, is_indexable, is_markdown_path, scan_files};
 use fs_access::{FileAccess, FileStat, RealFs};
 use reindex_queue::ReindexEntry;
 pub use reindex_queue::process_reindex_queue;
@@ -38,11 +38,12 @@ pub(super) type DbHandle = Arc<Mutex<Connection>>;
 /// a registry lock.**
 ///
 /// 1. *Registry / bookkeeping locks* — `global_db`, `project_dbs`,
-///    `reindex_queue`, `processing`, `reindex_counts`. These are leaves: they
-///    are held only long enough to clone a [`DbHandle`] out, insert or remove
-///    one, or read/update a small value, and nothing else is locked while one
-///    is held. (`link_scope_roots()` takes `project_dbs` this way, so it is
-///    safe to call from anywhere, including while a connection is locked.)
+///    `library_roots`, `reindex_queue`, `processing`, `reindex_counts`. These
+///    are leaves: they are held only long enough to clone a [`DbHandle`] out,
+///    insert or remove one, or read/update a small value, and nothing else is
+///    locked while one is held. (`link_scope_roots()` takes `project_dbs` and
+///    then `library_roots` this way, one after the other, so it is safe to
+///    call from anywhere, including while a connection is locked.)
 /// 2. *Content connections* — the `Mutex` inside a [`DbHandle`]. Taken per
 ///    unit of work (one file's rows, one query, one commit) and released in
 ///    between, so a full reindex pass and queries on the same database
@@ -61,6 +62,11 @@ pub struct IndexState {
     pub(super) global_db: Mutex<Option<DbHandle>>,
     /// Per-project index DB connections (project_path → connection)
     pub(super) project_dbs: Mutex<HashMap<PathBuf, DbHandle>>,
+    /// The library root(s) the frontend reported (`index_set_library_roots`):
+    /// the folders the global pass walks and the link graph covers besides
+    /// the projects. `None` until it has, and then [`Self::library_roots`]
+    /// falls back to `~/Notesage`.
+    pub(super) library_roots: Mutex<Option<Vec<PathBuf>>>,
     /// Standalone link-graph DB connection (~/.notesage/links.db).
     /// Deliberately separate from the content index (ADR 0002/0003) — it holds
     /// the cross-project link graph and must never feed AI context.
@@ -78,6 +84,7 @@ impl IndexState {
         Self {
             global_db: Mutex::new(None),
             project_dbs: Mutex::new(HashMap::new()),
+            library_roots: Mutex::new(None),
             links_db: Mutex::new(None),
             reindex_queue: Mutex::new(Vec::new()),
             processing: Mutex::new(false),
@@ -86,9 +93,9 @@ impl IndexState {
     }
 
     /// In-scope roots for the link graph (ADR 0003): every registered project
-    /// root plus the `~/Notesage` library root. Explorer folders are NOT
-    /// registered as project DBs, so they are excluded here — the load-bearing
-    /// gate that keeps explorer content out of `links.db`.
+    /// root plus the library root(s) (see [`Self::library_roots`]). Explorer
+    /// folders are NOT registered as project DBs, so they are excluded here —
+    /// the load-bearing gate that keeps explorer content out of `links.db`.
     pub(super) fn link_scope_roots(&self) -> Vec<String> {
         let mut roots: Vec<String> = self
             .project_dbs
@@ -96,10 +103,37 @@ impl IndexState {
             .keys()
             .map(|p| p.to_string_lossy().to_string())
             .collect();
-        if let Some(home) = dirs::home_dir() {
-            roots.push(home.join("Notesage").to_string_lossy().to_string());
-        }
+        roots.extend(
+            self.library_roots()
+                .iter()
+                .map(|root| root.to_string_lossy().to_string()),
+        );
         roots
+    }
+
+    /// The library root(s): what the frontend reported, else `~/Notesage`.
+    ///
+    /// The library is not always `~/Notesage`: with iCloud sync on it is a
+    /// folder under `~/Library/Mobile Documents/`, and the notes root can be
+    /// set to any folder. The Inbox, the recordings and loose notes live
+    /// directly in it and belong to no project, so this is the only way they
+    /// are found by a pass.
+    pub(super) fn library_roots(&self) -> Vec<PathBuf> {
+        self.library_roots_with_home(dirs::home_dir().as_deref())
+    }
+
+    /// [`Self::library_roots`] with the home directory passed in (tests).
+    fn library_roots_with_home(&self, home: Option<&Path>) -> Vec<PathBuf> {
+        resolve_library_roots(self.library_roots.lock().as_deref(), home)
+    }
+
+    /// Record the library root(s) the frontend reported, normalised (see
+    /// [`normalize_library_roots`]). Returns whether the effective roots
+    /// changed.
+    pub(super) fn set_library_roots(&self, roots: &[String], home: Option<&Path>) -> bool {
+        let before = self.library_roots_with_home(home);
+        *self.library_roots.lock() = Some(normalize_library_roots(roots, home));
+        self.library_roots_with_home(home) != before
     }
 
     /// Ensure the standalone links DB is open, returning early if it can't be
@@ -120,7 +154,7 @@ impl IndexState {
     }
 
     /// Index (or re-index) the link edges for a single file into `links.db`,
-    /// scope-gated to projects + `~/Notesage` (ADR 0003). A no-op for
+    /// scope-gated to projects + the library root(s) (ADR 0003). A no-op for
     /// out-of-scope (explorer) paths, non-markdown files, and unreadable files.
     ///
     /// Takes the content the caller has already read for the content index,
@@ -143,7 +177,7 @@ impl IndexState {
         in_pass: bool,
     ) -> bool {
         // Only markdown documents participate in the link graph.
-        if !file_path.ends_with(".md") {
+        if !is_markdown_path(file_path) {
             return false;
         }
         let scope_roots = self.link_scope_roots();
@@ -182,9 +216,9 @@ impl IndexState {
     }
 
     /// True when `file_path` participates in the link graph: a markdown
-    /// document inside a project or `~/Notesage` (ADR 0003).
+    /// document inside a project or a library root (ADR 0003).
     fn is_link_source(&self, file_path: &str) -> bool {
-        file_path.ends_with(".md")
+        is_markdown_path(file_path)
             && links::is_path_in_scope(file_path, &self.link_scope_roots())
     }
 
@@ -280,6 +314,60 @@ impl IndexState {
         let queue_len = self.reindex_queue.lock().len();
         (global_ok, project_count, queue_len)
     }
+}
+
+/// The folder the library lives in when nothing else is known.
+const DEFAULT_LIBRARY_FOLDER: &str = "Notesage";
+
+/// The library root(s) in effect: the configured ones, or `<home>/Notesage`
+/// when none were reported (or none of the reported ones was usable).
+fn resolve_library_roots(configured: Option<&[PathBuf]>, home: Option<&Path>) -> Vec<PathBuf> {
+    match configured {
+        Some(roots) if !roots.is_empty() => roots.to_vec(),
+        _ => home
+            .map(|home| vec![home.join(DEFAULT_LIBRARY_FOLDER)])
+            .unwrap_or_default(),
+    }
+}
+
+/// Clean up the roots the frontend reported.
+///
+/// - Trailing separators go, so a root compares equal to the paths a scan
+///   builds from it.
+/// - A path that is not absolute is dropped (an unexpanded `~/Notesage`, sent
+///   before the home directory was known, would be read relative to the
+///   working directory).
+/// - The home directory, and any folder above it, is dropped: the pass walks
+///   its roots recursively, and "the library" must never mean `~/Library`,
+///   `~/Downloads` and everything else under the home directory.
+/// - A root inside another root is dropped: the outer one already covers it,
+///   and walking it again would list its files twice.
+///
+/// The order of the remaining roots is kept.
+fn normalize_library_roots(roots: &[String], home: Option<&Path>) -> Vec<PathBuf> {
+    let mut cleaned: Vec<PathBuf> = Vec::new();
+    for raw in roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Re-collecting the components drops trailing and doubled separators.
+        let path: PathBuf = Path::new(trimmed).components().collect();
+        if !path.is_absolute() {
+            log::warn!(target: "notesage::index", "Ignoring library root {}: not an absolute path", trimmed);
+            continue;
+        }
+        if path.parent().is_none() || home.is_some_and(|home| home.starts_with(&path)) {
+            log::warn!(target: "notesage::index", "Ignoring library root {}: too broad to index", trimmed);
+            continue;
+        }
+        if !cleaned.contains(&path) {
+            cleaned.push(path);
+        }
+    }
+    let all = cleaned.clone();
+    cleaned.retain(|root| !all.iter().any(|other| other != root && root.starts_with(other)));
+    cleaned
 }
 
 /// Initialize the global index database.
@@ -432,7 +520,7 @@ enum Prepared<'a> {
 }
 
 fn prepare_file<'a>(file_path: &str, file_name: &str, content: &'a str) -> Prepared<'a> {
-    if file_path.ends_with(".md") {
+    if is_markdown_path(file_path) {
         // Full AST parsing for markdown files
         let is_in_research_dir = file_path.contains("/research/");
         let parsed = parser::parse_file(content, file_name, is_in_research_dir);
@@ -779,7 +867,7 @@ impl Drop for PassTxn<'_> {
 
 /// True for a markdown document that has no row in the link graph yet.
 fn missing_from_graph(linked: &Option<HashSet<String>>, file_path: &str) -> bool {
-    file_path.ends_with(".md") && linked.as_ref().is_some_and(|known| !known.contains(file_path))
+    is_markdown_path(file_path) && linked.as_ref().is_some_and(|known| !known.contains(file_path))
 }
 
 /// How many files a pass handles between two `index-progress` events.
@@ -788,7 +876,7 @@ const PROGRESS_EVERY: usize = 50;
 /// The payload of an `index-progress` event.
 ///
 /// `project_path` names the scope the numbers belong to (`null` for the
-/// global `~/Notesage` pass), the same way `index-ready` does. Startup runs
+/// global pass over the library root(s)), the same way `index-ready` does. Startup runs
 /// one pass per scope, several of them at once, and each counts from zero:
 /// without the scope the frontend cannot add them up into one total.
 fn progress_payload(project_path: Option<&str>, current: usize, total: usize) -> serde_json::Value {
@@ -813,13 +901,8 @@ fn emit_progress(app: Option<&AppHandle>, project_path: Option<&str>, current: u
     }
 }
 
-/// Bring a directory's index up to date: content rows and link graph.
-///
-/// Files are statted, and read only when the stat gate does not hold. The
-/// link graph is updated for the files that changed, from the content already
-/// read. The connection locks are taken per file (see the lock ordering on
-/// [`IndexState`]), and writes go into one transaction per pass, committed
-/// every [`PASS_COMMIT_EVERY`] changed files.
+/// Bring a directory's index up to date: content rows and link graph. This
+/// is a project's pass (see [`reindex_directories`]).
 fn reindex_directory(
     state: &IndexState,
     db: &Mutex<Connection>,
@@ -828,10 +911,34 @@ fn reindex_directory(
     project_path: Option<&str>,
     app: Option<&AppHandle>,
 ) -> Result<(IndexStats, PassCounters), String> {
+    reindex_directories(state, db, fs, &[dir.to_string()], &HashSet::new(), project_path, app)
+}
+
+/// Bring the index of one scope up to date, content rows and link graph, in
+/// one pass over the given directories: a project's own directory, or the
+/// library root(s) for the global pass. Directories in `exclude` are not
+/// entered (see [`scan_files`]).
+///
+/// Files are statted, and read only when the stat gate does not hold; an
+/// evicted iCloud file is never read. The link graph is updated for the files
+/// that changed, from the content already read. The connection locks are
+/// taken per file (see the lock ordering on [`IndexState`]), and writes go
+/// into one transaction per pass, committed every [`PASS_COMMIT_EVERY`]
+/// changed files.
+fn reindex_directories(
+    state: &IndexState,
+    db: &Mutex<Connection>,
+    fs: &dyn FileAccess,
+    dirs: &[String],
+    exclude: &HashSet<PathBuf>,
+    project_path: Option<&str>,
+    app: Option<&AppHandle>,
+) -> Result<(IndexStats, PassCounters), String> {
     let start = Instant::now();
-    let dir_path = Path::new(dir);
     let mut files = Vec::new();
-    scan_files(dir_path, &mut files);
+    for dir in dirs {
+        scan_files(Path::new(dir), exclude, &mut files);
+    }
     let paths: Vec<String> = files
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -847,7 +954,13 @@ fn reindex_directory(
     // Documents the graph already knows. An unchanged document that is NOT in
     // it (links.db deleted or reset on its own) is read once more to restore
     // its links; with an intact graph this costs one query and no reads.
-    let linked = state.linked_paths_under(dir);
+    let linked: Option<HashSet<String>> = dirs
+        .iter()
+        .map(|dir| state.linked_paths_under(dir))
+        .try_fold(HashSet::new(), |mut all, under| {
+            all.extend(under?);
+            Some(all)
+        });
 
     let txn = PassTxn { state, db };
     let mut uncommitted = 0;
@@ -909,9 +1022,9 @@ fn reindex_directory(
     let scanned: HashSet<&str> = paths.iter().map(String::as_str).collect();
     let pruned = prune_deleted_files(db, &scanned)?;
     counters.pruned = pruned.len();
-    if pruned.iter().any(|path| path.ends_with(".md")) {
+    if pruned.iter().any(|path| is_markdown_path(path)) {
         state.begin_links_pass();
-        for path in pruned.iter().filter(|path| path.ends_with(".md")) {
+        for path in pruned.iter().filter(|path| is_markdown_path(path)) {
             state.remove_links_for_file(path);
         }
     }
@@ -943,7 +1056,7 @@ fn reindex_directory(
     log::info!(
         target: "notesage::index",
         "Indexed {}/{} files ({} changed) in {}",
-        total, total, counters.changed, dir
+        total, total, counters.changed, dirs.join(", ")
     );
 
     let stats = queries::query_stats(&db.lock())?;
@@ -973,6 +1086,10 @@ fn path_is_present(path: &str) -> bool {
 /// checked on disk (rows for files outside the scanned directory, or in a
 /// directory the scan skips, are kept as long as the file is there). An
 /// evicted iCloud file is listed by the scan and is therefore never pruned.
+///
+/// This is also what follows a library that moved: the rows of the old root
+/// are not listed by a scan of the new one, their files are gone, and so they
+/// are removed by the first global pass over the new root.
 fn prune_deleted_files(
     db: &Mutex<Connection>,
     scanned: &HashSet<&str>,
@@ -1024,14 +1141,15 @@ fn prune_deleted_files(
 /// keeps it), and every query adds the global database's answer to the
 /// project's, so the file is counted twice.
 ///
+/// A third source, until the global pass learned to skip registered projects
+/// (see [`reindex_global`]): a project INSIDE the library root was indexed
+/// twice at every launch, once by its own pass and once by the global one.
+/// Those rows are removed here as well, the first time the project's pass
+/// runs after the upgrade, and are not written back.
+///
 /// Only true duplicates go: a global row whose file the project's database
 /// does not hold (an evicted iCloud file its pass skipped, say) is the only
 /// copy there is, and is kept.
-///
-/// `global_pass_dir` is the directory the global pass itself indexes
-/// (`~/Notesage`). A project inside it is left alone: that pass indexes
-/// everything below it, projects included, and would only write the rows back
-/// (after reading every file again).
 ///
 /// Locking (see the ordering on [`IndexState`]): one connection at a time,
 /// global, then the project's, then global again, each released before the
@@ -1041,12 +1159,7 @@ fn purge_project_rows_from_global(
     global: &Mutex<Connection>,
     project: &Mutex<Connection>,
     project_root: &Path,
-    global_pass_dir: Option<&Path>,
 ) -> Result<usize, String> {
-    if global_pass_dir.is_some_and(|dir| project_root.starts_with(dir)) {
-        return Ok(0);
-    }
-
     // Usually nothing: then the project's database is not asked at all.
     let candidates: Vec<String> = {
         let conn = global.lock();
@@ -1107,13 +1220,7 @@ fn drop_project_rows_from_global(state: &IndexState, project_path: &str) {
     let Some(project) = state.project_dbs.lock().get(Path::new(project_path)).cloned() else {
         return;
     };
-    let pass_dir = global_pass_dir().filter(|dir| dir.is_dir());
-    if let Err(e) = purge_project_rows_from_global(
-        &global,
-        &project,
-        Path::new(project_path),
-        pass_dir.as_deref(),
-    ) {
+    if let Err(e) = purge_project_rows_from_global(&global, &project, Path::new(project_path)) {
         log::warn!(
             target: "notesage::index",
             "Could not clean the files of {} out of the global index: {}",
@@ -1122,9 +1229,55 @@ fn drop_project_rows_from_global(state: &IndexState, project_path: &str) {
     }
 }
 
-/// The directory the global pass indexes: `~/Notesage`.
-fn global_pass_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join("Notesage"))
+/// [`drop_project_rows_from_global`] for every registered project.
+///
+/// Run when a global pass ends. A project's own pass cleans up after itself,
+/// but the two can overlap: a folder the global pass listed just before it
+/// was registered as a project (the library and its projects moving together)
+/// is written to the global database after that project's cleanup has already
+/// run. Whichever of the two passes finishes last removes the duplicates.
+fn drop_registered_project_rows_from_global(state: &IndexState) {
+    let projects: Vec<String> = state
+        .project_dbs
+        .lock()
+        .keys()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    for project in &projects {
+        drop_project_rows_from_global(state, project);
+    }
+}
+
+/// The global pass: everything in the library root(s) that belongs to no
+/// project. That is the Inbox, the recordings' transcripts and the loose
+/// notes, wherever the library is (`~/Notesage`, an iCloud folder, a custom
+/// notes root).
+///
+/// The directories of registered projects are skipped. A project inside the
+/// library is indexed into its own database by its own pass; indexing it here
+/// as well put every one of its files into two databases, and every query
+/// adds the global database's answer to the projects', so its tags, mentions
+/// and tasks were counted twice. (Every project is registered by `index_open`
+/// before the first pass runs.)
+///
+/// A root that is not a directory (not created yet, or a volume that is not
+/// mounted) contributes no files. The pass still runs, so the rows of a
+/// library that has moved away are pruned.
+fn reindex_global(
+    state: &IndexState,
+    db: &Mutex<Connection>,
+    fs: &dyn FileAccess,
+    roots: &[PathBuf],
+    app: Option<&AppHandle>,
+) -> Result<(IndexStats, PassCounters), String> {
+    let dirs: Vec<String> = roots
+        .iter()
+        .filter(|root| root.is_dir())
+        .map(|root| root.to_string_lossy().to_string())
+        .collect();
+    // Registry lock, released before the pass takes any connection.
+    let projects: HashSet<PathBuf> = state.project_dbs.lock().keys().cloned().collect();
+    reindex_directories(state, db, fs, &dirs, &projects, None, app)
 }
 
 // ---- Tauri Commands ----
@@ -1203,24 +1356,44 @@ fn index_init_blocking(
         init_global_db(state)?;
         let _ = state.ensure_links_db();
 
-        let notesage_dir = global_pass_dir().ok_or("Cannot find home directory")?;
-        let notesage_str = notesage_dir.to_string_lossy().to_string();
-
+        let roots = state.library_roots();
         let handle = state.global_db.lock().clone();
         let stats = match handle {
-            Some(db) => {
-                if notesage_dir.is_dir() {
-                    // Content rows and link graph for the ~/Notesage library.
-                    reindex_directory(state, &db, &RealFs, &notesage_str, None, Some(app))?.0
-                } else {
-                    queries::query_stats(&db.lock())?
-                }
-            }
+            // Content rows and link graph for the library root(s).
+            Some(db) => reindex_global(state, &db, &RealFs, &roots, Some(app))?.0,
             None => return Err("Failed to get global DB after init".to_string()),
         };
+        drop_registered_project_rows_from_global(state);
         let _ = app.emit("index-ready", serde_json::json!({ "project_path": serde_json::Value::Null }));
         Ok(stats)
     }
+}
+
+/// Tell the index where the library is.
+///
+/// `roots` are the absolute paths of the library root(s): the synced (iCloud)
+/// library when there is one, and the notes root. They decide what the global
+/// pass (`index_init` without a project) walks and what the link graph covers
+/// besides the projects. Until this is called, and when no usable root is
+/// given, both fall back to `~/Notesage`.
+///
+/// Nothing is indexed here. The frontend calls it at startup before the
+/// watchers start, and again, followed by a global `index_init`, when the
+/// library moves while the app is running.
+#[tauri::command]
+pub async fn index_set_library_roots(
+    state: tauri::State<'_, IndexState>,
+    roots: Vec<String>,
+) -> Result<(), String> {
+    let home = dirs::home_dir();
+    if state.set_library_roots(&roots, home.as_deref()) {
+        log::info!(
+            target: "notesage::index",
+            "Library roots for the index: {:?}",
+            state.library_roots()
+        );
+    }
+    Ok(())
 }
 
 /// Open the global database and every given project's database WITHOUT
@@ -2524,8 +2697,7 @@ mod tests {
 
         let project_root = PathBuf::from(&h.project);
         let project_files = h.count("SELECT COUNT(*) FROM files");
-        let removed =
-            purge_project_rows_from_global(&global, &h.db, &project_root, None).unwrap();
+        let removed = purge_project_rows_from_global(&global, &h.db, &project_root).unwrap();
 
         assert_eq!(removed, 2);
         let mut kept = vec![only_global, loose, sibling];
@@ -2553,33 +2725,443 @@ mod tests {
         // Nothing left to do the second time, and nothing written.
         let changes = global.lock().total_changes();
         assert_eq!(
-            purge_project_rows_from_global(&global, &h.db, &project_root, None).unwrap(),
+            purge_project_rows_from_global(&global, &h.db, &project_root).unwrap(),
             0
         );
         assert_eq!(global.lock().total_changes(), changes);
     }
 
-    /// The global pass indexes everything under its own directory, projects
-    /// included, so removing those rows would only make it read the files
-    /// again on the next launch.
-    #[test]
-    fn a_project_inside_the_global_pass_directory_keeps_its_global_rows() {
-        let h = seeded();
-        h.pass();
-        let global = global_db(&h);
-        index_into(&h, &global, &h.path("alpha.md"));
+    // ---- The library root(s) and the global pass ----
 
-        let library = h._tmp.path().to_path_buf();
-        let removed = purge_project_rows_from_global(
-            &global,
-            &h.db,
-            Path::new(&h.project),
-            Some(library.as_path()),
+    /// A library the way the app lays it out: the Inbox, a recording, loose
+    /// notes and one project, with the project registered. Everything is old
+    /// enough for the stat gate.
+    struct Library {
+        h: Harness,
+        root: PathBuf,
+        global: DbHandle,
+    }
+
+    impl Library {
+        /// `folder` is the library's path under the temp dir, so a test can
+        /// make it look like an iCloud container.
+        fn new(folder: &str) -> Self {
+            let h = Harness::new();
+            let root = h._tmp.path().join(folder);
+            let global = global_db(&h);
+            *h.state.global_db.lock() = Some(global.clone());
+            let lib = Self { h, root, global };
+            lib.write("loose.md", "# Loose\n\nlooseword #loosetag see [clip](Inbox/clip.md)\n");
+            lib.write("Inbox/clip.md", "# Clip\n\nclipword #inboxtag @ada\n");
+            lib.write(
+                "Inbox/page.html",
+                "<html><head><style>.hiddenclass{}</style></head><body><p>pageword</p></body></html>",
+            );
+            lib.write("Inbox/photo.png", "not text");
+            lib.write("Inbox/.notesage/reading-progress.json", "{\"sidecarword\": 1}");
+            lib.write("Recordings/2026-11-02 Standup/transcript.md", "# Standup\n\ntranscriptword\n");
+            lib.write("Work/plan.md", "# Plan\n\nprojectword #worktag\n- [ ] ship it\n");
+            lib.write("Work/notes/deep.md", "# Deep\n\ndeepword #worktag\n");
+            lib
+        }
+
+        fn path(&self, rel: &str) -> String {
+            self.root.join(rel).to_string_lossy().to_string()
+        }
+
+        fn write(&self, rel: &str, content: &str) -> String {
+            let path = self.root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(100))
+                .unwrap();
+            path.to_string_lossy().to_string()
+        }
+
+        /// Register `rel` as a project with its own database.
+        fn register_project(&self, rel: &str) -> DbHandle {
+            let db: DbHandle = Arc::new(Mutex::new(
+                db::open_or_create(&self.h._tmp.path().join(format!("{}.db", rel))).unwrap(),
+            ));
+            self.h
+                .state
+                .project_dbs
+                .lock()
+                .insert(self.root.join(rel), db.clone());
+            db
+        }
+
+        fn project_pass(&self, rel: &str, db: &DbHandle) -> PassCounters {
+            let dir = self.path(rel);
+            reindex_directory(&self.h.state, db, &self.h.fs, &dir, Some(&dir), None)
+                .unwrap()
+                .1
+        }
+
+        /// The global pass over the roots the state resolves to, with the
+        /// home directory injected (never the real one).
+        fn global_pass_with_home(&self, home: &Path) -> PassCounters {
+            let roots = self.h.state.library_roots_with_home(Some(home));
+            reindex_global(&self.h.state, &self.global, &self.h.fs, &roots, None)
+                .unwrap()
+                .1
+        }
+
+        fn global_pass(&self) -> PassCounters {
+            self.global_pass_with_home(&self.h._tmp.path().join("no-home"))
+        }
+
+        fn set_roots(&self, roots: &[&Path]) -> bool {
+            let roots: Vec<String> = roots.iter().map(|r| r.to_string_lossy().to_string()).collect();
+            self.h
+                .state
+                .set_library_roots(&roots, Some(&self.h._tmp.path().join("no-home")))
+        }
+
+        fn outlinks(&self, rel: &str) -> Vec<String> {
+            let guard = self.h.state.links_db.lock();
+            links::query_outlinks(guard.as_ref().unwrap(), &self.path(rel))
+                .unwrap()
+                .into_iter()
+                .map(|row| row.target_path)
+                .collect()
+        }
+    }
+
+    /// An iCloud-style root (a path with spaces and `~`, the way the app's
+    /// container looks) is what the frontend reports; nothing is in
+    /// `~/Notesage` at all.
+    const ICLOUD_FOLDER: &str = "Library/Mobile Documents/iCloud~com~notesage~app/Documents";
+
+    #[test]
+    fn the_global_pass_walks_the_reported_library_root_and_skips_registered_projects() {
+        let lib = Library::new(ICLOUD_FOLDER);
+        let work = lib.register_project("Work");
+        assert!(lib.set_roots(&[&lib.root]));
+
+        let counters = lib.global_pass();
+        assert_eq!(
+            counters,
+            PassCounters {
+                // loose.md, Inbox/clip.md, Inbox/page.html, the transcript.
+                scanned: 4,
+                read: 4,
+                changed: 4,
+                skipped_dataless: 0,
+                links_written: 3,
+                pruned: 0,
+            }
+        );
+        assert_eq!(
+            paths_in(&lib.global),
+            vec![
+                lib.path("Inbox/clip.md"),
+                lib.path("Inbox/page.html"),
+                lib.path("Recordings/2026-11-02 Standup/transcript.md"),
+                lib.path("loose.md"),
+            ]
+        );
+        // The Inbox's markdown with its tag and mention, the saved page by
+        // its visible text only, the transcript; not the sidecar, not images.
+        assert_eq!(fts_matches(&lib.global, "clipword"), 1);
+        assert_eq!(fts_matches(&lib.global, "pageword"), 1);
+        assert_eq!(fts_matches(&lib.global, "hiddenclass"), 0);
+        assert_eq!(fts_matches(&lib.global, "transcriptword"), 1);
+        assert_eq!(fts_matches(&lib.global, "sidecarword"), 0);
+        assert_eq!(count_in(&lib.global, "SELECT COUNT(*) FROM tags WHERE tag = 'inboxtag'"), 1);
+        assert_eq!(count_in(&lib.global, "SELECT COUNT(*) FROM mentions WHERE mention = 'ada'"), 1);
+        // Nothing of the project: it has its own database.
+        assert_eq!(fts_matches(&lib.global, "projectword"), 0);
+        assert_eq!(count_in(&lib.global, "SELECT COUNT(*) FROM tags WHERE tag = 'worktag'"), 0);
+        assert_eq!(count_in(&lib.global, "SELECT COUNT(*) FROM tasks"), 0);
+        assert!(lib.global.lock().is_autocommit());
+
+        // The project's own pass has its files, once.
+        assert_eq!(lib.project_pass("Work", &work).changed, 2);
+        assert_eq!(count_in(&work, "SELECT COUNT(*) FROM files"), 2);
+
+        // Nothing changed: the next launch reads nothing in either scope.
+        let reads = lib.h.fs.reads();
+        assert_eq!(
+            lib.global_pass(),
+            PassCounters { scanned: 4, ..PassCounters::default() }
+        );
+        assert_eq!(lib.project_pass("Work", &work).read, 0);
+        assert_eq!(lib.h.fs.reads(), reads);
+    }
+
+    /// The count the sidebar shows: every database's answer added up, the
+    /// way `index_tags` does it.
+    fn tag_file_count(lib: &Library, tag: &str) -> usize {
+        with_dbs(&lib.h.state, &[lib.path("Work")], |conn| queries::query_tags(conn, None))
+            .unwrap()
+            .into_iter()
+            .filter(|found| found.tag == tag)
+            .map(|found| found.file_count)
+            .sum()
+    }
+
+    #[test]
+    fn a_project_inside_the_library_is_counted_once() {
+        let lib = Library::new("Notesage");
+        let work = lib.register_project("Work");
+        lib.set_roots(&[&lib.root]);
+
+        // The index as earlier versions left it: the global pass had walked
+        // the whole library, the project's folder included.
+        reindex_directories(
+            &lib.h.state,
+            &lib.global,
+            &lib.h.fs,
+            &[lib.root.to_string_lossy().to_string()],
+            &HashSet::new(),
+            None,
+            None,
         )
         .unwrap();
+        lib.project_pass("Work", &work);
+        assert_eq!(tag_file_count(&lib, "worktag"), 4, "the double count this fixes");
 
-        assert_eq!(removed, 0);
-        assert_eq!(paths_in(&global), vec![h.path("alpha.md")]);
+        // This version's startup: the global pass, then the project's pass
+        // with the cleanup `index_init` runs after it.
+        let counters = lib.global_pass();
+        assert_eq!((counters.scanned, counters.read, counters.pruned), (4, 0, 0));
+        lib.project_pass("Work", &work);
+        drop_project_rows_from_global(&lib.h.state, &lib.path("Work"));
+
+        assert_eq!(tag_file_count(&lib, "worktag"), 2);
+        assert_eq!(tag_file_count(&lib, "inboxtag"), 1);
+        assert_eq!(fts_matches(&lib.global, "projectword"), 0);
+        assert_eq!(count_in(&lib.global, "SELECT COUNT(*) FROM tasks"), 0);
+
+        // And it stays that way: the next global pass does not write the
+        // project's rows back.
+        lib.write("Work/plan.md", "# Plan\n\nprojectword #worktag #newtag\n");
+        assert_eq!(lib.global_pass().changed, 0);
+        assert_eq!(lib.project_pass("Work", &work).changed, 1);
+        assert_eq!(tag_file_count(&lib, "worktag"), 2);
+        assert_eq!(tag_file_count(&lib, "newtag"), 1);
+    }
+
+    /// The library and a project in it move in one step: the global pass
+    /// lists the project's new folder before its database is registered.
+    #[test]
+    fn a_folder_registered_as_a_project_after_the_global_pass_listed_it_is_cleaned_up() {
+        let lib = Library::new("Notesage");
+        lib.set_roots(&[&lib.root]);
+        // Not registered yet: the global pass takes Work's files as loose ones.
+        assert_eq!(lib.global_pass().changed, 6);
+        assert_eq!(fts_matches(&lib.global, "projectword"), 1);
+
+        // Registered and indexed before the global pass's own cleanup runs.
+        let work = lib.register_project("Work");
+        lib.project_pass("Work", &work);
+        drop_registered_project_rows_from_global(&lib.h.state);
+
+        assert_eq!(fts_matches(&lib.global, "projectword"), 0);
+        assert_eq!(tag_file_count(&lib, "worktag"), 2);
+        assert_eq!(count_in(&lib.global, "SELECT COUNT(*) FROM files"), 4);
+        assert!(lib.global.lock().is_autocommit());
+    }
+
+    #[test]
+    fn without_reported_roots_the_library_is_notesage_in_the_home_directory() {
+        let lib = Library::new("home/Notesage");
+        let home = lib.h._tmp.path().join("home");
+        let state = &lib.h.state;
+
+        assert_eq!(state.library_roots_with_home(Some(&home)), vec![home.join("Notesage")]);
+        // Reported, but nothing usable in it: still the default.
+        assert!(!state.set_library_roots(&["".into(), "  ".into(), "~/Notesage".into()], Some(&home)));
+        assert_eq!(state.library_roots_with_home(Some(&home)), vec![home.join("Notesage")]);
+        // No home directory and nothing reported: no root, and no panic.
+        assert!(resolve_library_roots(None, None).is_empty());
+
+        let counters = lib.global_pass_with_home(&home);
+        assert_eq!((counters.scanned, counters.changed), (6, 6), "no project is registered here");
+        assert_eq!(fts_matches(&lib.global, "clipword"), 1);
+    }
+
+    #[test]
+    fn reported_roots_are_normalised() {
+        let home = Path::new("/Users/me");
+        let roots = |raw: &[&str]| -> Vec<String> {
+            let raw: Vec<String> = raw.iter().map(|r| r.to_string()).collect();
+            normalize_library_roots(&raw, Some(home))
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect()
+        };
+
+        // Trailing and doubled separators, duplicates, order kept.
+        assert_eq!(
+            roots(&["/Users/me/iCloud/Notesage/", "/Users/me/Notesage", "/Users/me//Notesage"]),
+            vec!["/Users/me/iCloud/Notesage", "/Users/me/Notesage"]
+        );
+        // A root inside another is covered by it.
+        assert_eq!(
+            roots(&["/Volumes/Lib/Notes/Sub", "/Volumes/Lib/Notes"]),
+            vec!["/Volumes/Lib/Notes"]
+        );
+        // A sibling that only shares a name prefix is not "inside".
+        assert_eq!(roots(&["/l/Notes", "/l/Notes-old"]).len(), 2);
+        // Never the home directory, anything above it, or a relative path.
+        assert!(roots(&["/Users/me", "/Users/me/", "/Users", "/", "~/Notesage", "Notesage"]).is_empty());
+    }
+
+    #[test]
+    fn the_link_scope_follows_the_library_roots() {
+        let lib = Library::new(ICLOUD_FOLDER);
+        lib.register_project("Work");
+        let home = lib.h._tmp.path().join("home");
+        let state = &lib.h.state;
+        let scope = |state: &IndexState| -> Vec<String> {
+            let mut roots: Vec<String> = state.project_dbs.lock().keys().map(|p| p.to_string_lossy().to_string()).collect();
+            roots.extend(state.library_roots_with_home(Some(&home)).iter().map(|p| p.to_string_lossy().to_string()));
+            roots
+        };
+
+        // Unset: the default library, and the iCloud Inbox is outside it.
+        let clip = lib.path("Inbox/clip.md");
+        assert!(!links::is_path_in_scope(&clip, &scope(state)));
+        assert!(links::is_path_in_scope(
+            &home.join("Notesage/a.md").to_string_lossy(),
+            &scope(state)
+        ));
+
+        lib.set_roots(&[&lib.root]);
+        assert!(links::is_path_in_scope(&clip, &scope(state)));
+        assert!(state.is_link_source(&clip));
+        assert!(state.is_link_source(&lib.path("loose.md")));
+        assert!(!state.is_link_source(&lib.path("Inbox/page.html")));
+        // An explorer folder beside the library stays out (ADR 0003).
+        let outside = lib.h._tmp.path().join("explorer/secret.md");
+        assert!(!state.is_link_source(&outside.to_string_lossy()));
+
+        // The pass writes the graph for the library's loose notes, and the
+        // watcher path does the same for a file that arrives later.
+        lib.global_pass();
+        assert_eq!(lib.outlinks("loose.md"), vec![clip.clone()]);
+        let late = lib.write("Inbox/late.md", "# Late\n\n[clip](clip.md)\n");
+        reindex_one(state, &lib.h.fs, &late).unwrap();
+        assert_eq!(lib.outlinks("Inbox/late.md"), vec![clip]);
+    }
+
+    #[test]
+    fn a_library_that_moved_is_indexed_at_its_new_root_and_its_old_rows_go() {
+        let lib = Library::new("Notesage");
+        let work = lib.register_project("Work");
+        lib.set_roots(&[&lib.root]);
+        lib.global_pass();
+        lib.project_pass("Work", &work);
+        assert_eq!(lib.outlinks("loose.md"), vec![lib.path("Inbox/clip.md")]);
+        let old_loose = lib.path("loose.md");
+        let old_clip = lib.path("Inbox/clip.md");
+
+        // The migration moves the folder; the frontend reports the new root.
+        let new_root = lib.h._tmp.path().join(ICLOUD_FOLDER);
+        std::fs::create_dir_all(new_root.parent().unwrap()).unwrap();
+        std::fs::rename(&lib.root, &new_root).unwrap();
+        assert!(lib.set_roots(&[&new_root]));
+        assert!(!lib.set_roots(&[&new_root]), "reporting the same root again changes nothing");
+        // The project moved with it and is registered under its new path
+        // (what `useProjectIndexSync` does for a path it has not seen).
+        let moved = Library { h: lib.h, root: new_root, global: lib.global };
+        moved.register_project("Work");
+
+        let counters = moved.global_pass();
+        assert_eq!(
+            (counters.scanned, counters.changed, counters.pruned, counters.links_written),
+            (4, 4, 4, 3)
+        );
+        assert_eq!(
+            paths_in(&moved.global),
+            vec![
+                moved.path("Inbox/clip.md"),
+                moved.path("Inbox/page.html"),
+                moved.path("Recordings/2026-11-02 Standup/transcript.md"),
+                moved.path("loose.md"),
+            ]
+        );
+        assert_eq!(fts_matches(&moved.global, "clipword"), 1, "once, at the new path");
+        // The graph followed: the old documents are gone from it, the new
+        // ones link to each other.
+        assert_eq!(moved.outlinks("loose.md"), vec![moved.path("Inbox/clip.md")]);
+        let guard = moved.h.state.links_db.lock();
+        assert!(links::query_outlinks(guard.as_ref().unwrap(), &old_loose).unwrap().is_empty());
+        let known = links::indexed_paths_under(guard.as_ref().unwrap(), &moved.h._tmp.path().to_string_lossy()).unwrap();
+        assert!(!known.contains(&old_clip) && !known.contains(&old_loose));
+    }
+
+    #[test]
+    fn two_library_roots_are_walked_in_one_pass_and_a_missing_one_is_skipped() {
+        let lib = Library::new("Notesage");
+        lib.register_project("Work");
+        let cloud = lib.h._tmp.path().join(ICLOUD_FOLDER);
+        std::fs::create_dir_all(cloud.join("Inbox")).unwrap();
+        std::fs::write(cloud.join("Inbox/phone.md"), "# Phone\n\nphoneword\n").unwrap();
+        let missing = lib.h._tmp.path().join("Volumes/Unplugged/Notes");
+
+        lib.set_roots(&[&cloud, &lib.root, &missing]);
+        let counters = lib.global_pass();
+        assert_eq!((counters.scanned, counters.changed, counters.pruned), (5, 5, 0));
+        assert_eq!(fts_matches(&lib.global, "phoneword"), 1);
+        assert_eq!(fts_matches(&lib.global, "clipword"), 1);
+    }
+
+    #[test]
+    fn the_global_pass_never_reads_an_evicted_file_and_keeps_its_rows() {
+        let lib = Library::new(ICLOUD_FOLDER);
+        lib.register_project("Work");
+        lib.set_roots(&[&lib.root]);
+        lib.global_pass();
+
+        // clip.md is evicted after it was indexed (and its stat moved); a
+        // capture from the phone arrived evicted and was never indexed.
+        // `TestFs::read` panics if either is read.
+        let clip = lib.path("Inbox/clip.md");
+        std::fs::File::options()
+            .write(true)
+            .open(&clip)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(40))
+            .unwrap();
+        let remote = lib.write("Inbox/remote.md", "# Remote\n\nremoteword\n");
+        lib.h.fs.dataless.lock().extend([PathBuf::from(&clip), PathBuf::from(&remote)]);
+        let reads = lib.h.fs.reads();
+
+        let counters = lib.global_pass();
+        assert_eq!(
+            counters,
+            PassCounters { scanned: 5, skipped_dataless: 2, ..PassCounters::default() }
+        );
+        assert_eq!(lib.h.fs.reads(), reads, "a dataless file must not be read");
+        assert_eq!(fts_matches(&lib.global, "clipword"), 1, "its rows are left alone");
+        assert_eq!(fts_matches(&lib.global, "remoteword"), 0);
+
+        // Downloaded: picked up by the next pass.
+        lib.h.fs.dataless.lock().clear();
+        let counters = lib.global_pass();
+        assert_eq!((counters.read, counters.changed, counters.skipped_dataless), (2, 1, 0));
+        assert_eq!(fts_matches(&lib.global, "remoteword"), 1);
+    }
+
+    #[test]
+    fn markdown_under_any_of_its_extensions_is_indexed_as_markdown() {
+        let h = Harness::new();
+        let upper = h.write_aged("LOUD.MD", "shouting #uppertag\n", 100);
+        let long = h.write_aged("long.markdown", "# Long form\n\n#longtag [loud](LOUD.MD)\n", 100);
+        let counters = h.pass();
+        assert_eq!((counters.scanned, counters.changed, counters.links_written), (2, 2, 2));
+        assert_eq!(h.count("SELECT COUNT(*) FROM tags WHERE tag IN ('uppertag', 'longtag')"), 2);
+        // The fallback title is the name without the extension.
+        assert_eq!(h.count("SELECT COUNT(*) FROM files WHERE title = 'LOUD'"), 1);
+        assert_eq!(h.outlinks("long.markdown"), vec![upper]);
+        assert_eq!(h.search("form"), vec![long]);
     }
 
     #[test]
@@ -2592,7 +3174,7 @@ mod tests {
         // A pass on the global database is between two files.
         db::ensure_txn(&global.lock());
         let removed =
-            purge_project_rows_from_global(&global, &h.db, Path::new(&h.project), None).unwrap();
+            purge_project_rows_from_global(&global, &h.db, Path::new(&h.project)).unwrap();
         assert_eq!(removed, 1);
         assert!(
             !global.lock().is_autocommit(),
@@ -2622,7 +3204,7 @@ mod tests {
         drop_project_rows_from_global(&h.state, &outside);
         assert_eq!(paths_in(&global).len(), 2);
 
-        // The temp project is not under ~/Notesage, so its duplicates go.
+        // A registered project's duplicates go.
         drop_project_rows_from_global(&h.state, &h.project);
         assert_eq!(paths_in(&global), vec![outside]);
     }

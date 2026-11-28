@@ -142,12 +142,26 @@ char *notesage_capture_x_contents(const char *url,
                                   const char *x_json);
 
 /// Contents of an X capture as a self-contained HTML document, same
-/// enrichment. NULL when extraction declines — the caller falls back to the
-/// markdown note, which still carries the metadata. Caller frees.
+/// enrichment. With no article to be had (NULL html, a declined extraction, or
+/// one that is not the Article syndication describes) an X ARTICLE yields its
+/// preview document instead; anything else yields NULL and the caller falls
+/// back to the markdown note, which still carries the metadata. Ask
+/// notesage_capture_x_has_article first when another source is still worth
+/// trying. Caller frees.
 char *notesage_capture_x_html_contents(const char *url,
                                        const char *title,
                                        const char *html,
                                        const char *x_json);
+
+/// 1 when `html` holds this X post's article: a genuine extraction that also
+/// contains the opening syndication reports for it (X's logged-out login wall
+/// does not). 0 otherwise, including NULL html. `x_json` may be NULL, which
+/// makes this the generic extraction check. The gate for the "try harder"
+/// attempts — the X builders never fail, so they cannot answer it.
+/// Returns a value, not a string — nothing to free.
+unsigned char notesage_capture_x_has_article(const char *url,
+                                             const char *html,
+                                             const char *x_json);
 
 /// 1 when the syndication payload is a long-form X Article, 0 otherwise
 /// (including absent or unparseable JSON). Lets the caller decide whether a

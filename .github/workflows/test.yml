@@ -386,6 +386,7 @@ jobs:
             src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/Recorder.swift \
             src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/RecordingManifest.swift \
             src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/AudioOwner.swift \
+            src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/AudioPlayer.swift \
             src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/SpeechPlayer.swift \
             src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/ChromeColumn.swift \
             src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/ThumbnailCache.swift \

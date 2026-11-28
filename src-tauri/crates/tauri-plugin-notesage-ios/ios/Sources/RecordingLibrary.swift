@@ -58,7 +58,47 @@ extension LibraryAccess {
         if let coordError { throw coordError }
         if let writeError { throw writeError }
         try? FileManager.default.removeItem(at: staged.dir)
+        announceLibraryChange()
         return (rel, String(decoding: json, as: UTF8.self))
+    }
+
+    /// Tell the native folder screens the library has a new recording in it.
+    ///
+    /// A native screen re-reads its folder when it appears, when it is pulled
+    /// and when it is TOLD to, and the telling was built for a web layer that
+    /// does the mutating ("the web layer does the mutating, so the web layer
+    /// says when", `LibraryBrowsing.reloadScreens`). A recording is the one
+    /// write the native side performs itself, and nothing said so: the bundle
+    /// landed in `Recordings/`, the screen showing `Recordings/` kept the
+    /// listing it had read before the copy finished, and Home's card kept its
+    /// old count (v0.66.0, device).
+    ///
+    /// Announced HERE, by the function that does the write, so every way a
+    /// recording reaches the library (stop from the browser, stop from the
+    /// Reader, keeping an interrupted one) is covered by construction rather
+    /// than by each caller remembering.
+    static func announceLibraryChange() {
+        DispatchQueue.main.async { LibraryBrowsing.shared.reloadScreens() }
+    }
+
+    /// Which of these folders are recordings.
+    ///
+    /// The same rule the desktop uses (`CONTRACT-NOTE-library.md`): a folder
+    /// holding a `recording.json` or an `audio.*` file is a recording,
+    /// whatever it is called and wherever it has been filed. Names only:
+    /// nothing is read, so an evicted manifest costs nothing here. Called on
+    /// the screen's listing queue, never on the main thread.
+    static func recordingBundles(among rels: [String]) -> Set<String> {
+        guard !rels.isEmpty, let root = try? resolveRoot() else { return [] }
+        let scoped = root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+        var found = Set<String>()
+        for rel in rels {
+            let folder = root.appendingPathComponent(rel, isDirectory: true)
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            if libraryNamesMakeRecording(names) { found.insert(rel) }
+        }
+        return found
     }
 }
 

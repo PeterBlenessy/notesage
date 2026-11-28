@@ -220,9 +220,7 @@ pub fn parse_file(content: &str, file_name: &str, is_in_research_dir: bool) -> P
         .and_then(|fm| fm.title.clone())
         .or(first_h1)
         .or_else(|| {
-            let name = file_name
-                .strip_suffix(".md")
-                .unwrap_or(file_name);
+            let name = super::file_scanner::strip_markdown_extension(file_name);
             Some(name.to_string())
         });
 
@@ -355,7 +353,7 @@ pub fn parse_links(content: &str, source_path: &str, file_name: &str) -> ParsedL
         .and_then(|fm| fm.title.clone())
         .or(first_h1)
         .or_else(|| {
-            let name = file_name.strip_suffix(".md").unwrap_or(file_name);
+            let name = super::file_scanner::strip_markdown_extension(file_name);
             Some(name.to_string())
         });
 

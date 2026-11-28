@@ -368,3 +368,194 @@ describe("only the Inbox listing marks its items seen", () => {
     expect(marked).not.toContain(true);
   });
 });
+
+describe("a finished recording shows up without leaving the folder", () => {
+  // The bug (v0.66.0, device): stop a recording and it is not in the list
+  // until something else forces a reload. Every other new item appears
+  // because the action that made it reloads the listing; a recording is
+  // stopped from an island that has no listing and written by the native
+  // side, so nothing did.
+  const RECORDING = "Recordings/Recording 2026-11-28 10-00-00";
+  const folder = (path: string) => ({
+    name: path.split("/").pop() ?? path,
+    path,
+    is_directory: true,
+    hidden: false,
+    modified: 100,
+    child_count: 2,
+  });
+
+  /** A library in which the recording exists only once it has been stopped. */
+  const library = () => {
+    const state = { saved: false, listed: [] as string[], nativeReloads: 0 };
+    setMockInvokeHandler("ios_read_file", () => {
+      throw new Error("not found");
+    });
+    setMockInvokeHandler("ios_list_directory", (args) => {
+      const rel = (args as { relPath: string }).relPath;
+      state.listed.push(rel);
+      if (rel === "Recordings") return state.saved ? [folder(RECORDING)] : [];
+      return [{ ...folder("Recordings"), child_count: state.saved ? 1 : 0 }];
+    });
+    setMockInvokeHandler("ios_reload_library_screens", () => {
+      state.nativeReloads += 1;
+      return null;
+    });
+    setMockInvokeHandler("ios_recording_stop", () => {
+      state.saved = true;
+      return { relPath: RECORDING, manifest: "{}" };
+    });
+    return state;
+  };
+
+  it("inside Recordings: stopping from the island puts the new recording in the list", async () => {
+    const state = library();
+    useMobileStore.getState().jumpToFolder({ relPath: "Recordings", name: "Recordings" });
+    renderWithProviders(<LibraryBrowser />);
+    await waitFor(() => expect(state.listed).toContain("Recordings"));
+    expect(screen.queryByRole("button", { name: /Recording 2026-11-28/ })).toBeNull();
+
+    useMobileStore.getState().setRecording({ status: "recording", elapsedSecs: 90, level: 0.2 });
+    window.dispatchEvent(new CustomEvent("notesage:chrome", { detail: { id: "rec-stop" } }));
+
+    expect(await screen.findByRole("button", { name: /Recording 2026-11-28/ })).toBeTruthy();
+    // And the native folder screens are told to re-read as well.
+    await waitFor(() => expect(state.nativeReloads).toBeGreaterThan(0));
+  });
+
+  it("on Home: the listing that feeds the Recordings card's count is re-read", async () => {
+    const state = library();
+    renderWithProviders(<LibraryBrowser />);
+    await waitFor(() => expect(state.listed).toContain(""));
+    const before = state.listed.filter((rel) => rel === "").length;
+
+    useMobileStore.getState().setRecording({ status: "recording", elapsedSecs: 90, level: 0.2 });
+    window.dispatchEvent(new CustomEvent("notesage:chrome", { detail: { id: "rec-stop" } }));
+
+    await waitFor(() => expect(state.listed.filter((rel) => rel === "").length).toBeGreaterThan(before));
+    await waitFor(() => expect(state.nativeReloads).toBeGreaterThan(0));
+  });
+
+  it("in another folder, and for a recording stopped elsewhere (the Reader): the event alone reloads", async () => {
+    const state = library();
+    useMobileStore.getState().enterFolder({ relPath: "Writing", name: "Writing" });
+    renderWithProviders(<LibraryBrowser />);
+    await waitFor(() => expect(state.listed).toContain("Writing"));
+    const before = state.listed.length;
+    // What `stopRecording` and `recoverRecording` dispatch. From the Reader
+    // the browser is not mounted to see the stop itself, and a recovered
+    // recording never goes near an island at all.
+    window.dispatchEvent(new CustomEvent("notesage:library-changed", { detail: { relPath: RECORDING } }));
+    await waitFor(() => expect(state.listed.length).toBeGreaterThan(before));
+    expect(state.listed[state.listed.length - 1]).toBe("Writing");
+  });
+
+  it("a discarded slip of the finger reloads nothing", async () => {
+    const state = library();
+    setMockInvokeHandler("ios_recording_stop", () => ({ relPath: null, manifest: null }));
+    setMockInvokeHandler("ios_context_menu", () => "discard");
+    useMobileStore.getState().jumpToFolder({ relPath: "Recordings", name: "Recordings" });
+    renderWithProviders(<LibraryBrowser />);
+    await waitFor(() => expect(state.listed).toContain("Recordings"));
+    const before = state.listed.length;
+    useMobileStore.getState().setRecording({ status: "recording", elapsedSecs: 1, level: 0 });
+    window.dispatchEvent(new CustomEvent("notesage:chrome", { detail: { id: "rec-stop" } }));
+    await waitFor(() => expect(useMobileStore.getState().recording.status).toBe("idle"));
+    expect(state.listed.length).toBe(before);
+  });
+});
+
+describe("playing a recording from the library", () => {
+  const capture = () => {
+    let captured: { bottomAudio?: { playing: boolean; loading?: boolean; rate: string } } = {};
+    setMockInvokeHandler("ios_set_chrome", (args) => {
+      captured = (args as { spec: typeof captured }).spec;
+      return null;
+    });
+    return () => captured;
+  };
+  const session = {
+    relPath: "Recordings/Standup/audio.m4a",
+    rowRelPath: "Recordings/Standup",
+    title: "Standup",
+    status: "ready" as const,
+    playing: true,
+    positionSecs: 12,
+    durationSecs: 600,
+    rate: 1,
+  };
+
+  beforeEach(() => {
+    setMockInvokeHandler("ios_read_file", () => {
+      throw new Error("not found");
+    });
+    setMockInvokeHandler("ios_list_directory", () => []);
+  });
+
+  it("declares the audio transport while a recording plays, and its buttons reach the player", async () => {
+    const spec = capture();
+    const calls: string[] = [];
+    for (const command of ["ios_audio_pause", "ios_audio_skip", "ios_audio_set_rate", "ios_audio_stop"]) {
+      setMockInvokeHandler(command, () => {
+        calls.push(command);
+        return null;
+      });
+    }
+    renderWithProviders(<LibraryBrowser />);
+    await waitFor(() => expect(spec()).toHaveProperty("search"));
+    expect(spec().bottomAudio).toBeUndefined();
+    useMobileStore.setState({ audio: session, audioRate: 1 });
+    await waitFor(() => expect(spec().bottomAudio).toMatchObject({ playing: true, loading: false, rate: "1×" }));
+
+    const tap = (id: string) => window.dispatchEvent(new CustomEvent("notesage:chrome", { detail: { id } }));
+    tap("audio-toggle");
+    await waitFor(() => expect(spec().bottomAudio).toMatchObject({ playing: false }));
+    tap("audio-forward");
+    tap("audio-rate");
+    await waitFor(() => expect(spec().bottomAudio).toMatchObject({ rate: "1.25×" }));
+    tap("audio-close");
+    await waitFor(() => expect(spec().bottomAudio).toBeUndefined());
+    expect(calls).toEqual(["ios_audio_pause", "ios_audio_skip", "ios_audio_set_rate", "ios_audio_stop"]);
+  });
+
+  it("does not re-declare the chrome as the position ticks", async () => {
+    let declarations = 0;
+    setMockInvokeHandler("ios_set_chrome", () => {
+      declarations += 1;
+      return null;
+    });
+    useMobileStore.setState({ audio: session });
+    renderWithProviders(<LibraryBrowser />);
+    await waitFor(() => expect(declarations).toBeGreaterThan(0));
+    // Let the first listing settle, then count from there.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const settled = declarations;
+    for (const positionSecs of [13, 14, 15, 16]) {
+      useMobileStore.getState().setAudio({ positionSecs });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(declarations).toBe(settled);
+  });
+
+  it("an audio file's row plays in the app's player instead of opening QuickLook", async () => {
+    let quickLooked = 0;
+    const played: unknown[] = [];
+    setMockInvokeHandler("ios_list_directory", () => [
+      { name: "memo.m4a", path: "memo.m4a", is_directory: false, hidden: false, modified: 100 },
+    ]);
+    setMockInvokeHandler("ios_quick_look", () => {
+      quickLooked += 1;
+      return null;
+    });
+    setMockInvokeHandler("ios_audio_play", (args) => {
+      played.push(args);
+      return null;
+    });
+    renderWithProviders(<LibraryBrowser />);
+    fireEvent.click(await screen.findByRole("button", { name: /memo\.m4a/ }));
+    await waitFor(() => expect(played).toHaveLength(1));
+    expect(played[0]).toMatchObject({ relPath: "memo.m4a", title: "memo" });
+    expect(quickLooked).toBe(0);
+    expect(useMobileStore.getState().openDoc).toBeNull();
+  });
+});

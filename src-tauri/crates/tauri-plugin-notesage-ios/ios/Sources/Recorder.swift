@@ -710,6 +710,15 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
             guard let self, self.state != .idle else { return }
             // The media daemon restarted under us: stop and keep what exists.
             if let staged = try? self.stop() {
+                // `stop()` claims the staging folder for a finalise its
+                // caller is about to run, and here there is no caller. Left
+                // claimed, the audio was invisible to `orphans()` until the
+                // next launch: the island vanished, nothing reached the
+                // library and nothing offered to recover it. Dropping the
+                // claim makes it the orphan it is; the frontend asks for the
+                // recorder's state on `finished`, which raises the
+                // keep-or-discard sheet straight away.
+                Recorder.endFinalizing(staged.dir)
                 self.emit(["event": "finished", "reason": "mediaServicesReset", "stagedDir": staged.dir.lastPathComponent])
             }
         }

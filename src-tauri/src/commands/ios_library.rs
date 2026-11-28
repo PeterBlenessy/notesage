@@ -1385,6 +1385,111 @@ pub async fn ios_recording_recover(app: tauri::AppHandle, action: String, dir: S
     }
 }
 
+/// Play an audio file from the library — a recording's `audio.m4a`, or any
+/// lone audio file — resuming at `start_secs`.
+///
+/// Resolves when the load is accepted. A file still in iCloud is downloaded
+/// first; `downloading`, `playing`, `tick`, `paused`, `finished` and `error`
+/// arrive as `notesage:audio` window events. Errors here: `recording-in-progress`.
+#[tauri::command]
+pub async fn ios_audio_play(
+    app: tauri::AppHandle,
+    rel_path: String,
+    title: Option<String>,
+    subtitle: Option<String>,
+    start_secs: Option<f64>,
+    rate: Option<f32>,
+) -> Result<(), String> {
+    let rel = sanitize_rel_path(&rel_path)?;
+    // A folder is not audio, and the root least of all: the caller resolves a
+    // recording to its file before asking.
+    if rel.is_empty() {
+        return Err("no audio file was named".into());
+    }
+    #[cfg(target_os = "ios")]
+    {
+        ios_impl::audio_play(
+            &app,
+            &rel,
+            title.as_deref(),
+            subtitle.as_deref(),
+            start_secs.unwrap_or(0.0),
+            rate.unwrap_or(1.0),
+        )
+        .await
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (&app, rel, title, subtitle, start_secs, rate);
+        Err("ios_audio_play is only available on iOS".into())
+    }
+}
+
+#[tauri::command]
+pub async fn ios_audio_pause(app: tauri::AppHandle) -> Result<(), String> {
+    ios_only!("ios_audio_pause", app, ios_impl::audio_pause(&app).await)
+}
+
+#[tauri::command]
+pub async fn ios_audio_resume(app: tauri::AppHandle) -> Result<(), String> {
+    ios_only!("ios_audio_resume", app, ios_impl::audio_resume(&app).await)
+}
+
+#[tauri::command]
+pub async fn ios_audio_stop(app: tauri::AppHandle) -> Result<(), String> {
+    ios_only!("ios_audio_stop", app, ios_impl::audio_stop(&app).await)
+}
+
+/// Move to an absolute position, in seconds. Clamped natively.
+#[tauri::command]
+pub async fn ios_audio_seek(app: tauri::AppHandle, position: f64) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        ios_impl::audio_seek(&app, position).await
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (&app, position);
+        Err("ios_audio_seek is only available on iOS".into())
+    }
+}
+
+/// Move by `delta` seconds from where the player is NOW; negative goes back.
+/// Relative, so the frontend's once-a-second mirror cannot make it land short.
+#[tauri::command]
+pub async fn ios_audio_skip(app: tauri::AppHandle, delta: f64) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        ios_impl::audio_skip(&app, delta).await
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (&app, delta);
+        Err("ios_audio_skip is only available on iOS".into())
+    }
+}
+
+/// Playback speed as a plain multiplier (1.0, 1.25, 1.5, 2.0).
+#[tauri::command]
+pub async fn ios_audio_set_rate(app: tauri::AppHandle, rate: f32) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        ios_impl::audio_set_rate(&app, rate).await
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (&app, rate);
+        Err("ios_audio_set_rate is only available on iOS".into())
+    }
+}
+
+/// `{ status, relPath, positionSecs, durationSecs, rate, playing }` — what
+/// the player is doing, asked on launch and on a return to the foreground.
+#[tauri::command]
+pub async fn ios_audio_state(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    ios_only!("ios_audio_state", app, ios_impl::audio_state(&app).await)
+}
+
 #[tauri::command]
 pub async fn ios_notification_status(app: tauri::AppHandle) -> Result<NotificationStatus, String> {
     ios_only!("ios_notification_status", app, ios_impl::notification_status(&app).await)
@@ -1953,6 +2058,43 @@ mod ios_impl {
         app.notesage_ios().recording_recover(action, dir).map(|r| r.rel_path).map_err(|e| e.to_string())
     }
 
+    pub async fn audio_play(
+        app: &AppHandle, rel: &str, title: Option<&str>, subtitle: Option<&str>, start_secs: f64,
+        rate: f32,
+    ) -> Result<(), String> {
+        app.notesage_ios()
+            .audio_play(rel, title, subtitle, start_secs, rate)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_pause(app: &AppHandle) -> Result<(), String> {
+        app.notesage_ios().audio_pause().map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_resume(app: &AppHandle) -> Result<(), String> {
+        app.notesage_ios().audio_resume().map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_stop(app: &AppHandle) -> Result<(), String> {
+        app.notesage_ios().audio_stop().map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_seek(app: &AppHandle, position: f64) -> Result<(), String> {
+        app.notesage_ios().audio_seek(position).map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_skip(app: &AppHandle, delta: f64) -> Result<(), String> {
+        app.notesage_ios().audio_skip(delta).map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_set_rate(app: &AppHandle, rate: f32) -> Result<(), String> {
+        app.notesage_ios().audio_set_rate(rate).map_err(|e| e.to_string())
+    }
+
+    pub async fn audio_state(app: &AppHandle) -> Result<serde_json::Value, String> {
+        app.notesage_ios().audio_state().map_err(|e| e.to_string())
+    }
+
     pub async fn notification_status(app: &AppHandle) -> Result<NotificationStatus, String> {
         app.notesage_ios().notification_status().map(notification).map_err(|e| e.to_string())
     }
@@ -2175,6 +2317,274 @@ mod tests {
             src.contains("guard activateSession() else"),
             "SpeechPlayer no longer refuses to speak when the session is denied"
         );
+    }
+
+    const SWIFT_SOURCES: &str = "crates/tauri-plugin-notesage-ios/ios/Sources";
+
+    /// The body of a Swift function, from its `func name(` to the first line
+    /// that closes a member at this file's 4-space indentation.
+    fn swift_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let from = &src[src.find(signature).unwrap_or_else(|| panic!("{signature} not found"))..];
+        &from[..from.find("\n    }").unwrap_or_else(|| panic!("{signature} is not closed"))]
+    }
+
+    #[test]
+    fn a_finalised_recording_tells_the_folder_screens() {
+        // The bug (v0.66.0, device): a recording was stopped and did not
+        // appear in `Recordings/` until something else forced a reload. A
+        // native folder screen re-reads itself when it appears, when it is
+        // pulled, and when the web layer tells it to — and finalising a
+        // recording is the one library write the NATIVE side performs, so
+        // nobody told it. The announcement lives in the function that does
+        // the write, so every route into the library is covered by
+        // construction: stop from the browser, stop from the Reader, and
+        // keeping a recording a force-quit interrupted.
+        let src = include_str!(
+            "../../crates/tauri-plugin-notesage-ios/ios/Sources/RecordingLibrary.swift"
+        );
+        let finalize = swift_body(src, "static func finalizeRecording(");
+        let announced = finalize
+            .find("announceLibraryChange()")
+            .expect("finalizeRecording no longer announces the new recording");
+        let manifest_written = finalize
+            .find("json.write(to: url)")
+            .expect("finalizeRecording no longer writes the manifest");
+        assert!(
+            announced > manifest_written,
+            "the screens are told before the bundle is complete; they would list half of it"
+        );
+        let announce = swift_body(src, "static func announceLibraryChange(");
+        assert!(
+            announce.contains("LibraryBrowsing.shared.reloadScreens()"),
+            "announceLibraryChange no longer re-reads the folder screens"
+        );
+        assert!(
+            announce.contains("DispatchQueue.main.async"),
+            "the folder screens are main-thread objects; finalizeRecording runs on a worker"
+        );
+
+        // Both routes into the library go through it; neither copies a bundle
+        // by hand.
+        let plugin = include_str!(
+            "../../crates/tauri-plugin-notesage-ios/ios/Sources/NotesageIosPlugin.swift"
+        );
+        for command in ["func recordingStop(", "func recordingRecover("] {
+            let body = swift_body(plugin, command);
+            assert!(
+                body.contains("LibraryAccess.finalizeRecording("),
+                "{command} no longer finalises through LibraryAccess.finalizeRecording"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recording_stopped_by_the_system_is_left_recoverable() {
+        // `Recorder.stop()` claims the staging folder for a finalise its
+        // caller is about to run. The media-services-reset handler has no
+        // caller behind it, so the claim was never dropped: the audio was
+        // hidden from `orphans()` until the next launch and the recording
+        // simply vanished from the screen.
+        let src =
+            include_str!("../../crates/tauri-plugin-notesage-ios/ios/Sources/Recorder.swift");
+        let at = src
+            .find("mediaServicesWereResetNotification")
+            .expect("the recorder no longer observes a media-services reset");
+        let handler = &src[at..at + 1400];
+        assert!(
+            handler.contains("Recorder.endFinalizing(staged.dir)"),
+            "a recording stopped by a media-services reset stays claimed and cannot be recovered"
+        );
+    }
+
+    #[test]
+    fn playback_takes_the_session_through_the_arbiter_and_honours_a_refusal() {
+        // The same two rules as speech (see the two tests above), for the
+        // third owner of the session.
+        let src =
+            include_str!("../../crates/tauri-plugin-notesage-ios/ios/Sources/AudioPlayer.swift");
+        assert!(
+            !src.contains("try? AudioSessionArbiter"),
+            "AudioPlayer swallows the session refusal; it would play over a recording"
+        );
+        assert!(
+            src.matches("guard activateSession() else").count() >= 2,
+            "both the first play and a resume must stop when the session is refused"
+        );
+        assert!(
+            !src.contains(".setCategory(") && !src.contains(".setActive("),
+            "AudioPlayer configures the audio session itself instead of asking the arbiter"
+        );
+        // The hand-over from speech happens where the file is adopted, on
+        // the main thread, and before the claim.
+        let adopt = swift_body(src, "private func adopt(");
+        let yielded = adopt
+            .find("AudioSessionArbiter.shared.yieldSpeechForPlayback()")
+            .expect("starting playback no longer stops read-aloud");
+        let claimed = adopt
+            .find("guard activateSession() else")
+            .expect("adopt no longer claims the session");
+        assert!(yielded < claimed, "the session is claimed before speech has let go of it");
+        // Nothing that touches the file may run on the main thread: a
+        // download from iCloud can take minutes.
+        let start = swift_body(src, "func start(");
+        assert!(
+            start.contains("AudioPlayer.work.async"),
+            "AudioPlayer.start no longer loads the file off the main thread"
+        );
+    }
+
+    #[test]
+    fn a_recording_and_read_aloud_both_stop_playback_on_the_main_thread() {
+        let arbiter =
+            include_str!("../../crates/tauri-plugin-notesage-ios/ios/Sources/AudioOwner.swift");
+        let claim = swift_body(arbiter, "func claim(");
+        assert!(
+            !claim.contains("AudioPlayer"),
+            "AudioSessionArbiter.claim touches AudioPlayer; it runs on the recorder's worker queue"
+        );
+        let for_recording = swift_body(arbiter, "func yieldSpeechForRecording(");
+        assert!(
+            for_recording.contains("yieldPlayback()"),
+            "starting a recording no longer stops a recording being played back"
+        );
+        for function in ["func yieldPlayback(", "func yieldSpeechForPlayback("] {
+            assert!(
+                swift_body(arbiter, function)
+                    .contains("dispatchPrecondition(condition: .onQueue(.main))"),
+                "{function} no longer asserts it is on the main thread"
+            );
+        }
+        let speech =
+            include_str!("../../crates/tauri-plugin-notesage-ios/ios/Sources/SpeechPlayer.swift");
+        let activate = swift_body(speech, "private func activateSession(");
+        assert!(
+            activate.contains("AudioSessionArbiter.shared.yieldPlayback()"),
+            "read-aloud no longer stops a recording being played back before it speaks"
+        );
+    }
+
+    #[test]
+    fn playback_remote_commands_answer_only_for_playback() {
+        // Targets accumulate on the shared command centre. A past bug had a
+        // lock-screen Play during a RECORDING reach the speech player. These
+        // handlers check the owner before acting, and are removed by token
+        // so they can neither answer for another owner nor remove another
+        // owner's handlers.
+        let src =
+            include_str!("../../crates/tauri-plugin-notesage-ios/ios/Sources/AudioPlayer.swift");
+        assert!(
+            src.contains("AudioSessionArbiter.shared.owner == .player"),
+            "the playback remote commands act without checking that playback owns the session"
+        );
+        assert!(
+            src.contains("command.removeTarget(token)"),
+            "the playback remote commands are no longer removed by token"
+        );
+        assert!(
+            !src.contains("removeTarget(nil)"),
+            "removeTarget(nil) removes every owner's handlers, not only playback's"
+        );
+        for command in [
+            "playCommand",
+            "pauseCommand",
+            "togglePlayPauseCommand",
+            "skipForwardCommand",
+            "skipBackwardCommand",
+            "changePlaybackPositionCommand",
+        ] {
+            assert!(
+                src.contains(&format!("addTarget(centre.{command})")),
+                "{command} has no handler; the lock screen would show a dead control"
+            );
+        }
+    }
+
+    #[test]
+    fn every_audio_command_is_wired_at_every_layer() {
+        // A command exists in five places, and missing any one of them fails
+        // differently: no Swift method is a runtime rejection on device, no
+        // handler entry is "command not found", no desktop stub is a broken
+        // desktop build. Source-shape, because nothing short of a device
+        // exercises the whole path.
+        let app = include_str!("ios_library.rs");
+        let handlers = include_str!("../lib.rs");
+        let plugin_rust = include_str!("../../crates/tauri-plugin-notesage-ios/src/lib.rs");
+        let plugin_swift = include_str!(
+            "../../crates/tauri-plugin-notesage-ios/ios/Sources/NotesageIosPlugin.swift"
+        );
+        let api = include_str!("../../../src/lib/ios-api.ts");
+        for (command, rust, swift) in [
+            ("ios_audio_play", "audio_play", "audioPlay"),
+            ("ios_audio_pause", "audio_pause", "audioPause"),
+            ("ios_audio_resume", "audio_resume", "audioResume"),
+            ("ios_audio_stop", "audio_stop", "audioStop"),
+            ("ios_audio_seek", "audio_seek", "audioSeek"),
+            ("ios_audio_skip", "audio_skip", "audioSkip"),
+            ("ios_audio_set_rate", "audio_set_rate", "audioSetRate"),
+            ("ios_audio_state", "audio_state", "audioState"),
+        ] {
+            let at = app
+                .find(&format!("pub async fn {command}("))
+                .unwrap_or_else(|| panic!("{command} not found"));
+            let body = &app[at..at + 1400];
+            assert!(
+                body.contains("ios_only!") || body.contains("is only available on iOS"),
+                "{command} has no non-iOS arm, so the desktop build would silently no-op"
+            );
+            assert_eq!(
+                handlers.matches(&format!("            {command},\n")).count(),
+                2,
+                "{command} must be in BOTH invoke_handler lists (iOS and desktop)"
+            );
+            assert_eq!(
+                plugin_rust.matches(&format!("pub fn {rust}(")).count(),
+                2,
+                "{rust} needs its iOS implementation AND its desktop stub in the plugin crate"
+            );
+            assert!(
+                plugin_rust.contains(&format!("\"{swift}\"")),
+                "the plugin crate never calls the Swift method {swift}"
+            );
+            assert!(
+                plugin_swift.contains(&format!("@objc public func {swift}(_ invoke: Invoke)")),
+                "the Swift plugin has no {swift} method"
+            );
+            assert!(
+                api.contains(&format!("\"{command}\"")),
+                "src/lib/ios-api.ts has no wrapper for {command}"
+            );
+        }
+        // The one command that takes a path must sanitise it before Swift
+        // sees it, like every read.
+        let play = &app[app.find("pub async fn ios_audio_play(").unwrap()..];
+        assert!(
+            play[..500].contains("sanitize_rel_path"),
+            "ios_audio_play does not sanitize its path"
+        );
+    }
+
+    #[test]
+    fn every_native_swift_source_is_type_checked_in_ci() {
+        // `iOS Native Checks` type-checks an explicit LIST of files. A new
+        // source that is not on it is compiled by nothing until the
+        // simulator build, and a file the others depend on (the audio player,
+        // which the arbiter and the chrome both name) turns the whole step
+        // red with "cannot find 'AudioPlayer' in scope".
+        let workflow = include_str!("../../../.github/workflows/test.yml");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SWIFT_SOURCES);
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("the plugin's Swift sources are missing") {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".swift") {
+                continue;
+            }
+            assert!(
+                workflow.contains(&format!("{SWIFT_SOURCES}/{name}")),
+                "{name} is not in the Swift type-check list in .github/workflows/test.yml"
+            );
+            checked += 1;
+        }
+        assert!(checked > 20, "only {checked} Swift sources found; the path is wrong");
     }
 
     #[test]

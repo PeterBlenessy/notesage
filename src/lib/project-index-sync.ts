@@ -18,6 +18,8 @@ import { useIndexProgressStore } from "@/stores/index-progress-store";
 const inFlight = new Map<string, Promise<void>>();
 /** Projects whose `index_init` has succeeded this launch. */
 const settled = new Set<string>();
+/** The global pass that is running or queued last, if any. */
+let globalPass: Promise<boolean> | null = null;
 
 /**
  * Initialize the index for a scope, with auto-recovery on failure.
@@ -70,6 +72,28 @@ async function initIndexOrRecover(projectPath?: string): Promise<boolean> {
 }
 
 /**
+ * Run the global pass: the library root(s) outside the projects (the Inbox,
+ * the recordings, loose notes).
+ *
+ * Two callers: the startup pass, and `useProjectIndexSync` when the library
+ * moves while the app is running. A pass that is asked for while another one
+ * is running starts when that one has finished, so two never walk the same
+ * database at once, and the later one sees the roots that were set last.
+ *
+ * Never rejects. Resolves to whether the pass succeeded.
+ */
+export function runGlobalIndexPass(): Promise<boolean> {
+  const start = () => initIndexWithRecovery();
+  // Started synchronously when nothing is running, as startup expects.
+  const run: Promise<boolean> = globalPass ? globalPass.then(start) : start();
+  globalPass = run;
+  void run.finally(() => {
+    if (globalPass === run) globalPass = null;
+  });
+  return run;
+}
+
+/**
  * Initialise a project's index unless that already happened this launch or is
  * happening right now (the returned promise is then the running one).
  *
@@ -113,4 +137,5 @@ export function beginStartupIndexPass(): void {
 export function resetProjectIndexSyncForTests(): void {
   settled.clear();
   inFlight.clear();
+  globalPass = null;
 }

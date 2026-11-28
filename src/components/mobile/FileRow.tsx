@@ -11,6 +11,7 @@ import { useVisibleSoon } from "./useVisibleSoon";
 import type { FileEntry } from "@/lib/tauri";
 import { iosShareFile, iosDeleteFile } from "@/lib/ios-api";
 import { ListenButton } from "./ListenButton";
+import { isPlayableEntry } from "@/lib/recording-bundle";
 import { cn } from "@/lib/utils";
 import { t } from "@/lib/i18n";
 import { SwipeRevealRow, type SwipeRevealAction } from "./SwipeRevealRow";
@@ -410,11 +411,13 @@ export function FileRow({ entry, active, onActivate, onChanged, actionContext, c
           placement the article row uses, so a note and a capture offer the
           same affordance in the same place. Inside the button it would make
           the whole row a single tap target and swallow the row's own tap. */}
-      {isSpeakable(entry) && (
+      {(isSpeakable(entry) || isPlayableEntry(entry)) && (
         <ListenButton
           entry={entry}
           size="row"
-          className="absolute right-3 top-1/2 -translate-y-1/2"
+          // A recording is a FOLDER row, which ends in a count and a chevron;
+          // the disc sits inside them rather than on top of them.
+          className={cn("absolute top-1/2 -translate-y-1/2", entry.is_directory ? "right-10" : "right-3")}
         />
       )}
     </SwipeRevealRow>
