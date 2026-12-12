@@ -2268,10 +2268,19 @@ mod tests {
             let at = src
                 .find(&format!("pub async fn {cmd}("))
                 .unwrap_or_else(|| panic!("{cmd} not found"));
-            let body = &src[at..at + 600];
+            // The command's OWN body, up to its closing brace. A fixed window
+            // used to run on into the next command, so a command without the
+            // gate passed on the strength of its neighbour's.
+            let end = src[at..].find("\n}\n").map_or(src.len(), |i| at + i);
+            let body = &src[at..end];
+            // Either the macro, or the same two arms written out by hand (the
+            // shape a command with several arguments has to use).
+            let gated = body.contains("ios_only!")
+                || (body.contains("#[cfg(not(target_os = \"ios\"))]")
+                    && body.contains("is only available on iOS"));
             assert!(
-                body.contains("ios_only!"),
-                "{cmd} does not go through ios_only!, so the desktop build would silently no-op"
+                gated,
+                "{cmd} has no non-iOS arm returning Err, so the desktop build would silently no-op"
             );
         }
     }

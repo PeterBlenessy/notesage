@@ -24,18 +24,19 @@ sektion som är tom. Ungefär 600 tecken ryms på en skärm; skriptet varnar
 Skriv om den för varje släpp. Gammal text är sämre än ingen alls: den skickar
 folk att testa sådant som redan är ute.
 -->
-Två saker du ska sluta se vid kallstart.
+Inspelningar: de dyker upp direkt, och du kan spela upp dem.
+
+NYTT
+• Spela upp en inspelning eller ljudfil: tidslinje, hoppa 15 s, upp till 2×
+hastighet. Fungerar från låsskärmen.
+• Öppna en transkribering och tryck Spela för att lyssna medan du läser.
+Tryck på ett stycke för att hoppa dit.
 
 RÄTTAT
-• Mappikonerna på Hem målades om till släta grå mappar ett ögonblick efter
-starten och hoppade sedan tillbaka. De blir inte längre tomma medan appen
-läser om dem.
-• "Sparar för offline" gick igenom varje objekt i din Inbox vid varje start,
-även när alla redan var sparade. Den visas nu bara när det faktiskt finns
-något att hämta.
+• En ny inspelning syntes inte i listan förrän du gick ut och in igen.
+• Långa inlägg delade från X sparades som X:s inloggningssida.
 
 PROVA
-• Tvinga fram avslut, öppna igen och titta på ikonraden på Hem. Inget ska bli tomt.
-• Öppna igen utan att dela något nytt. Ingen "Sparar för offline" alls.
-• Dela en länk och öppna sedan igen: den ska dyka upp, räkna bara den nya, och
-miniatyren ska fyllas i.
+• Spela in 10 sekunder i Inspelningar och stoppa: den ska synas direkt.
+• Spela upp, dra i tidslinjen, lås telefonen, pausa från låsskärmen.
+• Starta en inspelning medan en annan spelas: uppspelningen ska stanna.
