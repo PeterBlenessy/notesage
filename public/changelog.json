@@ -5,6 +5,14 @@
       "date": "2026-11-28",
       "previousVersion": "0.66.0",
       "sections": {
+        "features": [
+          "**Play a recording on the Mac.** Every recording in the Recordings list has a play button, with a scrubber once it is playing.",
+          "**The transcript stays with the recording.** \"Transcript\" opens it inside the card, without leaving the list. Clicking a line plays from there, and the line being spoken is marked.",
+          "**A page for each recording.** Clicking a recording's name opens its own page: play, skip 15 seconds back or forward, change speed, see how long each speaker talks, and follow the whole transcript as it plays.",
+          "**Save a transcript as a document.** The copy is an ordinary note in your library or a project. When it is open, a player for its recording sits above it, and the recording's name there leads back to the recording.",
+          "A recording that is playing keeps its controls in sight when you open another document, so it can always be paused or stopped.",
+          "\"Open transcript\" on the card is now \"Open as document\" in the recording's menu."
+        ],
         "improvements": [
           "**The Inbox and loose notes are indexed at every launch.** With a library in iCloud, or in a folder other than the default, items that arrived while the app was closed were never indexed. Their text, tags and mentions are now picked up at launch, and notes in the Inbox take part in links and backlinks.",
           "Tags and mentions in a project inside your library are counted once, not twice. The duplicates left by earlier versions are removed at first launch.",

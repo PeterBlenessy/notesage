@@ -27,7 +27,10 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useTranscriptionJob } from "@/hooks/useTranscriptionJob";
 import { setLocale } from "@/lib/i18n";
 import { parseRecordingManifest } from "@/lib/transcription/manifest";
-import { parseSegmentsFile } from "@/lib/transcription/segments";
+import { parseSegmentsFile, serializeSegmentsFile } from "@/lib/transcription/segments";
+import { parseFrontmatter } from "@/lib/frontmatter";
+import { installFakeAudio, type FakeAudio } from "@/test/fake-audio";
+import { resetRecordingPlayerForTests, useRecordingPlayerStore } from "@/stores/recording-player-store";
 import { writeTranscript } from "@/lib/transcription/transcript-files";
 import { stubInboxLayout, type InboxLayoutStub } from "@/components/inbox/__tests__/inbox-layout-stub";
 import type { TranscriptionResult } from "@/lib/tauri";
@@ -101,7 +104,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   __resetRecordingsStoreMemory();
   disk = installFakeDisk();
-  useRecordingsStore.setState({ open: true, dir: null, bundles: [], error: null, loading: false, imports: [], rootOverride: null });
+  useRecordingsStore.setState({ open: true, detailDir: null, dir: null, bundles: [], error: null, loading: false, imports: [], rootOverride: null });
   useActivityStore.setState({ tasks: [] });
   useWorkspaceStore.setState({ projects: [] });
   useRecordingStore.setState({
@@ -309,8 +312,10 @@ describe("RecordingsView — accessibility (U32)", () => {
       .map((b) => b.getAttribute("aria-label") ?? b.textContent ?? "");
     expect(names).toEqual(
       expect.arrayContaining([
-        "Open transcript: Budget review",
-        "Open transcript: Weekly sync",
+        "Play: Budget review",
+        "Play: Weekly sync",
+        "Show transcript: Budget review",
+        "Show transcript: Weekly sync",
         "Transcribe again: Budget review",
         "Transcribe again: Weekly sync",
         "More actions: Budget review",
@@ -373,13 +378,14 @@ describe("RecordingsView — accessibility (U32)", () => {
 // ===========================================================================
 
 describe("RecordingsView — leaving (U1)", () => {
-  it("Open transcript opens the transcript by its own name", async () => {
+  it("Open as document opens the transcript by its own name", async () => {
     const dir = addBundle(disk, NAME, {
       manifest: { title: "Weekly sync", transcript: { file: "Weekly sync.md" } },
       files: { "Weekly sync.md": "# Weekly sync\n" },
     });
     await mountView();
-    fireEvent.click(screen.getByRole("button", { name: "Open transcript: Weekly sync" }));
+    openMenu(screen.getByRole("button", { name: "More actions: Weekly sync" }));
+    await pick("Open as document");
     expect(openFileMock).toHaveBeenCalledWith(`${dir}/Weekly sync.md`, "Weekly sync.md");
   });
 
@@ -1119,11 +1125,21 @@ describe("RecordingsView — in Swedish (U33)", () => {
     expect(row.textContent).toContain("Mikrofon");
     expect(row.textContent).toContain("Svenska");
     expect(within(row).getByTestId("recording-status").textContent).toBe("Transkriberad");
-    expect(within(row).getByRole("button", { name: "Öppna transkriptionen: Veckomöte" })).toBeTruthy();
+    expect(within(row).getByRole("button", { name: "Visa transkriptionen: Veckomöte" })).toBeTruthy();
+    expect(within(row).getByRole("button", { name: "Spela upp: Veckomöte" })).toBeTruthy();
 
     openMenu(within(row).getByRole("button", { name: "Fler åtgärder: Veckomöte" }));
     const items = (await screen.findAllByRole("menuitem")).map((i) => i.textContent);
-    expect(items).toEqual(["Byt namn", "Talare", "Identifiera talare…", "Lägg till Teams-transkription…", "Visa i Finder", "Radera…"]);
+    expect(items).toEqual([
+      "Byt namn",
+      "Talare",
+      "Identifiera talare…",
+      "Lägg till Teams-transkription…",
+      "Öppna som dokument",
+      "Spara transkriptionen som dokument",
+      "Visa i Finder",
+      "Radera…",
+    ]);
   });
 });
 
@@ -1171,5 +1187,208 @@ describe("RecordingsView — a long list is windowed", () => {
     seed(WINDOW_THRESHOLD + 5);
     await mountView();
     expect(rows()).toHaveLength(WINDOW_THRESHOLD + 5);
+  });
+});
+
+// ===========================================================================
+// Playing a recording, and reading its transcript where the recording is
+// ===========================================================================
+
+describe("RecordingsView — playback and transcript", () => {
+  const SEGMENTS = serializeSegmentsFile([
+    { start: 0, end: 4, text: "Hello and welcome.", speaker: "me" },
+    { start: 5, end: 9, text: "Thanks for having me.", speaker: "others" },
+    { start: 10, end: 14, text: "Let us begin.", speaker: "me" },
+  ]);
+  const NOTE = "---\ntype: meeting-transcript\ntitle: Weekly sync\nid: abc123\n---\n# Weekly sync\n\n**Me** [00:00:00] Hello and welcome.\n";
+  let audio: () => FakeAudio;
+  let dir: string;
+  const player = () => useRecordingPlayerStore.getState();
+  const turns = () => screen.getAllByTestId("transcript-turn");
+
+  beforeEach(() => {
+    resetRecordingPlayerForTests();
+    audio = installFakeAudio();
+    dir = addBundle(disk, NAME, {
+      manifest: { title: "Weekly sync", durationSecs: 60, transcript: { file: "Weekly sync.md" } },
+      files: {
+        "Weekly sync.md": NOTE,
+        "segments.json": SEGMENTS,
+        "speakers.json": JSON.stringify({ version: 1, names: { others: "Anna" } }),
+      },
+    });
+  });
+  afterEach(() => {
+    resetRecordingPlayerForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it("the card plays the recording, shows where it is, and pauses it", async () => {
+    await mountView();
+    const row = rowFor("Weekly sync");
+    expect(within(row).queryByTestId("recording-scrubber")).toBeNull();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Play: Weekly sync" }));
+    expect(audio().src).toContain(encodeURIComponent(`${dir}/audio.m4a`));
+    expect(audio().play).toHaveBeenCalledTimes(1);
+    act(() => {
+      audio().ready(60);
+      audio().tick(7);
+    });
+    expect(within(row).getByTestId("recording-position").textContent).toBe("0:07");
+
+    fireEvent.click(within(row).getByRole("button", { name: "Pause: Weekly sync" }));
+    expect(player().playing).toBe(false);
+    // Still loaded: the scrubber stays so it can be resumed from here.
+    expect(within(row).getByTestId("recording-scrubber")).toBeTruthy();
+  });
+
+  it("a recording whose audio is not on this disk has no play button", async () => {
+    const cloud = addBundle(disk, "Recording 2026-09-06 10-00-00", { manifest: { title: "From the phone" } });
+    disk.notLocal.add(`${cloud}/audio.m4a`);
+    await mountView();
+    expect(rowFor("From the phone").getAttribute("data-status")).toBe("downloading");
+    expect(screen.queryByRole("button", { name: "Play: From the phone" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Play: Weekly sync" })).toBeTruthy();
+  });
+
+  it("the transcript opens inside the card, without leaving the list", async () => {
+    await mountView();
+    fireEvent.click(screen.getByRole("button", { name: "Show transcript: Weekly sync" }));
+    await waitFor(() => expect(turns()).toHaveLength(3));
+    expect(turns().map((el) => el.textContent)).toEqual([
+      "0:00MeHello and welcome.",
+      "0:05AnnaThanks for having me.",
+      "0:10MeLet us begin.",
+    ]);
+    expect(useRecordingsStore.getState().open).toBe(true);
+    expect(openFileMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide transcript: Weekly sync" }));
+    expect(screen.queryByTestId("recording-inline")).toBeNull();
+  });
+
+  it("only one card's transcript is open at a time", async () => {
+    addBundle(disk, "Recording 2026-09-06 10-00-00", {
+      manifest: { title: "Budget review" },
+      files: { "transcript.md": "# T\n", "segments.json": SEGMENTS },
+    });
+    await mountView();
+    fireEvent.click(screen.getByRole("button", { name: "Show transcript: Weekly sync" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show transcript: Budget review" }));
+    expect(screen.getAllByTestId("recording-inline")).toHaveLength(1);
+    expect(rowFor("Budget review").getAttribute("data-expanded")).toBe("true");
+    expect(rowFor("Weekly sync").getAttribute("data-expanded")).toBe("false");
+  });
+
+  it("clicking a line plays from there, and the line being spoken is marked", async () => {
+    await mountView();
+    fireEvent.click(screen.getByRole("button", { name: "Show transcript: Weekly sync" }));
+    await waitFor(() => expect(turns()).toHaveLength(3));
+    expect(turns().every((el) => el.getAttribute("data-active") === "false")).toBe(true);
+
+    fireEvent.click(turns()[1]);
+    expect(player().position).toBe(5);
+    expect(audio().play).toHaveBeenCalledTimes(1);
+    act(() => audio().ready(60));
+    expect(audio().currentTime).toBe(5);
+    expect(turns().map((el) => el.getAttribute("data-active"))).toEqual(["false", "true", "false"]);
+
+    act(() => audio().tick(11));
+    expect(turns().map((el) => el.getAttribute("data-active"))).toEqual(["false", "false", "true"]);
+  });
+
+  it("the name opens the recording's own page; Back and Esc return to the list", async () => {
+    await mountView();
+    fireEvent.click(screen.getByTestId("recording-open-page"));
+    const page = await screen.findByTestId("recording-page");
+    expect(within(page).getByRole("heading", { level: 1, name: "Weekly sync" })).toBeTruthy();
+    expect(within(page).getByTestId("recording-transport")).toBeTruthy();
+    await waitFor(() => expect(within(page).getAllByTestId("transcript-turn")).toHaveLength(3));
+    expect(within(page).getByTestId("recording-talk-times").textContent).toBe("Me · 0:08Anna · 0:04");
+
+    fireEvent.click(within(page).getByTestId("recording-page-back"));
+    expect(screen.queryByTestId("recording-page")).toBeNull();
+    expect(useRecordingsStore.getState().open).toBe(true);
+
+    fireEvent.click(screen.getByTestId("recording-open-page"));
+    await screen.findByTestId("recording-page");
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByTestId("recording-page")).toBeNull();
+    expect(useRecordingsStore.getState().open).toBe(true);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(useRecordingsStore.getState().open).toBe(false);
+  });
+
+  it("the page plays, skips and changes speed", async () => {
+    await mountView();
+    fireEvent.click(screen.getByTestId("recording-open-page"));
+    const page = await screen.findByTestId("recording-page");
+    fireEvent.click(within(page).getByRole("button", { name: "Play: Weekly sync" }));
+    act(() => {
+      audio().ready(60);
+      audio().tick(20);
+    });
+    fireEvent.click(within(page).getByRole("button", { name: "Forward 15 seconds" }));
+    expect(player().position).toBe(35);
+    fireEvent.click(within(page).getByRole("button", { name: "Back 15 seconds" }));
+    expect(player().position).toBe(20);
+    fireEvent.click(within(page).getByTestId("recording-rate"));
+    expect(audio().playbackRate).toBe(1.25);
+    expect(within(page).getByTestId("recording-rate").textContent).toBe("1.25×");
+  });
+
+  it("a recording with no transcript still has a page, with the way to make one", async () => {
+    addBundle(disk, "Recording 2026-09-06 10-00-00", { manifest: { title: "Untranscribed" } });
+    await mountView();
+    fireEvent.click(within(rowFor("Untranscribed")).getByTestId("recording-open-page"));
+    const page = await screen.findByTestId("recording-page");
+    expect(page.textContent).toContain("This recording has not been transcribed yet.");
+    expect(within(page).getByRole("button", { name: "Transcribe: Untranscribed" })).toBeTruthy();
+  });
+
+  it("deleting the recording whose page is open returns to the list and stops the sound", async () => {
+    await mountView();
+    fireEvent.click(screen.getByTestId("recording-open-page"));
+    const page = await screen.findByTestId("recording-page");
+    fireEvent.click(within(page).getByRole("button", { name: "Play: Weekly sync" }));
+    await act(async () => {
+      await useRecordingsStore.getState().remove(dir);
+    });
+    await waitFor(() => expect(screen.queryByTestId("recording-page")).toBeNull());
+    expect(player().current).toBeNull();
+    expect(useRecordingsStore.getState().open).toBe(true);
+  });
+
+  it("saves the transcript as a document of its own that names its recording", async () => {
+    useWorkspaceStore.setState({ projects: [{ path: "/Users/peter/Work/Alpha" }] } as Partial<
+      ReturnType<typeof useWorkspaceStore.getState>
+    >);
+    await mountView();
+    openMenu(screen.getByRole("button", { name: "More actions: Weekly sync" }));
+    await pick("Save transcript as document");
+    await pick("Alpha");
+
+    const saved = "/Users/peter/Work/Alpha/Weekly sync.md";
+    await waitFor(() => expect(disk.files.has(saved)).toBe(true));
+    const { frontmatter } = parseFrontmatter(disk.files.get(saved)!);
+    expect(frontmatter?.recording).toBe(`Recordings/${NAME}`);
+    expect(frontmatter).not.toHaveProperty("id");
+    // The recording keeps its own transcript.
+    expect(disk.files.get(`${dir}/Weekly sync.md`)).toBe(NOTE);
+
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalled());
+    const [message, options] = toastSuccess.mock.calls[0] as [string, { action: { label: string; onClick: () => void } }];
+    expect(message).toBe("Saved “Weekly sync.md”");
+    options.action.onClick();
+    expect(openFileMock).toHaveBeenCalledWith(saved, "Weekly sync.md");
+  });
+
+  it("saves into the library when no project is picked", async () => {
+    await mountView();
+    openMenu(screen.getByRole("button", { name: "More actions: Weekly sync" }));
+    await pick("Save transcript as document");
+    await pick("In my library");
+    await waitFor(() => expect(disk.files.has("/Users/peter/Notesage/Weekly sync.md")).toBe(true));
   });
 });

@@ -5,13 +5,32 @@
 
 The Inbox is now indexed like the rest of your library, long posts shared from
 X no longer come out as a login page, and on iPhone a recording shows up as
-soon as it is saved and can be played back.
+soon as it is saved and can be played back. On the Mac, a recording can be
+played from its card, and its transcript is read where the recording is.
 
 The iPhone changes and the share-sheet changes could not be run on a device
 before this release. If playback or the recordings list misbehaves, the
 recordings themselves are not affected.
 
 ## Changes
+
+### Features
+
+- **Play a recording on the Mac.** Every recording in the Recordings list has a
+  play button, with a scrubber once it is playing.
+- **The transcript stays with the recording.** "Transcript" opens it inside the
+  card, without leaving the list. Clicking a line plays from there, and the
+  line being spoken is marked.
+- **A page for each recording.** Clicking a recording's name opens its own
+  page: play, skip 15 seconds back or forward, change speed, see how long each
+  speaker talks, and follow the whole transcript as it plays.
+- **Save a transcript as a document.** The copy is an ordinary note in your
+  library or a project. When it is open, a player for its recording sits above
+  it, and the recording's name there leads back to the recording.
+- A recording that is playing keeps its controls in sight when you open
+  another document, so it can always be paused or stopped.
+- "Open transcript" on the card is now "Open as document" in the recording's
+  menu.
 
 ### Improvements
 
@@ -58,6 +77,12 @@ recordings themselves are not affected.
 
 ## Known limits
 
+- On the Mac, the transcript in a card and on a recording's page is for
+  listening along and cannot be edited there; corrections are made in the
+  transcript document. Transcripts made before timestamps were stored beside
+  the note have no lines to click.
+- Playback on the Mac was tested with a stand-in for the audio itself, not
+  with real recordings.
 - The full text of a long X post is only saved when sharing from Safari while
   logged in to X. Shared from the X app, only the preview can be saved.
 - Saved pages still cannot be searched by their content: the text is indexed,

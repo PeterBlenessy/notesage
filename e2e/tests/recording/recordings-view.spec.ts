@@ -195,6 +195,12 @@ async function openApp(page: Page, options: FakeOptions): Promise<void> {
         }
       };
 
+      // A transcript saved as a document lands beside the Recordings folder,
+      // in the library itself.
+      const library = RECORDINGS.slice(0, RECORDINGS.lastIndexOf('/'));
+      const savedCopy = (p: string) =>
+        p.startsWith(`${library}/`) && p.endsWith('.md') && !p.slice(library.length + 1).includes('/');
+
       const handlers: Record<string, (args: Args) => unknown> = {
         list_directory: (a) => (under(String(a?.path)) ? list(String(a?.path), 0, Number(a?.maxDepth ?? 50)) : undefined),
         read_file: (a) => {
@@ -205,13 +211,14 @@ async function openApp(page: Page, options: FakeOptions): Promise<void> {
         },
         write_file: (a) => {
           const p = String(a?.path);
-          if (!under(p)) return undefined;
+          if (!under(p) && !savedCopy(p)) return undefined;
           state.files[p] = String(a?.content);
           return null;
         },
         path_exists: (a) => {
           const p = String(a?.path);
           if (p in state.files) return true;
+          if (savedCopy(p)) return false;
           return under(p) ? p === RECORDINGS || isDir(p) : undefined;
         },
         audio_file_status: (a) => {
@@ -334,11 +341,12 @@ const test = base;
 // ---------------------------------------------------------------------------
 
 test.describe('Recordings view — leaving it (U1)', () => {
-  test('Open transcript shows the transcript, not the list', async ({ page }) => {
+  test('Open as document shows the transcript, not the list', async ({ page }) => {
     await openApp(page, { seeds: EVERY_STATUS });
     await openRecordings(page);
 
-    await page.getByRole('button', { name: 'Open transcript: Weekly sync' }).click();
+    await page.getByRole('button', { name: 'More actions: Weekly sync' }).click();
+    await page.getByRole('menuitem', { name: 'Open as document' }).click();
 
     await expect(page.getByTestId('recordings-view')).toHaveCount(0);
     const editor = page.locator('.ProseMirror[contenteditable="true"]');
@@ -631,7 +639,8 @@ test.describe('Recordings view — import (N2)', () => {
     // The video itself is not in the library.
     expect(Object.keys(files).some((f) => f.endsWith('.mp4'))).toBe(false);
 
-    await row(page, 'Quarterly review').getByRole('button', { name: 'Open transcript: Quarterly review' }).click();
+    await row(page, 'Quarterly review').getByRole('button', { name: 'More actions: Quarterly review' }).click();
+    await page.getByRole('menuitem', { name: 'Open as document' }).click();
     await expect(page.locator('.ProseMirror[contenteditable="true"]')).toContainText('This is what was said in the imported file.');
   });
 });
@@ -738,6 +747,8 @@ test.describe('Recordings view — dark theme and Swedish', () => {
     for (const english of [
       'Transcrib',
       'Open transcript',
+      'Transcript',
+      'Play',
       'Try again',
       'Move to project',
       'Reveal',
@@ -758,5 +769,226 @@ test.describe('Recordings view — dark theme and Swedish', () => {
     await page.getByRole('menuitem', { name: 'Radera…' }).click();
     await expect(page.getByTestId('delete-recording-dialog')).toContainText('Flytta ”Weekly sync” till papperskorgen?');
     await shot(page, 'dialog-delete-sv');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Playing a recording, and its transcript where the recording is
+// ---------------------------------------------------------------------------
+
+/**
+ * There is no real audio behind the asset URL in this harness, so the media
+ * element is replaced by one that "plays" on demand: it accepts a source,
+ * reports a length, and moves its position when the test says so. What is
+ * under test is the app around the element — which is the same in every
+ * engine — not the engine's decoder.
+ */
+async function installFakeMedia(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const state = new WeakMap<HTMLMediaElement, { src: string; time: number; paused: boolean }>();
+    const of = (el: HTMLMediaElement) => {
+      let s = state.get(el);
+      if (!s) {
+        s = { src: '', time: 0, paused: true };
+        state.set(el, s);
+      }
+      return s;
+    };
+    const proto = HTMLMediaElement.prototype;
+    Object.defineProperty(proto, 'src', {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return of(this).src;
+      },
+      set(this: HTMLMediaElement, value: string) {
+        of(this).src = value;
+        of(this).time = 0;
+        (window as unknown as { __MEDIA__: HTMLMediaElement }).__MEDIA__ = this;
+        queueMicrotask(() => this.dispatchEvent(new Event('loadedmetadata')));
+      },
+    });
+    Object.defineProperty(proto, 'readyState', { configurable: true, get: () => 1 });
+    Object.defineProperty(proto, 'duration', { configurable: true, get: () => 4503 });
+    Object.defineProperty(proto, 'paused', {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return of(this).paused;
+      },
+    });
+    Object.defineProperty(proto, 'currentTime', {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return of(this).time;
+      },
+      set(this: HTMLMediaElement, value: number) {
+        of(this).time = value;
+        this.dispatchEvent(new Event('timeupdate'));
+      },
+    });
+    proto.play = function play(this: HTMLMediaElement) {
+      of(this).paused = false;
+      this.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    };
+    proto.pause = function pause(this: HTMLMediaElement) {
+      if (of(this).paused) return;
+      of(this).paused = true;
+      this.dispatchEvent(new Event('pause'));
+    };
+    proto.load = function load() {};
+  });
+}
+
+/** The editor hides a document while it restores the scroll position; wait for it to show. */
+async function editorRevealed(page: Page): Promise<void> {
+  await expect
+    .poll(() =>
+      page.locator('.ProseMirror[contenteditable="true"]').evaluate((el) => {
+        for (let node: HTMLElement | null = el as HTMLElement; node; node = node.parentElement) {
+          if (getComputedStyle(node).opacity !== '1') return false;
+        }
+        return true;
+      }),
+    )
+    .toBe(true);
+}
+
+/** Playback reaches `secs`. */
+async function mediaAt(page: Page, secs: number): Promise<void> {
+  await page.evaluate((t) => {
+    (window as unknown as { __MEDIA__: HTMLMediaElement }).__MEDIA__.currentTime = t;
+  }, secs);
+}
+
+const WEEKLY_DIR = `${RECORDINGS}/${WEEKLY.name}`;
+const SPOKEN = {
+  version: 1,
+  segments: [
+    { start: 3, end: 8, text: 'Then we start the weekly sync.', speaker: 'me' },
+    { start: 9, end: 13, text: 'Sounds good, go ahead.', speaker: 'others' },
+    { start: 14, end: 31, text: 'The settings button was hidden behind the word count the whole time.', speaker: 'me' },
+    { start: 32, end: 40, text: 'I can test the recording part on Thursday.', speaker: 'others' },
+    { start: 41, end: 55, text: 'Then we ship the fix this week and check it on a real Mac.', speaker: 'me' },
+  ],
+};
+const WITH_SEGMENTS = {
+  [`${WEEKLY_DIR}/segments.json`]: `${JSON.stringify(SPOKEN, null, 2)}\n`,
+  [`${WEEKLY_DIR}/speakers.json`]: `${JSON.stringify({ version: 1, names: { others: 'Anna' } }, null, 2)}\n`,
+};
+
+test.describe('Recordings view — playback and transcript', () => {
+  test('the card plays the recording and opens its transcript in place', async ({ page }) => {
+    await installFakeMedia(page);
+    await openApp(page, { seeds: EVERY_STATUS, extraFiles: WITH_SEGMENTS });
+    await openRecordings(page);
+    const weekly = row(page, 'Weekly sync');
+
+    await weekly.getByRole('button', { name: 'Play: Weekly sync' }).click();
+    await expect(weekly.getByRole('button', { name: 'Pause: Weekly sync' })).toBeVisible();
+    await mediaAt(page, 16);
+    await expect(weekly.getByTestId('recording-position')).toHaveText('0:16');
+
+    await weekly.getByRole('button', { name: 'Show transcript: Weekly sync' }).click();
+    const turns = weekly.getByTestId('transcript-turn');
+    await expect(turns).toHaveCount(5);
+    await expect(turns.nth(1)).toContainText('Anna');
+    // The line being spoken is the one marked.
+    await expect(turns.nth(2)).toHaveAttribute('data-active', 'true');
+    // Still in the list: nothing was opened in the editor.
+    await expect(page.getByTestId('recordings-view')).toBeVisible();
+    await shot(page, 'card-playing-transcript');
+
+    // A line is a place to play from.
+    await turns.nth(3).click();
+    await expect(weekly.getByTestId('recording-position')).toHaveText('0:32');
+    await expect(turns.nth(3)).toHaveAttribute('data-active', 'true');
+
+    // A recording with no audio on this disk offers no play button.
+    await expect(row(page, 'Planning').getByTestId('recording-play')).toHaveCount(0);
+  });
+
+  test('a recording has a page of its own, and Back returns to the list', async ({ page }) => {
+    await installFakeMedia(page);
+    await openApp(page, { seeds: EVERY_STATUS, extraFiles: WITH_SEGMENTS });
+    await openRecordings(page);
+
+    await row(page, 'Weekly sync').getByTestId('recording-open-page').click();
+    const recording = page.getByTestId('recording-page');
+    await expect(recording.getByRole('heading', { level: 1, name: 'Weekly sync' })).toBeVisible();
+    await expect(recording.getByTestId('transcript-turn')).toHaveCount(5);
+    await expect(recording.getByTestId('recording-talk-times')).toContainText('Anna');
+    // The list is not showing underneath.
+    await expect(page.getByTestId('recordings-list')).toBeHidden();
+
+    await recording.getByRole('button', { name: 'Play: Weekly sync' }).click();
+    await mediaAt(page, 33);
+    await expect(recording.getByTestId('transcript-turn').nth(3)).toHaveAttribute('data-active', 'true');
+    await recording.getByRole('button', { name: 'Forward 15 seconds' }).click();
+    await expect(recording.getByTestId('recording-position')).toHaveText('0:48');
+    await shot(page, 'page-playing');
+
+    await recording.getByTestId('recording-page-back').click();
+    await expect(page.getByTestId('recording-page')).toHaveCount(0);
+    await expect(page.getByTestId('recordings-list')).toBeVisible();
+    // Still loaded: the card carries on showing where it is.
+    await expect(row(page, 'Weekly sync').getByTestId('recording-position')).toHaveText('0:48');
+  });
+
+  test('a transcript saved as a document carries its player and the way back', async ({ page }) => {
+    await installFakeMedia(page);
+    await openApp(page, { seeds: EVERY_STATUS, extraFiles: WITH_SEGMENTS });
+    await openRecordings(page);
+
+    await page.getByRole('button', { name: 'More actions: Weekly sync' }).click();
+    // By keyboard: a submenu opened by a click can close under the pointer
+    // as it moves across to the item.
+    await page.getByRole('menuitem', { name: 'Save transcript as document' }).press('ArrowRight');
+    await page.getByRole('menuitem', { name: 'In my library' }).press('Enter');
+
+    const saved = `${HOME}/Notesage/Weekly sync.md`;
+    await expect.poll(async () => Object.keys(await fakeFiles(page))).toContain(saved);
+    const content = (await fakeFiles(page))[saved];
+    expect(content).toContain(`recording: Recordings/${WEEKLY.name}`);
+    expect(content).toContain('Then we start the weekly sync.');
+
+    // Open it from the confirmation.
+    await page.getByRole('button', { name: 'Open', exact: true }).click();
+    const editor = page.locator('.ProseMirror[contenteditable="true"]');
+    await expect(editor).toContainText('Then we start the weekly sync.');
+    const bar = page.getByTestId('recording-document-bar');
+    await expect(bar).toBeVisible();
+    await expect(bar).toContainText('Weekly sync');
+    // The bar is above the document, not over it.
+    const barBox = await bar.boundingBox();
+    const editorBox = await editor.boundingBox();
+    expect(barBox!.y + barBox!.height).toBeLessThanOrEqual(editorBox!.y + 1);
+
+    await bar.getByRole('button', { name: 'Play: Weekly sync' }).click();
+    await mediaAt(page, 20);
+    await expect(bar.getByTestId('recording-position')).toHaveText('0:20');
+    await editorRevealed(page);
+    await shot(page, 'document-bar');
+
+    await bar.getByTestId('recording-document-bar-open').click();
+    await expect(page.getByTestId('recording-page')).toBeVisible();
+    await expect(page.getByTestId('recording-page').getByTestId('recording-position')).toHaveText('0:20');
+  });
+
+  test('sound that keeps playing follows to another document, where it can be stopped', async ({ page }) => {
+    await installFakeMedia(page);
+    await openApp(page, { seeds: EVERY_STATUS, extraFiles: WITH_SEGMENTS });
+    await openRecordings(page);
+    await row(page, 'Weekly sync').getByRole('button', { name: 'Play: Weekly sync' }).click();
+
+    await openSampleFile(page);
+    const bar = page.getByTestId('recording-document-bar');
+    await expect(bar).toBeVisible();
+    await expect(bar.getByRole('button', { name: 'Pause: Weekly sync' })).toBeVisible();
+
+    await editorRevealed(page);
+    await shot(page, 'document-follow-bar');
+    await bar.getByTestId('recording-document-bar-close').click();
+    await expect(bar).toHaveCount(0);
+    await shot(page, 'document-no-bar');
   });
 });
