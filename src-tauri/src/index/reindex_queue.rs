@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-use super::file_scanner::is_indexable;
+use super::file_scanner::{is_indexable, is_markdown_path};
 use super::fs_access::{FileAccess, RealFs};
 use super::{db, reindex_file, FileOutcome, IndexState};
 use crate::commands::watcher::FileChangeKind;
@@ -130,7 +130,7 @@ pub(super) fn process_entries(
                 ) {
                     // Only markdown takes part in the link graph; do not hold
                     // on to the content of anything else.
-                    Ok(FileOutcome::Changed(content)) if entry.path.ends_with(".md") => {
+                    Ok(FileOutcome::Changed(content)) if is_markdown_path(&entry.path) => {
                         Some(content)
                     }
                     _ => None,

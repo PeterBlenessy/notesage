@@ -137,6 +137,39 @@ struct ChromeRecorderSpec: Decodable, Equatable {
   let interruptedLabel: String?
 }
 
+/// The audio transport: playing a recording back (recordings PRD, phase 3).
+///
+/// In the same rung as the read-aloud player and the recorder, and for the
+/// same reason native: a transcript is read in the Reader, a captured
+/// article sits in a web view above the app's own, and only this overlay
+/// draws above both.
+///
+/// The spec carries what the web layer knows — whether it is playing, the
+/// speed, the words — and deliberately NOT the position. The island reads
+/// that from `AudioPlayer` itself several times a second, the way the
+/// recorder's trace reads the meter: pushing a clock across the JS bridge
+/// would be a chrome re-declaration every second for something the native
+/// side already has, and the bridge is asleep exactly when the lock screen
+/// is doing the playing.
+struct ChromeAudioSpec: Decodable, Equatable {
+  let playing: Bool
+  /// The file is being fetched or opened; nothing can be played yet.
+  let loading: Bool?
+  /// Already-localised line shown in the scrubber's place while `loading`
+  /// ("Downloading from iCloud…").
+  let status: String?
+  /// Already-formatted "1.5×".
+  let rate: String
+  /// Seconds, as the web layer last heard them. Shown until the native clock
+  /// has a file to read — the first frame, and nothing after it.
+  let elapsedSecs: Double?
+  let durationSecs: Double?
+  /// VoiceOver's words, by control (`play`, `pause`, `back`, `forward`,
+  /// `speed`, `close`, `position`, `positionValue`, `route`). The frontend
+  /// owns the translations.
+  let labels: [String: String]?
+}
+
 /// A passive line of status in the bottom-centre column — the background
 /// image sweep's "Saving 3 of 12 for offline", and whatever joins it.
 ///
@@ -168,6 +201,8 @@ struct ChromeSpec: Decodable, Equatable {
   /// compose button.
   let bottomRight: ChromeItemSpec?
   let bottomCenter: ChromePlayerSpec?
+  /// Playing a recording back. Shares the transport rung with the two above.
+  let bottomAudio: ChromeAudioSpec?
   let bottomStatus: ChromeStatusSpec?
   let search: ChromeSearchSpec?
 }
@@ -218,7 +253,11 @@ final class ChromeManager {
     setBreadcrumb(spec.topCenter, over: webView)
     // The recorder takes the slot when both are declared: a recording is
     // never silently displaced by a transport for something not playing.
-    setPlayer(spec.bottomRecorder == nil ? spec.bottomCenter : nil, over: webView)
+    // Then playback of a recording, then read-aloud. At most one of the three
+    // is ever built, which is what lets them share one rung of the column.
+    let audio = spec.bottomRecorder == nil ? spec.bottomAudio : nil
+    setPlayer(spec.bottomRecorder == nil && audio == nil ? spec.bottomCenter : nil, over: webView)
+    setAudio(audio, over: webView)
     setRecorder(spec.bottomRecorder, over: webView)
     setSearch(spec.search, over: webView)
     setStatus(spec.bottomStatus, over: webView)
@@ -238,17 +277,22 @@ final class ChromeManager {
   /// the part that has been wrong three times, and they are the part that can
   /// be tested without a device. What is left here is only the wiring.
   private func layoutBottomColumn() {
-    // One rung for both: `apply` guarantees at most one of them exists.
-    let transportHost = recorderHost ?? playerHost
+    // One rung for all three: `apply` guarantees at most one of them exists.
+    let transportHost = recorderHost ?? audioHost ?? playerHost
+    let audioIsTheTransport = recorderHost == nil && audioHost != nil
     let offsets = bottomColumnOffsets(
       hasSearch: searchHost != nil,
       hasTransport: transportHost != nil,
-      hasStatus: statusHost != nil
+      hasStatus: statusHost != nil,
+      transportHeight: audioIsTheTransport
+        ? ChromeColumnMetrics.audioTransportHeight : ChromeColumnMetrics.transportHeight
     )
 
     if searchHost != nil { searchBottom?.constant = -offsets.search }
     if recorderHost != nil {
       recorderBottom?.constant = -offsets.transport
+    } else if audioHost != nil {
+      audioBottom?.constant = -offsets.transport
     } else if playerHost != nil {
       playerBottom?.constant = -offsets.transport
     }
@@ -304,6 +348,7 @@ final class ChromeManager {
     // while one built after happened to land on top. That is exactly the
     // "occasionally it appears" the report described.
     if let playerHost { container.bringSubviewToFront(playerHost.view) }
+    if let audioHost { container.bringSubviewToFront(audioHost.view) }
     if let recorderHost { container.bringSubviewToFront(recorderHost.view) }
     if let searchHost { container.bringSubviewToFront(searchHost.view) }
     if let statusHost { container.bringSubviewToFront(statusHost.view) }
@@ -471,6 +516,48 @@ final class ChromeManager {
     host.view.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
     host.view.setContentHuggingPriority(.defaultHigh, for: .horizontal)
     recorderHost = host
+  }
+
+  private var audioBottom: NSLayoutConstraint?
+  private var audioHost: UIHostingController<AnyView>?
+
+  /// The audio transport. Built like the recorder's host, at its own height.
+  private func setAudio(_ spec: ChromeAudioSpec?, over webView: WKWebView) {
+    guard let container = chromeContainer(for: webView) else { return }
+    guard let spec else {
+      audioHost?.view.removeFromSuperview()
+      audioHost = nil
+      audioBottom = nil
+      return
+    }
+    let view = AnyView(
+      GlassAudioPlayer(spec: spec) { [weak self] id in self?.emit(id, value: nil) })
+    if let host = audioHost, host.view.superview != nil {
+      // Swapped in place, like the other transports: the island's clock and
+      // an in-progress scrub are view STATE, and survive a new root view only
+      // because the hosting controller does.
+      host.rootView = view
+      host.view.invalidateIntrinsicContentSize()
+      container.bringSubviewToFront(host.view)
+      return
+    }
+    let host = UIHostingController(rootView: view)
+    host.view.backgroundColor = .clear
+    host.view.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(host.view)
+    let bottom = host.view.bottomAnchor.constraint(
+      equalTo: container.keyboardLayoutGuide.topAnchor, constant: -Self.columnInset)
+    audioBottom = bottom
+    NSLayoutConstraint.activate([
+      bottom,
+      host.view.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+      host.view.heightAnchor.constraint(
+        equalToConstant: ChromeColumnMetrics.audioTransportHeight),
+      host.view.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -24),
+    ])
+    host.view.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+    host.view.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+    audioHost = host
   }
 
   /// The search island's place in the column, remembered so
@@ -1248,6 +1335,296 @@ struct GlassRecorder: View {
     }
     .buttonStyle(.plain)
   }
+}
+
+/// The audio transport: a recording being played back.
+///
+/// Two rows on the same glass as the other transports. Above, the elapsed
+/// time, a scrubber and the total; below, back 15 s, play/pause, forward
+/// 15 s, speed, the output-route chooser and close. The controls are the
+/// player's sizes and spacing, so a thumb that knows one island knows this
+/// one.
+///
+/// The scrubber IS the playback trace: the whole recording drawn as the same
+/// 2pt marks with 3pt gaps the recorder's live trace uses, the played part
+/// brighter than the rest. Quiet stretches read as a dotted line and a
+/// phrase as distinct strokes, so the picture is also a map of where the
+/// talking is. Until the marks have been read (or for a file that will not
+/// give them up) it is a plain dotted line, which is still a scrubber.
+struct GlassAudioPlayer: View {
+  let spec: ChromeAudioSpec
+  let emit: (String) -> Void
+  // `@StateObject`, for the reason `RecordingWave` gives: the hosting
+  // controller's root view is reassigned on every chrome push, and the timer
+  // has to belong to the view's lifetime rather than to each `init`.
+  @StateObject private var clock = AudioClock()
+  /// Where a finger is holding the scrubber, 0…1; nil when nobody is.
+  @State private var scrubbing: Double? = nil
+
+  private var loading: Bool { spec.loading == true }
+
+  private var duration: Double {
+    clock.duration > 0 ? clock.duration : (spec.durationSecs ?? 0)
+  }
+
+  private var position: Double {
+    if let scrubbing { return scrubbing * duration }
+    return clock.duration > 0 ? clock.position : (spec.elapsedSecs ?? 0)
+  }
+
+  /// Falls back to the KEY, never to English: a visible `forward` is a bug
+  /// report, where a silently English label in a Swedish app is the thing
+  /// nobody notices for three builds (#989).
+  private func label(_ key: String) -> String {
+    spec.labels?[key] ?? key
+  }
+
+  private var positionValue: String {
+    let template = spec.labels?["positionValue"] ?? "{elapsed} / {total}"
+    return
+      template
+      .replacingOccurrences(of: "{elapsed}", with: AudioClock.text(position))
+      .replacingOccurrences(of: "{total}", with: AudioClock.text(duration))
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      topRow
+        .frame(height: 30)
+      controls
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 5)
+    .foregroundStyle(.primary)
+    .modifier(GlassIslandSurface())
+    .onAppear { clock.start() }
+    .onDisappear { clock.stop() }
+  }
+
+  @ViewBuilder
+  private var topRow: some View {
+    if loading {
+      // Nothing to scrub yet. Say what is happening instead: a file coming
+      // down from iCloud can take a minute, and silence reads as broken.
+      Text(spec.status ?? "")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(minWidth: 220)
+    } else {
+      HStack(spacing: 6) {
+        timeLabel(AudioClock.text(position))
+        AudioScrubber(
+          fraction: duration > 0 ? position / duration : 0,
+          trace: clock.trace,
+          onScrub: { fraction in scrubbing = fraction },
+          onCommit: { fraction in commitScrub(fraction) }
+        )
+        // One adjustable element: VoiceOver reads the position and swipes
+        // up or down to move by the same 15 s the buttons do.
+        .accessibilityElement()
+        .accessibilityLabel(label("position"))
+        .accessibilityValue(positionValue)
+        .accessibilityAdjustableAction { direction in
+          switch direction {
+          case .increment: emit("audio-forward")
+          case .decrement: emit("audio-back")
+          @unknown default: break
+          }
+        }
+        timeLabel(AudioClock.text(duration))
+      }
+    }
+  }
+
+  /// Sought NATIVELY, not through the web layer. The position is the native
+  /// player's own fact, the lock screen's scrubber already moves it without
+  /// asking anyone, and a round trip through JavaScript would let the mark
+  /// snap back to the old place for a frame before the answer arrived. The
+  /// player reports the new position itself, so the web mirror follows.
+  private func commitScrub(_ fraction: Double) {
+    AudioPlayer.shared.seek(to: fraction * duration)
+    clock.sample()
+    scrubbing = nil
+  }
+
+  private func timeLabel(_ text: String) -> some View {
+    Text(text)
+      .font(.footnote.monospacedDigit())
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      .minimumScaleFactor(0.75)
+      // A floor, so the row does not re-lay out as the digits change width.
+      .frame(minWidth: 44)
+      // The scrubber's value says both times; three elements saying the same
+      // thing is three swipes to get past it.
+      .accessibilityHidden(true)
+  }
+
+  private var controls: some View {
+    HStack(spacing: 6) {
+      button("audio-back", system: "gobackward.15", label: label("back"))
+        .disabled(loading)
+      if loading {
+        ProgressView()
+          .frame(width: 54, height: 54)
+          .accessibilityLabel(spec.status ?? "")
+      } else {
+        button(
+          "audio-toggle", system: spec.playing ? "pause.fill" : "play.fill",
+          label: label(spec.playing ? "pause" : "play"), large: true)
+      }
+      button("audio-forward", system: "goforward.15", label: label("forward"))
+        .disabled(loading)
+      Button {
+        emit("audio-rate")
+      } label: {
+        Text(spec.rate)
+          .font(.footnote.weight(.semibold).monospacedDigit())
+          .lineLimit(1)
+          .minimumScaleFactor(0.75)
+          .frame(minWidth: 46, minHeight: 46)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(label("speed"))
+      .accessibilityValue(spec.rate)
+      RoutePickerButton()
+        .frame(width: 40, height: 46)
+        .accessibilityLabel(label("route"))
+      button("audio-close", system: "xmark", label: label("close"))
+    }
+  }
+
+  private func button(_ id: String, system: String, label: String, large: Bool = false)
+    -> some View
+  {
+    Button {
+      emit(id)
+    } label: {
+      Image(systemName: system)
+        .font(large ? .title2 : .title3)
+        .frame(width: large ? 54 : 46, height: large ? 54 : 46)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(label)
+  }
+}
+
+/// The whole recording as a row of marks, and the surface a finger drags.
+///
+/// Its own view so the gesture's arithmetic sits beside the drawing it
+/// belongs to. It reports where the finger is and where it let go; what a
+/// position MEANS is the island's.
+struct AudioScrubber: View {
+  /// 0…1 of the recording already played.
+  let fraction: Double
+  /// Loudness marks, 0…1, any count; empty until they have been read.
+  let trace: [CGFloat]
+  let onScrub: (Double) -> Void
+  let onCommit: (Double) -> Void
+
+  private static let barWidth: CGFloat = 2
+  private static let barGap: CGFloat = 3
+  private static let height: CGFloat = 22
+
+  static func barCount(width: CGFloat) -> Int {
+    max(1, Int((width + barGap) / (barWidth + barGap)))
+  }
+
+  static func fraction(at x: CGFloat, width: CGFloat) -> Double {
+    guard width > 0 else { return 0 }
+    return Double(min(1, max(0, x / width)))
+  }
+
+  /// A floor equal to the width, so silence is a row of round dots rather
+  /// than a gap — the same rule as the recorder's trace.
+  private func barHeight(_ index: Int, of count: Int) -> CGFloat {
+    guard !trace.isEmpty, count > 0 else { return AudioScrubber.barWidth }
+    let source = min(trace.count - 1, index * trace.count / count)
+    return max(AudioScrubber.barWidth, trace[source] * AudioScrubber.height)
+  }
+
+  var body: some View {
+    GeometryReader { geo in
+      let count = AudioScrubber.barCount(width: geo.size.width)
+      let played = Int((min(1, max(0, fraction)) * Double(count)).rounded())
+      HStack(alignment: .center, spacing: AudioScrubber.barGap) {
+        ForEach(0..<count, id: \.self) { index in
+          Capsule()
+            .fill(Color.primary.opacity(index < played ? 0.85 : 0.28))
+            .frame(width: AudioScrubber.barWidth, height: barHeight(index, of: count))
+        }
+      }
+      .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+      // The whole strip is the target, not the two-point marks in it.
+      .contentShape(Rectangle())
+      .gesture(
+        DragGesture(minimumDistance: 0)
+          .onChanged { value in
+            onScrub(AudioScrubber.fraction(at: value.location.x, width: geo.size.width))
+          }
+          .onEnded { value in
+            onCommit(AudioScrubber.fraction(at: value.location.x, width: geo.size.width))
+          }
+      )
+    }
+    .frame(
+      minWidth: 90, idealWidth: 190, maxWidth: .infinity,
+      minHeight: AudioScrubber.height, maxHeight: AudioScrubber.height)
+  }
+}
+
+/// The island's clock: where the native player is, read several times a
+/// second while the island is on screen.
+///
+/// Polled rather than pushed, like `WaveMeter`. The player's position is a
+/// property that is always right; an event per frame would be the bridge
+/// traffic this island exists to avoid.
+final class AudioClock: ObservableObject {
+  @Published private(set) var position: Double = 0
+  @Published private(set) var duration: Double = 0
+  @Published private(set) var trace: [CGFloat] = []
+  private var timer: Timer?
+
+  /// On the main run loop in `.common` mode, named rather than inherited —
+  /// see `WaveMeter.start` for both reasons.
+  func start() {
+    guard timer == nil else { return }
+    sample()
+    let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+      self?.sample()
+    }
+    RunLoop.main.add(t, forMode: .common)
+    timer = t
+  }
+
+  func stop() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  /// Published only on a real change: every assignment redraws the island.
+  func sample() {
+    let now = AudioPlayer.shared.snapshot()
+    if now.duration != duration { duration = now.duration }
+    if abs(now.position - position) >= 0.05 { position = now.position }
+    let marks = AudioPlayer.shared.trace.map { CGFloat($0) }
+    if marks != trace { trace = marks }
+  }
+
+  /// "02:14", or "1:02:14" past the hour — the recorder island's format.
+  static func text(_ seconds: Double) -> String {
+    let total = seconds.isFinite ? max(0, Int(seconds)) : 0
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let secs = total % 60
+    return hours > 0
+      ? String(format: "%d:%02d:%02d", hours, minutes, secs)
+      : String(format: "%02d:%02d", minutes, secs)
+  }
+
+  deinit { timer?.invalidate() }
 }
 
 /// The loudness trace: newest sample at the RIGHT, older ones marching left,

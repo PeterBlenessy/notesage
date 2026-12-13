@@ -187,6 +187,55 @@ dot-folders; Finder and Files hide them.
   phone as the entry's `resetAt`, applied once through a persisted ledger
   (#876, docs/features/mobile.md).
 
+## Indexing and search
+
+Inbox items are in the document index like any other note in the library,
+although the Inbox is never a project. They go into the **global** index
+database, together with the recordings' transcripts and the loose notes in
+the library root.
+
+**What is indexed**
+
+| Item | In the index |
+| --- | --- |
+| Markdown (`.md`, `.markdown`, `.mdx`, any letter case) | Full text, title, headings, `#tags`, `@mentions`, tasks, and its links (backlinks / "Links to") |
+| Saved web page (`.html`, `.htm`) | The visible text only, up to a cap: no markup, scripts, styles or inline images. No tags, mentions or links |
+| Images, PDF, audio, EPUB, Office files | Not indexed. They are found by name only where a view lists the folder itself |
+| `Inbox/.notesage/` (the reading-progress sidecar) | Not indexed |
+
+**When**
+
+- **While the app is running:** as soon as the file watcher reports the item
+  (a capture arriving from the phone or the share menu, an edit, a delete).
+- **At launch:** the startup index pass walks the library root(s) in the
+  background, after the UI is ready (`settings.indexReady` /
+  `notesage:index-ready` say when it has finished). This is what picks up
+  items that arrived or changed while the app was closed. A file is only
+  read when its modification time or size changed, so an unchanged Inbox
+  costs one `stat` per file.
+- **When the library moves** (to or from iCloud, or the notes root is
+  changed): the new root is indexed straight away, and the entries of the
+  old location, whose files are gone, are removed.
+
+The pass follows the real library root: `settings.icloudNotesagePath` when
+sync is on, and the notes root (`libraryIndexRoots`,
+`src/lib/library-index-roots.ts` → `index_set_library_roots`). Up to
+v0.66.0 it walked a hardcoded `~/Notesage`, so with the library in iCloud or
+in a custom folder an item that arrived while the app was closed was not in
+the index until it was next changed with the app open, and Inbox notes took
+no part in the link graph.
+
+**Items that are not downloaded.** An Inbox item iCloud has evicted from this
+Mac is never read by the index (that would download it): it keeps whatever
+was indexed before, or is absent until it is downloaded, at which point the
+watcher or the next launch picks it up.
+
+**What uses the index today.** Tags, mentions, tasks, the `:file` filename
+search and backlinks. **Full-text search has no UI yet:** the text of every
+item above is in the index, and the backend command `index_search_content`
+answers queries over it, but nothing in the frontend calls it. The Inbox's
+own filter box matches on what the list shows, not on the body of the items.
+
 ## Verification
 
 `e2e-real/tests/inbox.test.ts` drives the real app through the sidebar

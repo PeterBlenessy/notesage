@@ -25,17 +25,19 @@ screen; the sender warns past that.
 Rewrite it for each release. Stale notes are worse than none — they send
 people testing something that already shipped.
 -->
-Two things you should stop seeing on a cold start.
+Recordings: they show up at once, and you can play them.
+
+NEW
+• Play any recording or audio file: scrubber, skip 15 s, speed up to 2×.
+Works from the lock screen.
+• Open a transcript and tap Play to listen while you read. Tap a paragraph
+to jump there.
 
 FIXED
-• The folder icons on Home repainted as plain grey folders for a moment after
-launch, then snapped back. They no longer blank while the app re-reads them.
-• "Saving for offline" ran through every item in your Inbox on every single
-launch, even when all of them were already saved. It now only appears when
-there is actually something to fetch.
+• A new recording did not appear in the list until you left and came back.
+• Long posts shared from X were saved as X's login page.
 
 TRY
-• Force-quit, reopen, and watch the icon row on Home. Nothing should blank.
-• Reopen again without sharing anything new. No "Saving for offline" at all.
-• Share a link, then reopen: it should appear, count only the new one, and the
-thumbnail should fill in.
+• Record 10 seconds inside Recordings, stop: it should appear right away.
+• Play it, drag the scrubber, lock the phone, pause from the lock screen.
+• Start a recording while one is playing: playback should stop.

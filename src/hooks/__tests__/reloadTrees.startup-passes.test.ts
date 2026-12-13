@@ -93,6 +93,7 @@ vi.mock("@/lib/tauri", () => ({
     })),
     indexInit: vi.fn((projectPath?: string) => indexInit.impl(projectPath)),
     indexOpen: vi.fn(async (_projectPaths: string[]) => undefined),
+    indexSetLibraryRoots: vi.fn(async (_roots: string[]) => undefined),
     indexReset: vi.fn(async () => undefined),
     readFile: vi.fn(async (p: string) => `# ${p.split("/").pop()}`),
     readBinaryFile: vi.fn(async () => []),
@@ -141,6 +142,10 @@ const toastWarning = vi.mocked(toast.warning);
 function setDisk(dirs: Record<string, string[]>) {
   disk.clear();
   for (const [k, v] of Object.entries(dirs)) disk.set(k, v);
+}
+
+function setDiskEntry(path: string, children: string[]) {
+  disk.set(path, children);
 }
 
 /** Let fire-and-forget work that is not held open run to completion. */
@@ -299,6 +304,79 @@ describe("S-1: startup does not wait for the index", () => {
     expect(api.indexInit).not.toHaveBeenCalled();
     expect(useSettingsStore.getState().indexReady).toBe(true);
     expect(indexReadyEvents).toBe(1);
+  });
+});
+
+describe("S-5: the index is told where the library is before anything is indexed", () => {
+  /** The roots reported, and proof they went out before the open and the pass. */
+  function reportedRoots(): string[] {
+    expect(api.indexSetLibraryRoots).toHaveBeenCalledTimes(1);
+    const order = api.indexSetLibraryRoots.mock.invocationCallOrder[0];
+    expect(order).toBeLessThan(api.indexOpen.mock.invocationCallOrder[0]);
+    expect(order).toBeLessThan(api.indexInit.mock.invocationCallOrder[0]);
+    return api.indexSetLibraryRoots.mock.calls[0][0];
+  }
+
+  it("reports the iCloud container and the notes root when the library is synced", async () => {
+    await reloadTrees();
+
+    // The Inbox lives under the first; neither is `~/Notesage` alone.
+    expect(useSettingsStore.getState().icloudNotesagePath).toBe(NEW);
+    expect(reportedRoots()).toEqual([NEW, `${HOME}/Notesage`]);
+    // The global pass that walks them is the plain `index_init`.
+    expect(api.indexInit.mock.calls[0]).toEqual([undefined]);
+  });
+
+  it("reports the old CloudDocs library when that is where the library still is", async () => {
+    disk.delete(NEW);
+    setDiskEntry(OLD, ["Work", "Inbox"]);
+    setDiskEntry(`${OLD}/Work`, ["plan.md", ".notesage"]);
+    setDiskEntry(`${OLD}/Work/.notesage`, []);
+    setDiskEntry(`${OLD}/Inbox`, ["clip.md"]);
+    useWorkspaceStore.setState({ projects: [{ path: `${OLD}/Work`, fileTree: [] }] });
+
+    await reloadTrees();
+
+    expect(useSettingsStore.getState().icloudNotesagePath).toBe(OLD);
+    expect(reportedRoots()).toEqual([OLD, `${HOME}/Notesage`]);
+  });
+
+  it("reports a custom notes root when nothing is synced", async () => {
+    const custom = "/Volumes/Work/Notes";
+    disk.delete(NEW);
+    api.getICloudPath.mockResolvedValueOnce(null as unknown as string);
+    setDiskEntry(custom, ["Inbox"]);
+    setDiskEntry(`${custom}/Inbox`, ["clip.md"]);
+    useSettingsStore.setState({ notesRootPath: custom });
+    useWorkspaceStore.setState({ projects: [] });
+
+    await reloadTrees();
+
+    expect(useSettingsStore.getState().icloudNotesagePath).toBeNull();
+    expect(reportedRoots()).toEqual([custom]);
+  });
+
+  it("reports the default library, with the tilde expanded, when nothing else is set", async () => {
+    disk.delete(NEW);
+    api.getICloudPath.mockResolvedValueOnce(null as unknown as string);
+    useSettingsStore.setState({ notesRootPath: "~/Notesage" });
+    useWorkspaceStore.setState({ projects: [] });
+
+    await reloadTrees();
+
+    expect(reportedRoots()).toEqual([`${HOME}/Notesage`]);
+  });
+
+  it("still opens the databases and runs the pass when the roots cannot be reported", async () => {
+    api.indexSetLibraryRoots.mockRejectedValueOnce(new Error("command not found"));
+
+    await reloadTrees();
+    await settle();
+
+    expect(api.indexOpen).toHaveBeenCalledTimes(1);
+    expect(api.indexInit.mock.calls.map((c) => c[0])).toContain(undefined);
+    expect(useSettingsStore.getState().startupReady).toBe(true);
+    expect(useSettingsStore.getState().indexReady).toBe(true);
   });
 });
 

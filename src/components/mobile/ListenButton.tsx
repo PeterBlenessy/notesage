@@ -1,5 +1,7 @@
 import { Headphones, Pause, Play } from "lucide-react";
+import { toggleAudio } from "@/lib/audio-controller";
 import { t } from "@/lib/i18n";
+import { audioRingFraction, isAudioRow, isPlayableEntry } from "@/lib/recording-bundle";
 import { toggleSpeech } from "@/lib/speech-controller";
 import type { FileEntry } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
@@ -20,7 +22,7 @@ export function ListenButton({
   size,
   className,
 }: {
-  entry: Pick<FileEntry, "path" | "name">;
+  entry: Pick<FileEntry, "path" | "name"> & Partial<Pick<FileEntry, "is_directory">>;
   /** `row`: a 36pt glass disc FLOATING over the row's right edge — it
    *  reserves no column, so the title and excerpt keep the full width and
    *  simply pass behind it, blurred (Peter, 2026-09-05). `card`: a 28pt
@@ -28,15 +30,42 @@ export function ListenButton({
   size: "row" | "card";
   className?: string;
 }) {
-  const session = useMobileStore((s) => (s.speech?.relPath === entry.path ? s.speech : null));
+  // The same disc plays a RECORDING (recordings PRD, phase 3): one control in
+  // one place, whether the sound is synthesised or was recorded. Which of the
+  // two it is follows from the entry, never from which session happens to be
+  // running — the two never coexist, since the audio session has one owner.
+  const audioMode = isPlayableEntry(entry);
+  const speech = useMobileStore((s) => (!audioMode && s.speech?.relPath === entry.path ? s.speech : null));
+  // Primitives, not the session object: its position changes every second,
+  // and a selector returning it would re-render every row that often.
+  const audioActive = useMobileStore((s) => audioMode && isAudioRow(s.audio, entry.path));
+  const audioPlaying = useMobileStore((s) => audioMode && isAudioRow(s.audio, entry.path) && s.audio.playing);
+  const audioFraction = useMobileStore((s) =>
+    audioMode && isAudioRow(s.audio, entry.path) ? audioRingFraction(s.audio.positionSecs, s.audio.durationSecs) : 0,
+  );
+  const session = audioMode ? audioActive : speech !== null;
   // One owner of the audio session: no listening while a recording runs.
   const recording = useMobileStore((s) => s.recording.status !== "idle");
-  const playing = session?.playing ?? false;
+  const playing = audioMode ? audioPlaying : (speech?.playing ?? false);
   // Counts the paragraph being read, like the Reader's "4 / 12": both
   // surfaces show at once, so they must agree.
-  const fraction = session && session.total > 0 ? Math.min(1, (session.index + 1) / session.total) : 0;
-  const label = session ? (playing ? t("reader.listenPause") : t("reader.listenResume")) : t("action.listen");
-  const Icon = session ? (playing ? Pause : Play) : Headphones;
+  const fraction = audioMode
+    ? audioFraction
+    : speech && speech.total > 0
+      ? Math.min(1, (speech.index + 1) / speech.total)
+      : 0;
+  const label = audioMode
+    ? session
+      ? playing
+        ? t("audio.pause")
+        : t("audio.play")
+      : t("audio.play")
+    : session
+      ? playing
+        ? t("reader.listenPause")
+        : t("reader.listenResume")
+      : t("action.listen");
+  const Icon = session ? (playing ? Pause : Play) : audioMode ? Play : Headphones;
   const px = size === "row" ? 36 : 28;
   const stroke = 2;
   const r = (px - stroke) / 2;
@@ -63,7 +92,8 @@ export function ListenButton({
       aria-pressed={session ? playing : undefined}
       data-testid={size === "row" ? "row-listen" : "card-listen"}
       data-state={session ? (playing ? "playing" : "paused") : "idle"}
-      onClick={() => toggleSpeech(entry)}
+      data-mode={audioMode ? "audio" : "speech"}
+      onClick={() => (audioMode ? toggleAudio(entry) : toggleSpeech(entry))}
       className={cn(
         // The column is the hit area; the DISC is what presses (Peter,
         // 2026-09-04: the whole block lit up). No `ios-press-row` here — its

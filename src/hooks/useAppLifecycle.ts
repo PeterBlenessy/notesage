@@ -21,7 +21,8 @@ import { scanICloudForProjects, forgetReservedLibraryFolders } from "@/lib/scan-
 import { resolveNotesRoot } from "@/lib/notes-root";
 import { log, setLogLevel, PERF } from "@/lib/logger";
 import { countFiles } from "@/lib/file-utils";
-import { beginStartupIndexPass, ensureProjectIndex, initIndexWithRecovery } from "@/lib/project-index-sync";
+import { beginStartupIndexPass, ensureProjectIndex, runGlobalIndexPass } from "@/lib/project-index-sync";
+import { libraryIndexRoots } from "@/lib/library-index-roots";
 import { stopAllAcpAgents } from "@/hooks/useAIOperations";
 import { stopTaskAgent } from "@/hooks/useAgentTaskOperations";
 import { recoverOrphanRecordings } from "@/hooks/useMeetingRecording";
@@ -536,7 +537,10 @@ async function runStartupIndexPass(t0: number): Promise<void> {
   let ok = true;
   beginStartupIndexPass();
   try {
-    await initIndexWithRecovery();
+    // The library root(s) outside the projects: the Inbox, the recordings,
+    // loose notes. The backend was told where they are before this was
+    // started (`indexSetLibraryRoots` in `reloadTreesBody`).
+    await runGlobalIndexPass();
     const projectsForIndex = useWorkspaceStore.getState().projects;
     await Promise.all(projectsForIndex.map(async (project) => {
       const tProjectIndex0 = performance.now();
@@ -872,6 +876,16 @@ async function reloadTreesBody(progress: StartupProgress) {
   // in a project whose database is not open yet is indexed into the global
   // database instead and counted twice from then on. Opening is cheap; the
   // indexing itself stays in the background.
+  //
+  // The library root(s) go first, for the same reason: they decide whether a
+  // watcher event for an Inbox item or a loose note takes part in the link
+  // graph, and what the global pass below walks. Without them the backend
+  // assumes `~/Notesage`, which is not where an iCloud or custom library is.
+  try {
+    await tauriApi.indexSetLibraryRoots(libraryIndexRoots(useSettingsStore.getState()));
+  } catch (error) {
+    log.warn("startup", "Could not tell the index where the library is; it assumes ~/Notesage", error);
+  }
   try {
     await tauriApi.indexOpen(useWorkspaceStore.getState().projects.map((p) => p.path));
   } catch (error) {

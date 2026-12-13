@@ -58,6 +58,30 @@ struct RecordingRecoverArgs: Decodable {
   let dir: String
 }
 
+struct AudioPlayArgs: Decodable {
+  /// The audio FILE, relative to the library root (already sanitised).
+  let relPath: String
+  /// The lock screen's words. The frontend's, because it knows what the
+  /// recording is called and this side has no string table.
+  let title: String?
+  let subtitle: String?
+  /// Where to resume, in seconds. Clamped natively.
+  let startSecs: Double?
+  let rate: Float?
+}
+
+struct AudioSeekArgs: Decodable {
+  let position: Double
+}
+
+struct AudioSkipArgs: Decodable {
+  let delta: Double
+}
+
+struct AudioRateArgs: Decodable {
+  let rate: Float
+}
+
 struct UnreadCountArgs: Decodable {
   let markSeen: Bool?
 }
@@ -297,6 +321,7 @@ class NotesageIosPlugin: Plugin {
     Notifier.shared.install()
     BackgroundRefresh.register()
     Recorder.shared.onEvent = { [weak self] detail in self?.emit("notesage:recording", detail) }
+    AudioPlayer.shared.onEvent = { [weak self] detail in self?.emit("notesage:audio", detail) }
     applyLaunchBackground(to: webview)
     DispatchQueue.main.async { [weak webview] in
       guard let webview else { return }
@@ -743,6 +768,93 @@ class NotesageIosPlugin: Plugin {
         } catch { invoke.reject(String(describing: error)) }
       }
     } catch { invoke.reject(String(describing: error)) }
+  }
+
+  // MARK: - Playing a recording back
+  //
+  // `AudioPlayer.shared`, a singleton for the same reason the other two
+  // audio owners are. Every command hops to the main thread: the player's
+  // state lives there, and so does the hand-over of the audio session.
+
+  /// Load an audio file and play it.
+  ///
+  /// Resolves as soon as the load is accepted. A file that is still an
+  /// iCloud placeholder has to be downloaded first, which can take minutes;
+  /// `downloading`, `playing` and `error` arrive as `notesage:audio` events
+  /// rather than holding this call open.
+  @objc public func audioPlay(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(AudioPlayArgs.self)
+      DispatchQueue.main.async {
+        // An EARLY out, not the gate: a recording can begin while the file
+        // loads, and what refuses playback then is the audio session itself
+        // (`AudioPlayer.activateSession`), reported as an `error` event.
+        if Recorder.shared.state != .idle {
+          invoke.reject("recording-in-progress")
+          return
+        }
+        AudioPlayer.shared.start(
+          relPath: args.relPath, title: args.title ?? "", subtitle: args.subtitle,
+          startSecs: args.startSecs ?? 0, rate: args.rate ?? 1)
+        invoke.resolve()
+      }
+    } catch { invoke.reject(String(describing: error)) }
+  }
+
+  @objc public func audioPause(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      AudioPlayer.shared.pause()
+      invoke.resolve()
+    }
+  }
+
+  @objc public func audioResume(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      AudioPlayer.shared.resume()
+      invoke.resolve()
+    }
+  }
+
+  @objc public func audioStop(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      AudioPlayer.shared.stop(reason: "stopped")
+      invoke.resolve()
+    }
+  }
+
+  @objc public func audioSeek(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(AudioSeekArgs.self)
+      DispatchQueue.main.async {
+        AudioPlayer.shared.seek(to: args.position)
+        invoke.resolve()
+      }
+    } catch { invoke.reject(String(describing: error)) }
+  }
+
+  @objc public func audioSkip(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(AudioSkipArgs.self)
+      DispatchQueue.main.async {
+        AudioPlayer.shared.skip(by: args.delta)
+        invoke.resolve()
+      }
+    } catch { invoke.reject(String(describing: error)) }
+  }
+
+  @objc public func audioSetRate(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(AudioRateArgs.self)
+      DispatchQueue.main.async {
+        AudioPlayer.shared.setRate(args.rate)
+        invoke.resolve()
+      }
+    } catch { invoke.reject(String(describing: error)) }
+  }
+
+  /// `{ status, relPath, positionSecs, durationSecs, rate, playing }`.
+  @objc public func audioState(_ invoke: Invoke) {
+    DispatchQueue.main.async { invoke.resolve(AudioPlayer.shared.stateDictionary()) }
   }
 
   @objc public func speechStart(_ invoke: Invoke) {

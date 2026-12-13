@@ -173,9 +173,17 @@ links and documents. PRD:
   not tell an extractor: the post's real title, its author/handle/date, and
   the **cover image** — which an X Article renders client-side, so it exists
   nowhere in the markup readability parses. Without it a capture was named
-  `<display name> (@<handle>) on X` (so two articles by one author collided)
-  and carried no image at all, which is why the gallery card showed a
-  thumbnail of the article's own rendered text.
+  after X's page chrome (so two articles by one author collided) and carried
+  no image at all, which is why the gallery card showed a thumbnail of the
+  article's own rendered text.
+
+  Page chrome is recognised by SHAPE, not by words (`is_x_chrome_title`): X
+  localises the connective, so the title is `<name> på X: … / X` on a Swedish
+  device and `<name> auf X: … / X` on a German one. A trailing ` / X`, or a
+  `(@handle) <word> X`, marks chrome in any language; the suffix-less form
+  readability produces (`<name> på X: …`) is accepted only when it opens with
+  the author's name from syndication, because nothing else separates it from
+  a real title such as "Why I left X: three years on".
 
   The endpoint is the METADATA path, never the capture path — it returns a
   ~200-character teaser, and letting that displace a full extraction would be
@@ -184,15 +192,71 @@ links and documents. PRD:
   *prepended* because `article_lead_image` takes the first image in document
   order, which is what makes it the thumbnail.
 
-  It is undocumented, unversioned and rate-limits, so every path works without
-  it: no JSON, or unparseable JSON, degrades to the plain article capture. A
-  post with no long-form article to extract — the common case — falls back to
-  the metadata-only note (`capture_format: x-post`) rather than a bare link.
+  **The teaser is also the check on the extraction.** The status page is not
+  a dependable source for an Article's text: in August 2026 it server-rendered
+  the whole article logged out; by October 2026 a logged-out request got a
+  login wall instead — section headings ("Artikel", "Konversation"), each over
+  a "Log in" and an "Open in the app" link, and no text — and the extractor
+  saved that as the article. So for an X Article with a `preview_text`,
+  `extract_x_article` keeps an extraction only if its text contains the
+  opening of that preview (compared on letters and digits, so whitespace,
+  case, quote style and dashes cannot break the match). Anything else is "no
+  article here" and the chain moves on. `notesage_capture_x_has_article` is
+  that same decision exposed to Swift; it is what `requireArticle` asks, on
+  both platforms. (The generic bar was fixed as well — see "What counts as an
+  article" below — but the preview check does not depend on knowing what a
+  wall looks like, and the wall is X's to redesign.)
+
+  **What a walled Article saves as.** The chain is the usual one — Safari's
+  rendered DOM, then the fetched HTML, then `PageRenderer` — and when every
+  source declines, an X share with metadata ends on the X fallback, in the
+  format the user picked:
+
+  | Picked | Saved |
+  | --- | --- |
+  | Article (Markdown) | the preview NOTE (`capture_format: x-post`, `x_article: true`): title, author/handle/date in the frontmatter, cover, the preview |
+  | Article (HTML) | the preview DOCUMENT (`build_x_preview_html_document`): "X Article · preview", title, the preview as standfirst, `By <name> (@handle) · <date> · X`, cover |
+
+  Both end with *"This is the opening of an X Article. The full text is on
+  X."* On iOS they add one sentence saying how to get the rest: open the post
+  in Safari while logged in to X and share it from there. That works because a
+  Safari share carries the page as the logged-in browser rendered it
+  (`share-preprocess.js` → `renderedHtml`), and the chain tries that payload
+  before any fetch of its own. The sentence is compiled out everywhere else
+  (`cfg!(target_os = "ios")`): the macOS share extension has no preprocessing
+  step and fetches logged out, so the advice would be false there.
+
+  The HTML format never falls to the generic saved-link card for an X share
+  that has metadata (`saveCardOrLink` diverts it): that card is built from the
+  page's own `og:` tags, and the page in hand is the wall. A plain post has no
+  preview document, so it saves the markdown metadata note in either format.
+
+  The endpoint is undocumented, unversioned and rate-limits, so every path
+  works without it: no JSON, or unparseable JSON, degrades to the plain article
+  capture, and with nothing to check against the preview check passes. A post
+  with no long-form article to extract — the common case — falls back to the
+  metadata-only note (`capture_format: x-post`) rather than a bare link.
 
   Wiring: `notesage_capture_x_metadata_url` / `_x_rel_path` / `_x_contents` /
-  `_x_html_contents` → `LibraryAccess.writeXCapture` →
+  `_x_html_contents` / `_x_has_article` → `LibraryAccess.writeXCapture` →
   `ShareViewController.saveArticle`. The chain from builder to gallery card is
   regression-locked — see "The capture pipeline contract" below.
+
+  **What counts as an article.** `extract_article` declines — and the chain
+  falls through to the rendered DOM, the saved-link card or the link note —
+  unless the extraction clears two bars: 400 characters of markdown (the
+  original bar), and **200 characters of visible text**. The second exists
+  because markdown length counts link targets and image URLs: the X wall above
+  is about sixty characters on screen and far more than 400 in markdown.
+  Visible text is prose, kept headings, and link text that shares its block
+  with prose; a link alone in its block (a button, a nav entry) and every URL
+  count for nothing.
+  The same pass tidies the extraction for every site: links with nothing
+  between them get a space (`Log in</a> <a…`, so they no longer read as one
+  run-together phrase — in the markup, so it holds in Quick Look and in the
+  markdown too), and a heading with nothing under it but loose links, or
+  nothing at all, is dropped. A heading over a LIST of links ("Further
+  reading") is kept.
 
   Reading progress and listen positions for Inbox items are shared with the
   Mac through `Inbox/.notesage/reading-progress.json` — the phone's local
@@ -1108,8 +1172,10 @@ deciding alone.
 `ChromeOverlay.swift`, `RecordingBar` as the web fallback): red dot,
 elapsed, a faint level bar (a muted mic reads as a flat line),
 pause/resume, stop — shown in the browser and the Reader alike while a
-recording runs, in the read-aloud transport's slot. Nothing of ours on the
-lock screen: iOS's red microphone indicator is the affordance. The
+recording runs, in the read-aloud transport's slot. On the lock screen it is
+a live now-playing entry with pause and resume and deliberately no stop: the
+discard question for a slip of the finger cannot be asked from a locked
+screen. The
 frontend mirror is `mobile-store.recording`, fed by `notesage:recording`
 events (`recording-controller.ts`); everything that must keep going with
 the screen locked is native, since the WebView's timers are suspended.
@@ -1118,8 +1184,138 @@ the screen locked is native, since the WebView's timers are suspended.
 waiting for the audio's size to match the manifest, queueing the existing
 transcription job and writing the status back — is `useRecordingsInbox`
 on the desktop (`docs/features/ai-workflows.md` § Meeting Recording). The
-phone shows the transcript when it exists; playback on the phone is the
-next phase.
+phone shows the transcript when it exists, and plays the recording back
+(below).
+
+**A finished recording is announced, by whoever wrote it.** A native folder
+screen re-reads its folder when it appears, when it is pulled, and when it is
+told to — and the telling was built for a web layer that does the mutating
+(`ios_reload_library_screens`, called after a create, a delete, a rename, a
+sweep). A recording is the one library write the NATIVE side performs, and
+nothing said so: the bundle landed in `Recordings/`, the screen showing
+`Recordings/` kept the listing it had read before the copy finished, and
+Home's card kept its old count, until the folder was left and re-entered
+(v0.66.0, device). So `LibraryAccess.finalizeRecording` itself calls
+`announceLibraryChange()` once the manifest is written, which re-reads every
+folder screen on the stack — covering a stop from the browser's island, a stop
+from the Reader's, and keeping an interrupted recording, by construction
+rather than by each caller remembering. `stopRecording` and `recoverRecording`
+dispatch the same fact to the web layer (`notesage:library-changed`), which
+reloads the fallback listing and the listing cache. Two neighbours of the same
+bug were fixed with it, because both made a saved recording look like a lost
+one: *Saved to Recordings* was a toast, drawn by a web view that is not on
+screen behind a native folder screen, and is now the native status line; and
+the keep-or-discard question after a force-quit was a web sheet with the same
+problem at launch, and is now asked as a native action sheet
+(`offerRecoveryNatively`), with the web sheet as the fallback. A recording the
+SYSTEM stops (a media-services reset) no longer vanishes until the next
+launch: the recorder drops its claim on the staging folder and the frontend
+asks for the recorder's state on `finished`, which raises the same question
+at once. Locked by source-shape tests in `ios_library.rs` and by
+`recording-controller.library.test.ts` / `LibraryBrowser.test.tsx`.
+
+### Playing a recording back
+
+**Where Play is.** A recording is a folder on disk and one thing to the
+reader, so its ROW carries the control: the same disc the read-aloud control
+uses, showing a play triangle, on any folder the listing finds a
+`recording.json` or an `audio.*` in (the desktop's rule, so a recording filed
+out of `Recordings/` is still one), and on any lone audio file. The row's
+glyph is a waveform. Tapping the row still opens the folder — the transcript
+is in there — and tapping an audio file plays it instead of landing on the
+Reader's "can't preview" card, which is what it did before. A transcript open
+in the Reader gets a floating Play button (bottom-right, where the browser
+keeps its "+") and a *Play recording* row in the pencil's menu: the Reader
+lists a markdown note's folder once on open, and a note whose folder is a
+recording is a transcript.
+
+**Which file.** `pickBundleAudio` (`src/lib/recording-bundle.ts`): the file
+the manifest names as `audio.file` — for a Mac recording of both sources that
+is the MIX — then `audio.*` by name (`.wav` before `.m4a` when both exist: the
+desktop treats that `.m4a` as an unfinished encode), then a track the manifest
+marks as the mix, then `mic.*`, then `system.*`. A bundle that lost its mix
+still has the user's own side of the conversation, which beats playing
+nothing.
+
+**The player is native** (`AudioPlayer.swift`): `AVAudioPlayer` over the
+library file itself, with security-scoped access held for as long as it
+plays. Not the temp copy the PRD sketched — an hour is ~30 MB, and copying it
+before every play costs seconds and disk for nothing the player needs. It is
+the third owner of the audio session (`AudioOwner.player`) and obeys the same
+two rules as speech. The hand-over is on the **main thread**: starting
+playback stops read-aloud (`yieldSpeechForPlayback`, with reason `yielded`, so
+the reader's place survives), read-aloud stops playback
+(`SpeechPlayer.activateSession` calls `yieldPlayback`), and starting a
+recording stops both (`yieldSpeechForRecording`). And the refusal is the
+**gate**: `ios_audio_play` looks at the recorder before it loads the file,
+but the load is asynchronous, so what actually stops playback is
+`activateSession()` returning false — honoured on the first play and on every
+resume, and reported as an `error` event. `yieldPlayback` decides on the
+player's own phase rather than on who owns the session, because a file still
+downloading owns nothing yet and must not start talking minutes later over
+whatever replaced it.
+
+**A file that is not here.** A recording made on the Mac reaches the phone as
+an iCloud placeholder. `ios_audio_play` returns as soon as the load is
+accepted; on a worker queue the player asks for the download
+(`startDownloadingUbiquitousItem`), emits `downloading`, and polls the item's
+status — on a FRESH `URL` each time, since resource values are cached per URL
+object and polling one would report "not downloaded" for ever — until the
+bytes arrive, the download reports an error, ten minutes pass, or the user
+closes the island, which cancels the wait. Nothing coordinated runs on the
+main thread. A missing, empty or undecodable file is a plain message
+(`audio.error.*`), not an `NSError`.
+
+**The transport** (`bottomAudio` in the chrome spec, `GlassAudioPlayer` in
+`ChromeOverlay.swift`, `AudioPlayerBar` as the web fallback) sits in the
+transport rung of the bottom-centre column, which the recorder wins, then
+this, then read-aloud. Two rows on the same glass: elapsed · scrubber ·
+total, above back 15 s · play/pause · forward 15 s · speed (1× / 1.25× / 1.5×
+/ 2×) · the output-route chooser · close. It is taller than the other two
+(`ChromeColumnMetrics.audioTransportHeight`), and `bottomColumnOffsets` takes
+the height so the status line clears whichever transport is there. The
+scrubber IS the playback trace: the whole recording as the same 2pt marks
+with 3pt gaps the recorder's live trace uses, read by seeking to 64 short
+windows after the first sound (never before it). The spec deliberately
+carries **no position**: the island reads the player's clock itself four
+times a second, the way the recorder's trace reads the meter, so the chrome
+is re-declared on a real transition and not once a second. A scrub is sought
+natively, as the lock screen's is; the buttons go through the web layer like
+every other chrome action. Declared by both the browser and the Reader
+(`useAudioChrome`), because playback, like recording, belongs to the app and
+not to the screen it was started from.
+
+**Lock screen and Control Center.** Title, elapsed, duration and rate,
+published on transitions only; play, pause, toggle, skip ±15 s and the
+scrubber. Every handler checks that playback OWNS the session before acting
+and is removed by its own token on stop — never `removeTarget(nil)`, which
+removes every owner's handlers. A call or Siri pauses and resumes only if
+there was sound to return to and iOS says it should; headphones unplugged
+pause; the end of the file emits `finished: ended`.
+
+**Where it was left.** `mobile-store.audioPositions`, in seconds, keyed by the
+audio file, persisted on this device and capped like `speechPositions`. NOT
+the shared reading-progress sidecar: that file is keyed by file name, feeds
+the Inbox's unread weight and is rewritten for every device on each change —
+none of which a playhead that moves every second should be doing to iCloud.
+Only `ended` starts the next listen from the top; `stopped`, `yielded` and
+`replaced` keep the place. The web layer sleeps while the screen is locked,
+which is exactly when a recording plays to its end, so `syncAudioState` asks
+the player where it stands on every return to the foreground.
+
+**Listening while reading.** With a transcript open and its own recording
+playing, the paragraph being heard is tinted and a tap on a paragraph seeks to
+it (`transcript-audio.ts`). Driven by the `[hh:mm:ss]` markers the Mac writes
+at the head of every speaker turn, which are already in the rendered note —
+not by `segments.json`, so the unit is a marked paragraph, not a sentence.
+Inert unless that transcript's own recording is the one playing: an ordinary
+note is never made tappable.
+
+**Not built:** the PRD's dedicated Recording screen and the row's status line
+(`31 min · Waiting for your Mac`); sentence-level highlighting from
+`segments.json`; speaker names from `speakers.json` anywhere but in the note
+the Mac already wrote them into; a title on the island (the lock screen has
+it); artwork on the lock screen.
 
 ## Office web-viewer URLs are documents (#868)
 
@@ -1468,10 +1664,15 @@ bad voice" and falls back — selection is verifiable, audible output is not.
 | `src/components/mobile/useNotificationRoute.ts` | A notification tap lands on the Inbox (warm event, cold launch route) |
 | `src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/Recorder.swift` | The native recorder: AAC into the app's container, interruptions, routes, the 1 Hz tick |
 | `src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/AudioOwner.swift` | One owner of the audio session: speech, recording, or playback |
-| `src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/RecordingLibrary.swift` | Finalise a recording into `Recordings/Recording <stamp>/` with its manifest |
+| `src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/RecordingLibrary.swift` | Finalise a recording into `Recordings/Recording <stamp>/` with its manifest, announce it to the folder screens, and say which folders are recordings |
+| `src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/AudioPlayer.swift` | Plays a recording back: `AVAudioPlayer`, the iCloud download wait, lock-screen controls, interruptions, routes, the playback trace |
+| `src/lib/audio-controller.ts` | Start / pause / resume / seek / skip / speed / stop; the native events into `mobile-store.audio`; the transport's chrome spec |
+| `src/lib/recording-bundle.ts` | Which audio file a recording means (`pickBundleAudio`), what is playable, and the recording a transcript belongs to |
+| `src/components/mobile/useAudioChrome.ts`, `AudioPlayerBar.tsx` | The audio transport as both screens declare it; its web fallback |
+| `src/components/mobile/transcript-audio.ts` | Listening while reading: the paragraph being heard, and tap-a-paragraph-to-seek |
 | `src-tauri/crates/tauri-plugin-notesage-ios/ios/Sources/RecordingManifest.swift` | `recording.json` as the phone writes it |
-| `src/lib/recording-controller.ts` | Start / pause / resume / stop / recover; the native events into the store |
-| `src/components/mobile/RecordingBar.tsx`, `RecoverRecordingSheet.tsx` | The island's web fallback; the keep-or-discard sheet after a force-quit |
+| `src/lib/recording-controller.ts` | Start / pause / resume / stop / recover; the native events into the store; `notesage:library-changed` when a recording reaches the library |
+| `src/components/mobile/RecordingBar.tsx`, `RecoverRecordingSheet.tsx` | The island's web fallback; the keep-or-discard question after a force-quit (asked natively first; this sheet is the fallback) |
 | `src/components/mobile/LibraryBrowser.tsx` | Push-navigation folder browser |
 | `src/components/mobile/Reader.tsx` | Markdown / HTML / mermaid / text / image / PDF reader + iCloud download + theme re-render |
 | `src/components/mobile/ArticleRow.tsx` | Read-later list row: title, `site · min left`, excerpt, thumbnail; falls back to `FileRow` |

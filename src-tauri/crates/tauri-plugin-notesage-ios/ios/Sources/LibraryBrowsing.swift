@@ -300,6 +300,13 @@ final class LibraryBrowsing: LibraryFolderHost {
         onOpen?("listen", rel, nil)
     }
 
+    func togglePlayback(for rel: String) {
+        // Asked, like Listen: which file a recording's folder means, where
+        // it was left and what to say when it cannot be played are the audio
+        // controller's (`src/lib/audio-controller.ts`).
+        onOpen?("play", rel, nil)
+    }
+
     func speechState() -> LibrarySpeechState { speech }
 
     func pinnedPaths() -> Set<String> {

@@ -202,8 +202,14 @@ impl<S> LiveTrack<S> {
         // Drop first: cpal's loopback device has a fixed identity, and two
         // streams on one device is the #264 overlap.
         self.stream = None;
-        // A write failure here resurfaces on the next regular drain.
-        let _ = self.sink.drain();
+        // A stream still waiting for its pad has no place on the timeline
+        // yet: a block it delivered since this tick's pad check would land in
+        // the file ahead of the silence it belongs after. Leave it in the
+        // ring; the replacement is padded from the frames actually written.
+        if !self.pending_pad {
+            // A write failure here resurfaces on the next regular drain.
+            let _ = self.sink.drain();
+        }
         self.sink.detach();
         self.opened_at = now;
         // Forget the old stream's callback times: a late callback of the

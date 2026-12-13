@@ -1630,3 +1630,14 @@ html[data-cmd-bar-resizing="true"] [data-cmd-bar] {
   background: rgba(255, 152, 0, 0.9);
   color: #000;
 }
+
+/* iOS reader: the transcript paragraph being heard while its recording plays
+   (`transcript-audio.ts`). The same tint as the read-aloud paragraph — it is
+   the same idea, "this is where the sound is" — as a background on the block
+   rather than a Highlight range, because here the unit is the paragraph and
+   an attribute survives find-in-document rewriting the text nodes inside it. */
+.mobile-article [data-audio-current] {
+  background: rgba(255, 213, 79, 0.28);
+  border-radius: 0.25rem;
+  box-shadow: 0 0 0 0.25rem rgba(255, 213, 79, 0.28);
+}

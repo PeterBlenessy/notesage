@@ -151,6 +151,11 @@ pub struct RecordingStopped {
 /// `durationSecs`, `startedAt`).
 pub type RecordingState = serde_json::Value;
 
+/// The audio player as the native side reports it: `{ status, relPath,
+/// positionSecs, durationSecs, rate, playing }`. A plain JSON object, like
+/// the recorder's, because the app crate forwards it untouched.
+pub type AudioState = serde_json::Value;
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingRecovered {
@@ -679,6 +684,58 @@ impl<R: Runtime> NotesageIos<R> {
         self.call("speechState", ())
     }
 
+    /// Load an audio file from the library and play it from `start_secs`.
+    ///
+    /// Returns once the load is ACCEPTED, not once there is sound: a file
+    /// that is still an iCloud placeholder is downloaded first, and the
+    /// native side reports `downloading` / `playing` / `error` as
+    /// `notesage:audio` events instead of holding this call open.
+    pub fn audio_play(
+        &self, rel_path: &str, title: Option<&str>, subtitle: Option<&str>, start_secs: f64,
+        rate: f32,
+    ) -> Result<()> {
+        self.call(
+            "audioPlay",
+            serde_json::json!({
+                "relPath": rel_path,
+                "title": title,
+                "subtitle": subtitle,
+                "startSecs": start_secs,
+                "rate": rate,
+            }),
+        )
+    }
+
+    pub fn audio_pause(&self) -> Result<()> {
+        self.call("audioPause", ())
+    }
+
+    pub fn audio_resume(&self) -> Result<()> {
+        self.call("audioResume", ())
+    }
+
+    pub fn audio_stop(&self) -> Result<()> {
+        self.call("audioStop", ())
+    }
+
+    /// Absolute position in seconds; clamped natively.
+    pub fn audio_seek(&self, position: f64) -> Result<()> {
+        self.call("audioSeek", serde_json::json!({ "position": position }))
+    }
+
+    /// Relative move in seconds; negative goes back.
+    pub fn audio_skip(&self, delta: f64) -> Result<()> {
+        self.call("audioSkip", serde_json::json!({ "delta": delta }))
+    }
+
+    pub fn audio_set_rate(&self, rate: f32) -> Result<()> {
+        self.call("audioSetRate", serde_json::json!({ "rate": rate }))
+    }
+
+    pub fn audio_state(&self) -> Result<AudioState> {
+        self.call("audioState", ())
+    }
+
     pub fn recording_start(
         &self, language: Option<&str>, title: Option<&str>, subtitle: Option<&str>,
     ) -> Result<()> {
@@ -933,6 +990,33 @@ impl<R: Runtime> NotesageIos<R> {
         Err(Error::Unavailable)
     }
     pub fn speech_state(&self) -> Result<SpeechState> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_play(
+        &self, _rel_path: &str, _title: Option<&str>, _subtitle: Option<&str>, _start_secs: f64,
+        _rate: f32,
+    ) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_pause(&self) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_resume(&self) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_stop(&self) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_seek(&self, _position: f64) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_skip(&self, _delta: f64) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_set_rate(&self, _rate: f32) -> Result<()> {
+        Err(Error::Unavailable)
+    }
+    pub fn audio_state(&self) -> Result<AudioState> {
         Err(Error::Unavailable)
     }
     pub fn recording_start(

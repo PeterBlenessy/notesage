@@ -45,6 +45,7 @@ import { useInboxStore } from "@/stores/inbox-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { useActivityStore } from "@/stores/activity-store";
 import { useSpeakersStore } from "@/stores/speakers-store";
+import { useRecordingPlayerStore } from "@/stores/recording-player-store";
 
 /**
  * The Recordings place (Peter, 2026-09-07: *"I think inbox and recordings
@@ -150,8 +151,14 @@ interface RecordingsStore {
   error: string | null;
   imports: ImportInProgress[];
 
+  /** The recording whose own page is showing, or `null` for the list. */
+  detailDir: string | null;
   openRecordings: () => void;
   closeRecordings: () => void;
+  /** Show one recording's page (opening the Recordings place if needed). */
+  openRecording: (dir: string) => void;
+  /** Back from a recording's page to the list. */
+  closeRecording: () => void;
   toggleRecordings: () => void;
   /** (Re)read the folder now. Safe to call repeatedly. */
   load: () => Promise<void>;
@@ -340,6 +347,7 @@ async function describeBundle(
 
 export const useRecordingsStore = create<RecordingsStore>((set, get) => ({
   open: false,
+  detailDir: null,
   dir: null,
   rootOverride: null,
   bundles: [],
@@ -350,11 +358,20 @@ export const useRecordingsStore = create<RecordingsStore>((set, get) => ({
   openRecordings: () => {
     // Both are modes of the document column and the column shows one thing.
     useInboxStore.getState().closeInbox();
-    set({ open: true });
+    set({ open: true, detailDir: null });
     void get().load();
   },
   closeRecordings: () => {
-    if (get().open) set({ open: false });
+    if (get().open) set({ open: false, detailDir: null });
+  },
+  openRecording: (dir) => {
+    useInboxStore.getState().closeInbox();
+    const wasOpen = get().open;
+    set({ open: true, detailDir: dir });
+    if (!wasOpen) void get().load();
+  },
+  closeRecording: () => {
+    if (get().detailDir !== null) set({ detailDir: null });
   },
   toggleRecordings: () => (get().open ? get().closeRecordings() : get().openRecordings()),
 
@@ -476,6 +493,8 @@ export const useRecordingsStore = create<RecordingsStore>((set, get) => ({
     const bundle = get().bundles.find((b) => b.dir === dir);
     const task = bundle?.audioPath ? findTranscriptionTask(bundle.audioPath) : undefined;
     if (task?.status === "running") throw new Error(t("recordings.deleteWhileTranscribing"));
+    // The file is about to go: let go of it first.
+    useRecordingPlayerStore.getState().stop(dir);
     await tauriApi.trashPath(dir);
     // The card would point at files that are in the Trash now.
     if (task) useActivityStore.getState().removeTask(task.id);
@@ -489,6 +508,7 @@ export const useRecordingsStore = create<RecordingsStore>((set, get) => ({
     const bundle = get().bundles.find((b) => b.dir === dir);
     const task = bundle?.audioPath ? findTranscriptionTask(bundle.audioPath) : undefined;
     if (task?.status === "running") throw new Error(t("recordings.moveWhileTranscribing"));
+    useRecordingPlayerStore.getState().stop(dir);
     const newDir = await moveBundleToProject(dir, projectPath);
     // A voice analysis held for the old place points at audio that moved.
     if (useSpeakersStore.getState().prepared[dir]) useSpeakersStore.getState().setPrepared(dir, null);

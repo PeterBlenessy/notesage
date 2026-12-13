@@ -19,6 +19,7 @@ import { useWindowFocus } from "@/hooks/useWindowFocus";
 import { FocusPill } from "@/components/editor/FocusPill";
 import { useQuietChrome } from "@/lib/quiet-chrome";
 import { InboxView } from "@/components/inbox/InboxView";
+import { RecordingDocumentBar } from "@/components/recordings/RecordingDocumentBar";
 import { RecordingsView } from "@/components/recordings/RecordingsView";
 import { InboxReaderControls } from "@/components/inbox/InboxReaderControls";
 import { PillLeadingContext } from "@/components/inbox/pill-leading-context";
@@ -394,6 +395,11 @@ export function QuietLayout(props: QuietLayoutProps) {
                   <RecordingsView />
                 </ErrorBoundary>
               ) : (
+                <div className="flex h-full flex-col">
+                  <ErrorBoundary name="RecordingBar" fallback={null}>
+                    <RecordingDocumentBar />
+                  </ErrorBoundary>
+                  <div className="min-h-0 flex-1">
                 <PillLeadingContext.Provider
                   value={inboxActiveItem ? <InboxReaderControls path={inboxActiveItem} /> : null}
                 >
@@ -414,6 +420,8 @@ export function QuietLayout(props: QuietLayoutProps) {
                     />
                   </ErrorBoundary>
                 </PillLeadingContext.Provider>
+                  </div>
+                </div>
               )}
             </div>
           </div>

@@ -12,7 +12,43 @@ import {
   onIosRecordingEvent,
 } from "@/lib/ios-api";
 import { t } from "@/lib/i18n";
+import { reportActionDone, reportActionError } from "@/lib/mobile-action-report";
+import { nativeChromeStatus } from "@/components/mobile/useNativeChrome";
 import { useMobileStore } from "@/stores/mobile-store";
+
+/**
+ * Dispatched on `window` when something OTHER than the browser's own actions
+ * put a new item in the library — today, a recording being finalised.
+ *
+ * The listing reloads on its own mutations (create, delete, rename, a sweep)
+ * because each of those calls `load(true)` directly. A recording is finalised
+ * natively, started and stopped from an island that knows nothing about the
+ * listing, and so nothing reloaded it: the new recording was on disk and not
+ * on screen until the folder was left and re-entered (v0.66.0, device).
+ *
+ * The native folder screens are told by the native side itself, from
+ * `LibraryAccess.finalizeRecording`. This is the same announcement for the
+ * web layer — the fallback listing, and the listing cache behind both.
+ */
+export const LIBRARY_CHANGED_EVENT = "notesage:library-changed";
+
+function announceLibraryChanged(relPath: string): void {
+  window.dispatchEvent(new CustomEvent(LIBRARY_CHANGED_EVENT, { detail: { relPath } }));
+}
+
+/**
+ * Say a recording was saved, somewhere the user can see it.
+ *
+ * A toast is drawn by the web view, and with a native folder screen on top
+ * the web view is not on screen at all — so "Saved to Recordings" was said
+ * into a view nobody was looking at, which together with the stale list made
+ * a saved recording look like a lost one. The native status line is drawn
+ * above everything; the toast remains for builds with no native chrome.
+ */
+function sayDone(message: string): void {
+  if (nativeChromeStatus() === true) reportActionDone(message);
+  else toast.success(message);
+}
 
 /**
  * The recorder belongs to the app, not to a screen: it keeps running while
@@ -44,10 +80,16 @@ export function startRecordingEvents(): () => void {
         // Kept recording on the new route; nothing to change.
         return;
       case "finished":
+        // The recorder stopped ITSELF — a media-services reset — rather than
+        // being stopped through `stopRecording`. Nothing has been finalised:
+        // the audio is in the staging folder. Ask where things stand, which
+        // finds it and raises the keep-or-discard question now instead of at
+        // the next launch.
         store.setRecording({ ...IDLE, micPermission: store.recording.micPermission });
+        void syncRecordingState();
         return;
       case "error":
-        toast.error(t("recording.failed", { error: event.message }));
+        void reportActionError(t("recording.failed", { error: event.message }));
         return;
     }
   });
@@ -97,15 +139,26 @@ export async function startRecording(language?: string | null): Promise<void> {
   } catch (err) {
     const message = String(err);
     log.error("recording", `start failed: ${message}`);
+    // Said natively first, like every other outcome here: a recording is
+    // started from the browser, whose screens are native, and a toast is
+    // drawn by the web view behind them.
     if (message.includes("microphone-denied")) {
       store.setRecording({ micPermission: "denied" });
-      toast.error(t("recording.micDenied"), {
-        action: { label: t("recording.openSettings"), onClick: () => void iosOpenSettings().catch(() => {}) },
-      });
+      try {
+        const chosen = await iosContextMenu({
+          title: t("recording.micDenied"),
+          items: [{ id: "settings", title: t("recording.openSettings") }],
+        });
+        if (chosen === "settings") void iosOpenSettings().catch(() => {});
+      } catch {
+        toast.error(t("recording.micDenied"), {
+          action: { label: t("recording.openSettings"), onClick: () => void iosOpenSettings().catch(() => {}) },
+        });
+      }
     } else if (message.includes("low-disk-space")) {
-      toast.error(t("recording.lowDisk"));
+      await reportActionError(t("recording.lowDisk"));
     } else {
-      toast.error(t("recording.failed", { error: message }));
+      await reportActionError(t("recording.failed", { error: message }));
     }
   }
 }
@@ -156,11 +209,21 @@ export async function stopRecording(options: { confirmDiscard?: () => Promise<bo
   try {
     const { relPath } = await iosRecordingStop(discard);
     store.setRecording({ ...IDLE, micPermission: store.recording.micPermission });
-    if (relPath) toast.success(t("recording.saved"));
+    if (relPath) {
+      // Wherever the stop came from — the browser's island or the Reader's —
+      // the listing has to learn of the new recording. HERE, in the one
+      // function every stop goes through, for the same reason the discard
+      // question lives here: a call site that forgets is how this broke.
+      announceLibraryChanged(relPath);
+      sayDone(t("recording.saved"));
+    }
     return relPath;
   } catch (err) {
     store.setRecording({ ...IDLE, micPermission: store.recording.micPermission });
-    toast.error(t("recording.failed", { error: String(err) }));
+    await reportActionError(t("recording.failed", { error: String(err) }));
+    // A failed finalise leaves the audio in the staging folder. Offer it back
+    // now rather than at the next launch.
+    void syncRecordingState();
     return null;
   }
 }
@@ -173,12 +236,50 @@ export async function recoverRecording(action: "keep" | "discard"): Promise<stri
   try {
     const relPath = await iosRecordingRecover(action, orphan.dir);
     store.setRecording({ orphan: null });
-    if (relPath) toast.success(t("recording.saved"));
+    if (relPath) {
+      announceLibraryChanged(relPath);
+      sayDone(t("recording.saved"));
+    }
     return relPath;
   } catch (err) {
-    toast.error(t("recording.failed", { error: String(err) }));
+    await reportActionError(t("recording.failed", { error: String(err) }));
     return null;
   }
+}
+
+/**
+ * Ask the keep-or-discard question NATIVELY.
+ *
+ * `RecoverRecordingSheet` is drawn by the web view, and at launch the screen
+ * on top is Home — a native screen, with the web view not on screen behind
+ * it. The sheet was there and could not be seen, so an interrupted recording
+ * stayed in its staging folder for good. The native action sheet is drawn
+ * above every screen.
+ *
+ * Resolves `false` when there is no native layer to ask with, which is the
+ * web sheet's cue to ask instead. A sheet dismissed without an answer decides
+ * nothing: the audio stays where it is and the question returns at the next
+ * launch.
+ */
+export async function offerRecoveryNatively(): Promise<boolean> {
+  const store = useMobileStore.getState();
+  const orphan = store.recording.orphan;
+  if (!orphan) return true;
+  let chosen: string | null;
+  try {
+    chosen = await iosContextMenu({
+      title: `${t("recording.recoverTitle")}\n\n${t(orphan.readable ? "recording.recoverBody" : "recording.recoverUnreadable")}`,
+      items: [
+        ...(orphan.readable ? [{ id: "keep", title: t("recording.keep") }] : []),
+        { id: "discard", title: t("recording.discard"), destructive: true },
+      ],
+    });
+  } catch {
+    return false;
+  }
+  if (chosen === "keep" || chosen === "discard") await recoverRecording(chosen);
+  else store.setRecording({ orphan: null });
+  return true;
 }
 
 /** "02:14" — pause-aware seconds from the native tick. */

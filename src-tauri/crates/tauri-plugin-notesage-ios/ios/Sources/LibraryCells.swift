@@ -396,7 +396,8 @@ func librarySymbolPointSize(forTileSide side: CGFloat) -> CGFloat {
 
 /// The SF Symbol that stands in for a file with no picture.
 func librarySymbol(for entry: LibraryEntry) -> String {
-    if entry.isDirectory { return "folder" }
+    // A recording is a folder on disk and one thing to the reader.
+    if entry.isDirectory { return entry.isRecording ? "waveform" : "folder" }
     switch LibraryFileKind.of(entry.name) {
     case .markdown: return "doc.text"
     case .text: return "chevron.left.forwardslash.chevron.right"
@@ -484,12 +485,18 @@ final class ListenDisc: UIControl {
     /// - Parameters:
     ///   - state: what read-aloud is doing, app-wide.
     ///   - isThisDocument: whether it is doing it to THIS row's document.
-    func apply(_ state: LibrarySpeechState, isThisDocument: Bool, label: String) {
+    ///   - idleSymbol: what the disc shows when this row is not the one
+    ///     playing. Headphones for something to be read aloud; a play
+    ///     triangle for a recording, which is sound already.
+    func apply(
+        _ state: LibrarySpeechState, isThisDocument: Bool, label: String,
+        idleSymbol: String = "headphones"
+    ) {
         let symbol: String
         if isThisDocument {
             symbol = state.playing ? "pause.fill" : "play.fill"
         } else {
-            symbol = "headphones"
+            symbol = idleSymbol
         }
         icon.image = UIImage(
             systemName: symbol,
@@ -644,11 +651,17 @@ final class LibraryListCell: UICollectionViewCell, LibraryThumbnailCell {
     /// read aloud, has no control at all rather than a disabled one — an
     /// affordance that never does anything is worse than none.
     func configureListen(_ entry: LibraryEntry, speech: LibrarySpeechState, label: String) {
-        let readable = libraryIsSpeakable(entry)
+        // A recording (or a lone audio file) carries the same disc as Play:
+        // one control, one place, whether the sound is synthesised or was
+        // recorded. Which of the two a tap means is the screen's to decide.
+        let playable = libraryIsPlayable(entry)
+        let readable = libraryIsSpeakable(entry) || playable
         listen.isHidden = !readable
         listenPath = readable ? entry.path : nil
         guard readable else { return }
-        listen.apply(speech, isThisDocument: speech.relPath == entry.path, label: label)
+        listen.apply(
+            speech, isThisDocument: speech.relPath == entry.path, label: label,
+            idleSymbol: playable ? "play.fill" : "headphones")
     }
 
     func configure(
@@ -801,11 +814,17 @@ final class LibraryGridCell: UICollectionViewCell, LibraryThumbnailCell {
     /// or in neither. A control that appears in one view and not the other is
     /// a bug report.
     func configureListen(_ entry: LibraryEntry, speech: LibrarySpeechState, label: String) {
-        let readable = libraryIsSpeakable(entry)
+        // A recording (or a lone audio file) carries the same disc as Play:
+        // one control, one place, whether the sound is synthesised or was
+        // recorded. Which of the two a tap means is the screen's to decide.
+        let playable = libraryIsPlayable(entry)
+        let readable = libraryIsSpeakable(entry) || playable
         listen.isHidden = !readable
         listenPath = readable ? entry.path : nil
         guard readable else { return }
-        listen.apply(speech, isThisDocument: speech.relPath == entry.path, label: label)
+        listen.apply(
+            speech, isThisDocument: speech.relPath == entry.path, label: label,
+            idleSymbol: playable ? "play.fill" : "headphones")
     }
 
     func configure(

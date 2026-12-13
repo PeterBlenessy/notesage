@@ -25,6 +25,10 @@ import {
 import { useRecordingStore } from "@/stores/recording-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { RecordingRow, ROW_ESTIMATE_PX, ROW_GAP_PX, type RowDialog } from "./RecordingRow";
+import { RecordingPage } from "./RecordingPage";
+import type { RecordingHandlers } from "./recording-parts";
+import { dirname } from "@/lib/transcription/bundle";
+import { saveTranscriptAsDocument } from "@/lib/transcription/transcript-document";
 import { DeleteRecordingDialog, RenameRecordingDialog, SpeakersDialog } from "./RecordingDialogs";
 import { TeamsTranscriptDialog, type TeamsRequest } from "./TeamsTranscriptDialog";
 import { IdentifySpeakersDialog } from "./IdentifySpeakersDialog";
@@ -76,22 +80,29 @@ export function matchesRecording(bundle: RecordingBundle, query: string, locale?
   );
 }
 
-interface RowHandlers {
-  projects: ReadonlyArray<{ path: string }>;
-  onOpen: (bundle: RecordingBundle) => void;
-  onTranscribe: (bundle: RecordingBundle, choice: Partial<RerunChoice>) => void;
-  onCancel: (taskId: string) => void;
-  onMove: (bundle: RecordingBundle, projectPath: string) => void;
-  onReveal: (bundle: RecordingBundle) => void;
-  onDialog: (kind: RowDialog, bundle: RecordingBundle) => void;
+/** What every row of the list is given besides its recording. */
+interface RowShared {
+  handlers: RecordingHandlers;
+  /** The one recording whose transcript is open in its card. */
+  expandedDir: string | null;
+  onToggleExpanded: (bundle: RecordingBundle) => void;
   onAnnounce: (message: string) => void;
 }
 
-function PlainList({ bundles, handlers }: { bundles: RecordingBundle[]; handlers: RowHandlers }) {
+function PlainList({ bundles, shared }: { bundles: RecordingBundle[]; shared: RowShared }) {
   return (
     <div role="list" aria-label={RECORDINGS_FOLDER_NAME} className="flex flex-col gap-2" data-testid="recordings-list">
       {bundles.map((bundle, index) => (
-        <RecordingRow key={bundle.dir} bundle={bundle} posInSet={index + 1} setSize={bundles.length} {...handlers} />
+        <RecordingRow
+          key={bundle.dir}
+          bundle={bundle}
+          posInSet={index + 1}
+          setSize={bundles.length}
+          handlers={shared.handlers}
+          expanded={shared.expandedDir === bundle.dir}
+          onToggleExpanded={shared.onToggleExpanded}
+          onAnnounce={shared.onAnnounce}
+        />
       ))}
     </div>
   );
@@ -105,11 +116,11 @@ function PlainList({ bundles, handlers }: { bundles: RecordingBundle[]; handlers
  */
 function WindowedList({
   bundles,
-  handlers,
+  shared,
   scrollRef,
 }: {
   bundles: RecordingBundle[];
-  handlers: RowHandlers;
+  shared: RowShared;
   scrollRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -148,7 +159,15 @@ function WindowedList({
             className="absolute inset-x-0"
             style={{ top: item.start - scrollMargin, paddingBottom: ROW_GAP_PX }}
           >
-            <RecordingRow bundle={bundle} posInSet={item.index + 1} setSize={bundles.length} {...handlers} />
+            <RecordingRow
+              bundle={bundle}
+              posInSet={item.index + 1}
+              setSize={bundles.length}
+              handlers={shared.handlers}
+              expanded={shared.expandedDir === bundle.dir}
+              onToggleExpanded={shared.onToggleExpanded}
+              onAnnounce={shared.onAnnounce}
+            />
           </div>
         );
       })}
@@ -163,6 +182,7 @@ export function RecordingsView() {
   const loading = useRecordingsStore((s) => s.loading);
   const dir = useRecordingsStore((s) => s.dir);
   const error = useRecordingsStore((s) => s.error);
+  const detailDir = useRecordingsStore((s) => s.detailDir);
   const imports = useRecordingsStore((s) => s.imports);
   const load = useRecordingsStore((s) => s.load);
   const isRecording = useRecordingStore((s) => s.isRecording);
@@ -176,6 +196,7 @@ export function RecordingsView() {
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const [live, setLive] = useState("");
+  const [expandedDir, setExpandedDir] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<RecordingBundle | null>(null);
   const [deleting, setDeleting] = useState<RecordingBundle | null>(null);
   const [naming, setNaming] = useState<RecordingBundle | null>(null);
@@ -213,7 +234,10 @@ export function RecordingsView() {
         setFilter("");
         return;
       }
-      useRecordingsStore.getState().closeRecordings();
+      const store = useRecordingsStore.getState();
+      // From a recording's page, Esc goes back to the list first.
+      if (store.detailDir !== null) store.closeRecording();
+      else store.closeRecordings();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -255,6 +279,40 @@ export function RecordingsView() {
     },
     [openFile],
   );
+
+  const onOpenPage = useCallback((bundle: RecordingBundle) => {
+    useRecordingsStore.getState().openRecording(bundle.dir);
+  }, []);
+
+  const onToggleExpanded = useCallback((bundle: RecordingBundle) => {
+    setExpandedDir((current) => (current === bundle.dir ? null : bundle.dir));
+  }, []);
+
+  const onSaveAsDocument = useCallback((bundle: RecordingBundle, projectPath: string | null) => {
+    const recordings = useRecordingsStore.getState().dir;
+    const library = recordings ? dirname(recordings) : null;
+    const dest = projectPath ?? library;
+    if (!dest) {
+      toast.error(t("recordings.saveAsDocumentFailed", { error: t("recordings.rootUnknown") }));
+      return;
+    }
+    void saveTranscriptAsDocument(bundle, dest, library)
+      .then((path) => {
+        const name = basename(path);
+        toast.success(t("recordings.savedAsDocument", { name }), {
+          action: {
+            label: t("recordings.openSaved"),
+            onClick: () =>
+              void openFile(path, name).catch((err) =>
+                toast.error(t("recordings.openFailed", { error: String(err) })),
+              ),
+          },
+        });
+      })
+      .catch((err) =>
+        toast.error(t("recordings.saveAsDocumentFailed", { error: String(err).replace(/^Error:\s*/, "") })),
+      );
+  }, [openFile]);
 
   const onTranscribe = useCallback((bundle: RecordingBundle, choice: Partial<RerunChoice>) => {
     // No "Transcribing…" toast here: nothing has run yet, and the row itself
@@ -304,10 +362,35 @@ export function RecordingsView() {
     }
   }, []);
 
-  const handlers = useMemo<RowHandlers>(
-    () => ({ projects, onOpen, onTranscribe, onCancel, onMove, onReveal, onDialog, onAnnounce: setLive }),
-    [projects, onOpen, onTranscribe, onCancel, onMove, onReveal, onDialog],
+  const handlers = useMemo<RecordingHandlers>(
+    () => ({
+      projects,
+      onOpen,
+      onOpenPage,
+      onSaveAsDocument,
+      onTranscribe,
+      onCancel,
+      onMove,
+      onReveal,
+      onDialog,
+    }),
+    [projects, onOpen, onOpenPage, onSaveAsDocument, onTranscribe, onCancel, onMove, onReveal, onDialog],
   );
+  const shared = useMemo<RowShared>(
+    () => ({ handlers, expandedDir, onToggleExpanded, onAnnounce: setLive }),
+    [handlers, expandedDir, onToggleExpanded],
+  );
+
+  // The recording whose page is showing. It is looked up in the list on every
+  // render, so the page follows a rename or a finished transcription; when
+  // the recording is gone (deleted, moved to a project) the list comes back.
+  const detail = detailDir ? (bundles.find((b) => b.dir === detailDir) ?? null) : null;
+  useEffect(() => {
+    if (detailDir && !detail && !loading) useRecordingsStore.getState().closeRecording();
+  }, [detailDir, detail, loading]);
+  useEffect(() => {
+    if (detail) scrollRef.current?.scrollTo?.({ top: 0 });
+  }, [detail?.dir]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Files dragged in from Finder. Only OS files count: a sidebar row being
   // dragged carries no `Files` type and is none of this view's business.
@@ -401,7 +484,18 @@ export function RecordingsView() {
       <div ref={scrollRef} className="relative flex-1 overflow-y-auto" data-doc-scroll="">
         {/* The bottom padding is what keeps the last row's buttons clear of
             the floating command bar and the orb, which sit over this column. */}
-        <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col px-6 pb-36 pt-6">
+        {detail && (
+          <RecordingPage
+            bundle={detail}
+            handlers={handlers}
+            onBack={() => useRecordingsStore.getState().closeRecording()}
+            onAnnounce={setLive}
+          />
+        )}
+        <div
+          className={`mx-auto min-h-full w-full max-w-4xl flex-col px-6 pb-36 pt-6 ${detail ? "hidden" : "flex"}`}
+          data-testid="recordings-list-column"
+        >
           <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
             {/* Takes the room that is left and gives way down to 16rem before
                 the buttons wrap under it, so they stay top right on any but
@@ -514,9 +608,9 @@ export function RecordingsView() {
           ) : (
             <div className="mt-4">
               {windowed ? (
-                <WindowedList bundles={visible} handlers={handlers} scrollRef={scrollRef} />
+                <WindowedList bundles={visible} shared={shared} scrollRef={scrollRef} />
               ) : (
-                <PlainList bundles={visible} handlers={handlers} />
+                <PlainList bundles={visible} shared={shared} />
               )}
             </div>
           )}

@@ -277,15 +277,18 @@ enum ShareCapture {
         var wroteHtmlDocument = false
 
         if xJson != nil, format != .link {
-            // Does this HTML actually contain an article? `article_contents`
-            // returns NULL when it does not, which is the only honest signal
-            // available — the X builders cannot tell us, because they are
-            // built never to fail.
+            // Does this HTML actually contain THE article? The X builders
+            // cannot tell us, because they are built never to fail, so the
+            // crate answers separately — with the metadata in hand.
+            //
+            // This used to ask `notesage_capture_article_contents`, the
+            // generic extractor, which has no idea what the post is supposed
+            // to say. X's logged-out login wall passed it, so the chain
+            // stopped at the fetched HTML and saved the wall as the article.
+            // `notesage_capture_x_has_article` also checks the extraction
+            // against the opening syndication reports for the Article.
             if requireArticle {
-                guard let html,
-                      callRust({
-                          notesage_capture_article_contents(url, title, nil, nil, html)
-                      }) != nil
+                guard let html, notesage_capture_x_has_article(url, html, xJson) != 0
                 else { return .failure(ShareCaptureError.buildFailed) }
             }
             // X routes through its own builders whenever we have metadata,
@@ -293,10 +296,11 @@ enum ShareCapture {
             // the metadata-only note rather than returning NULL, so a plain
             // post (nothing long-form to extract) still lands as a real note.
             //
-            // The HTML variant DOES decline without an article, which is why
+            // Without an article the HTML variant writes an X ARTICLE's
+            // preview document, and declines for a plain post — which is why
             // it falls through to the markdown builder below rather than
-            // failing — a document with no article in it is not worth writing,
-            // but the metadata note still is.
+            // failing: a plain post has no document worth writing, but the
+            // metadata note still is.
             relPath = callRust { notesage_capture_x_rel_path(url, title, xJson) }
             if format == .articleHtml,
                let doc = callRust({ notesage_capture_x_html_contents(url, title, html, xJson) }) {

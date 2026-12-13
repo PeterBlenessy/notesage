@@ -790,7 +790,7 @@ final class ShareViewController: UIViewController {
             self.fetch(url: url) { [weak self] html in
                 guard let self else { return }
                 guard let html else {
-                    self.saveArticleFallback(url: url)
+                    self.saveArticleFallback(url: url, asHtml: snapshot.format == .html)
                     return
                 }
                 // Both article formats share one fallback chain (#611):
@@ -810,7 +810,7 @@ final class ShareViewController: UIViewController {
                     // this is — `parse_x_post`, not a substring check here.
                     if snapshot.isX, let json = snapshot.xJson,
                        json.withCString({ notesage_capture_x_is_article($0) == 0 }) {
-                        self.saveArticleFallback(url: url)
+                        self.saveArticleFallback(url: url, asHtml: snapshot.format == .html)
                         return
                     }
                     PageRenderer.renderedHTML(url: url) { [weak self] rendered in
@@ -891,6 +891,16 @@ final class ShareViewController: UIViewController {
     /// Falls through to `saveArticleFallback` when the page declares no title,
     /// which is the genuine last resort.
     private func saveCardOrLink(url: String, html: String?, snapshot: CaptureSnapshot) {
+        // An X status with metadata never takes the generic card. The card is
+        // built from the PAGE's og: tags, and the page that reaches here for
+        // an X Article is X's logged-out login wall: its title is page chrome
+        // and it has no author, date or preview. Syndication knows all four,
+        // so the X fallback is strictly better — and it used to be unreachable
+        // for the HTML format, because this rung ran first and succeeded.
+        if snapshot.isX, snapshot.xJson != nil {
+            saveArticleFallback(url: url, asHtml: snapshot.format == .html)
+            return
+        }
         guard snapshot.format == .html, let html else {
             saveArticleFallback(url: url)
             return
@@ -918,14 +928,17 @@ final class ShareViewController: UIViewController {
     /// a plain post (nothing long-form to extract) reaches here every time, by
     /// design rather than by failure.
     ///
-    /// It writes markdown even when the user picked HTML. Both fallbacks write
-    /// `.md` — `saveLink` does too — so the choice here is between a metadata
-    /// note and a bare link, not between formats.
+    /// `asHtml` is the format the user picked. An X ARTICLE whose text could
+    /// not be had then saves its preview as an `.html` document — title,
+    /// author, date, cover, the opening, and a line saying the rest is on X.
+    /// A plain post has no such document (the crate declines), so it writes
+    /// the markdown metadata note in either format, as `saveLink` writes `.md`
+    /// in either format.
     ///
     /// Everything else, and X when the metadata is missing too, gets the link
     /// note. That one never fails, which is what keeps a share from ever
     /// ending in nothing.
-    private func saveArticleFallback(url: String) {
+    private func saveArticleFallback(url: String, asHtml: Bool = false) {
         guard isXStatus, let json = xJson else {
             saveLink(url: url)
             return
@@ -940,13 +953,22 @@ final class ShareViewController: UIViewController {
         let title = sharedTitle
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self, !self.cancelled.isCancelled else { return }
-            let written = try? LibraryAccess.writeXCapture(
-                url: url, title: title, tags: [], html: nil,
-                xJson: json, asHtml: false)
             // `try?` on a throwing function that also returns an optional
             // yields String?? — flatten before testing, or a thrown error and
             // a declined build become indistinguishable.
-            let ok = written.flatMap { $0 } != nil
+            var written: String? = nil
+            if asHtml {
+                // nil for a plain post: there is no preview document to write.
+                written = (try? LibraryAccess.writeXCapture(
+                    url: url, title: title, tags: [], html: nil,
+                    xJson: json, asHtml: true)).flatMap { $0 }
+            }
+            if written == nil {
+                written = (try? LibraryAccess.writeXCapture(
+                    url: url, title: title, tags: [], html: nil,
+                    xJson: json, asHtml: false)).flatMap { $0 }
+            }
+            let ok = written != nil
             DispatchQueue.main.async {
                 guard !self.cancelled.isCancelled else { return }
                 if ok {

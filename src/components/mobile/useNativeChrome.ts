@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   iosNavShellSetAction,
   iosSetChrome,
+  type IosChromeAudio,
   type IosChromeItem,
   type IosChromeBreadcrumb,
   type IosChromePlayer,
@@ -24,6 +25,10 @@ export interface NativeChromeSpec {
   /** The recording island (recordings PRD); takes the player's slot while
    *  a recording runs — the two never coexist. */
   bottomRecorder?: IosChromeRecorder;
+  /** A recording being played back (`useAudioChrome`). The third occupant of
+   *  the transport rung: the recorder wins it, then this, then read-aloud —
+   *  decided natively, in `ChromeManager.apply`. */
+  bottomAudio?: IosChromeAudio;
   search?: IosChromeSearch;
   /** Passive app-global status. NOT set by callers — `useNativeChrome` fills
    *  it from `chrome-status.ts`, because it belongs to the app rather than to
@@ -34,10 +39,11 @@ export interface NativeChromeSpec {
 }
 
 /**
- * The bottom-centre slot's four occupants, and who decides where they go.
+ * The bottom-centre slot's occupants, and who decides where they go.
  *
- * `search`, `bottomCenter` (the read-aloud transport), `bottomRecorder` and
- * the app-global status line all land in the same strip of screen. None of
+ * `search`, the transport — `bottomCenter` (read-aloud), `bottomRecorder` or
+ * `bottomAudio` (a recording played back), never two at once — and the
+ * app-global status line all land in the same strip of screen. None of
  * them can see the others from here, so NONE of them is positioned here:
  * `ChromeOverlay.layoutBottomColumn` stacks all four, and it is the only
  * thing that may. Twice now an occupant was positioned by whoever rendered it

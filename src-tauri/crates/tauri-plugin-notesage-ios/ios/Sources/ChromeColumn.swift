@@ -46,6 +46,12 @@ enum ChromeColumnMetrics {
     /// the same size — recording and listening are the same kind of thing to a
     /// thumb (see `GlassRecorder`).
     static let transportHeight: CGFloat = 66
+    /// The island that plays a recording back. Taller than the other two
+    /// transports because it has a second row: a scrubber with the elapsed
+    /// and total time, above the controls. A real position in seconds is the
+    /// one thing read-aloud and the recorder do not have, and it does not fit
+    /// beside six controls on a phone.
+    static let audioTransportHeight: CGFloat = 100
 }
 
 /// Stack the bottom-centre islands, from the bottom edge upward.
@@ -54,8 +60,10 @@ enum ChromeColumnMetrics {
 ///
 ///   1. **search** — lowest, because it is the one a thumb reaches for most
 ///      and the only one that expands into a keyboard.
-///   2. **transport** — the player or the recorder. They never coexist (the
-///      audio session has one owner), so they share a rung.
+///   2. **transport** — the read-aloud player, the recorder, or the audio
+///      transport that plays a recording back. They never coexist (the audio
+///      session has one owner), so they share a rung; `transportHeight` says
+///      how tall the one that is there is.
 ///   3. **status** — passive, so it floats highest: nothing is lost if a
 ///      finger never reaches it, and everything below stays tappable.
 ///
@@ -64,7 +72,8 @@ enum ChromeColumnMetrics {
 func bottomColumnOffsets(
     hasSearch: Bool,
     hasTransport: Bool,
-    hasStatus: Bool
+    hasStatus: Bool,
+    transportHeight: CGFloat = ChromeColumnMetrics.transportHeight
 ) -> BottomColumnOffsets {
     var offset = ChromeColumnMetrics.inset
 
@@ -72,7 +81,10 @@ func bottomColumnOffsets(
     if hasSearch { offset += ChromeColumnMetrics.searchHeight + ChromeColumnMetrics.gap }
 
     let transport = offset
-    if hasTransport { offset += ChromeColumnMetrics.transportHeight + ChromeColumnMetrics.gap }
+    // The height is the occupant's own: the audio transport is taller than
+    // the player and the recorder, and the status line has to clear whichever
+    // of them is actually there.
+    if hasTransport { offset += transportHeight + ChromeColumnMetrics.gap }
 
     return BottomColumnOffsets(search: search, transport: transport, status: offset)
 }

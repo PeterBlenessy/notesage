@@ -217,6 +217,37 @@ check("speakable: not a pdf", libraryIsSpeakable(file("a.pdf")), false)
 check("speakable: not an image", libraryIsSpeakable(file("a.png")), false)
 check("speakable: not a folder", libraryIsSpeakable(dir("Notes")), false)
 
+// What can be PLAYED: a recording (a folder the listing found a manifest or
+// an `audio.*` in) and a lone audio file. The row's disc is the same control
+// as Listen, so the two rules must never both answer yes.
+var recordingFolder = dir("Recording 2026-11-28 10-00-00")
+recordingFolder.isRecording = true
+check("playable: a recording", libraryIsPlayable(recordingFolder), true)
+check("playable: not an ordinary folder", libraryIsPlayable(dir("Notes")), false)
+check("playable: an audio file", libraryIsPlayable(file("audio.m4a")), true)
+check("playable: case does not matter", libraryIsPlayable(file("Memo.WAV")), true)
+check("playable: not video — that is QuickLook's", libraryIsPlayable(file("clip.mp4")), false)
+check("playable: not a note", libraryIsPlayable(file("a.md")), false)
+check("playable: a recording is not also speakable", libraryIsSpeakable(recordingFolder), false)
+check("playable: an audio file is not also speakable", libraryIsSpeakable(file("audio.m4a")), false)
+
+// Which folders are recordings — the desktop's rule: a manifest, or an
+// `audio.*` file, whatever the folder is called.
+check("recording: a manifest makes one", libraryNamesMakeRecording(["recording.json"]), true)
+check("recording: so does the audio alone", libraryNamesMakeRecording(["audio.wav", "notes.md"]), true)
+check(
+    "recording: an evicted manifest still counts",
+    libraryNamesMakeRecording([".recording.json.icloud"]), true)
+check(
+    "recording: an evicted audio file still counts",
+    libraryNamesMakeRecording([".audio.m4a.icloud"]), true)
+check("recording: a folder of notes is not one", libraryNamesMakeRecording(["a.md", "b.md"]), false)
+check(
+    "recording: separate tracks alone are not the mix",
+    libraryNamesMakeRecording(["mic.m4a", "system.m4a"]), false)
+check("recording: audio.json is not audio", libraryNamesMakeRecording(["audio.json"]), false)
+check("recording: an empty folder is not one", libraryNamesMakeRecording([]), false)
+
 
 // How a folder screen refreshes after its view settings changed. Getting this
 // wrong is a CRASH, not a cosmetic slip: `reconfigureItems` keeps the existing

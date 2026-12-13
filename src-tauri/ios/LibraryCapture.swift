@@ -295,9 +295,11 @@ extension LibraryAccess {
     /// too, in which case this writes the metadata-only note rather than
     /// failing, so an X share always produces something.
     ///
-    /// `asHtml` picks the document format. It returns nil when extraction
-    /// declines, because an HTML document with no article in it is not worth
-    /// writing; the markdown path never returns nil for that reason.
+    /// `asHtml` picks the document format. Without an article it writes an X
+    /// Article's PREVIEW document, and returns nil for a plain post — which
+    /// has nothing long-form to stand in for, so the caller writes the
+    /// markdown note instead. The markdown path never returns nil for that
+    /// reason.
     static func writeXCapture(
         url: String, title: String?, tags: [String], html: String?, xJson: String?, asHtml: Bool,
         requireArticle: Bool = false
@@ -314,12 +316,25 @@ extension LibraryAccess {
         // rendering and getting the real article.
         //
         // Found and fixed on macOS first; iOS had the identical defect.
+        //
+        // The CRATE answers, with the metadata in hand. This used to ask the
+        // generic extractor (`notesage_capture_article_contents`), which has
+        // no idea what the post is supposed to say — so X's logged-out login
+        // wall, three headings over "Log in / Open in the app" links, counted
+        // as the article and the chain stopped there.
+        // `notesage_capture_x_has_article` also checks the extraction against
+        // the opening syndication reports for the Article.
         if requireArticle {
             guard let html else { return nil }
-            let hasArticle = html.withCString { htmlPtr in
-                callCapture({ u, t, sel, tg in
-                    notesage_capture_article_contents(u, t, sel, tg, htmlPtr)
-                }, url, title, nil, "") != nil
+            let hasArticle = url.withCString { u in
+                html.withCString { h -> Bool in
+                    guard let xJson else {
+                        return notesage_capture_x_has_article(u, h, nil) != 0
+                    }
+                    return xJson.withCString { j in
+                        notesage_capture_x_has_article(u, h, j) != 0
+                    }
+                }
             }
             guard hasArticle else { return nil }
         }

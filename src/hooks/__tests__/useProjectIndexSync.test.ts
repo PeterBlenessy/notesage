@@ -16,7 +16,7 @@ import { renderHook, act } from "@testing-library/react";
 import "@/test/tauri-mock";
 
 const { calls, indexInit } = vi.hoisted(() => ({
-  /** `open:<paths>` / `init:<path>` / `reset:<path>`, in call order. */
+  /** `open:<paths>` / `roots:<paths>` / `init:<path>` / `reset:<path>`, in call order. */
   calls: [] as string[],
   /** Replaced per test to hold `index_init` open or make it fail. */
   indexInit: { impl: (async () => undefined) as (projectPath?: string) => Promise<unknown> },
@@ -26,6 +26,9 @@ vi.mock("@/lib/tauri", () => ({
   tauriApi: {
     indexOpen: vi.fn(async (paths: string[]) => {
       calls.push(`open:${paths.join(",")}`);
+    }),
+    indexSetLibraryRoots: vi.fn(async (roots: string[]) => {
+      calls.push(`roots:${roots.join(",")}`);
     }),
     indexInit: vi.fn((projectPath?: string) => {
       calls.push(`init:${projectPath ?? "global"}`);
@@ -56,7 +59,11 @@ vi.mock("@/lib/logger", async (importOriginal) => {
 });
 
 import { useProjectIndexSync } from "../useProjectIndexSync";
-import { ensureProjectIndex, resetProjectIndexSyncForTests } from "@/lib/project-index-sync";
+import {
+  ensureProjectIndex,
+  resetProjectIndexSyncForTests,
+  runGlobalIndexPass,
+} from "@/lib/project-index-sync";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { tauriApi } from "@/lib/tauri";
@@ -90,6 +97,7 @@ beforeEach(() => {
   useSettingsStore.setState({
     notesRootPath: LIB,
     icloudNotesagePath: null,
+    homeDir: "/Users/w",
     startupReady: false,
     indexReady: false,
   });
@@ -294,5 +302,100 @@ describe("useProjectIndexSync", () => {
     for (const r of release.splice(0)) r();
     await settle();
     expect(initsFor(B)).toBe(1);
+  });
+
+  describe("the library root changes while the app is running", () => {
+    const CLOUD = "/Users/w/Library/Mobile Documents/iCloud~com~notesage~app/Documents";
+
+    it("reports nothing for the roots known at startup", async () => {
+      useSettingsStore.setState({ icloudNotesagePath: CLOUD });
+      await mountAfterStartup();
+
+      expect(calls).toEqual([]);
+    });
+
+    it("reports the new roots, opens the projects, then runs the global pass, when the library moves to iCloud", async () => {
+      await mountAfterStartup();
+
+      act(() => useSettingsStore.getState().setICloudNotesagePath(CLOUD));
+      await settle();
+
+      // Roots first: they decide what the pass walks. The projects' databases
+      // are open before it, so it leaves their folders alone.
+      expect(calls).toEqual([`roots:${CLOUD},${LIB}`, `open:${A}`, "init:global"]);
+    });
+
+    it("follows the library back out of iCloud, and a changed notes root", async () => {
+      useSettingsStore.setState({ icloudNotesagePath: CLOUD });
+      await mountAfterStartup();
+
+      act(() => useSettingsStore.getState().setICloudNotesagePath(null));
+      await settle();
+      expect(calls).toEqual([`roots:${LIB}`, `open:${A}`, "init:global"]);
+
+      calls.length = 0;
+      act(() => useSettingsStore.setState({ notesRootPath: "/Volumes/Work/Notes" }));
+      await settle();
+      expect(calls).toEqual(["roots:/Volumes/Work/Notes", `open:${A}`, "init:global"]);
+    });
+
+    it("does nothing when a setting changes but the roots do not", async () => {
+      await mountAfterStartup();
+
+      // The same folder, written differently.
+      act(() => useSettingsStore.setState({ notesRootPath: `${LIB}/` }));
+      await settle();
+
+      expect(calls).toEqual([]);
+    });
+
+    it("indexes the moved projects and the moved library in one go, never the Inbox as a project", async () => {
+      await mountAfterStartup();
+
+      act(() => {
+        useSettingsStore.getState().setICloudNotesagePath(CLOUD);
+        setProjects(`${CLOUD}/Alpha`, `${CLOUD}/Inbox`);
+      });
+      await settle();
+
+      expect(calls.filter((c) => c.startsWith("roots:"))).toEqual([`roots:${CLOUD},${LIB}`]);
+      expect(initsFor("global")).toBe(1);
+      expect(initsFor(`${CLOUD}/Alpha`)).toBe(1);
+      expect(initsFor(`${CLOUD}/Inbox`)).toBe(0);
+      // Every database is open before the global pass starts.
+      const firstGlobal = calls.indexOf("init:global");
+      expect(calls.slice(0, firstGlobal)).toContain(`open:${CLOUD}/Alpha`);
+      expect(calls.some((c) => c.startsWith("open:") && c.includes("/Inbox"))).toBe(false);
+    });
+
+    it("waits for a global pass that is still running instead of starting a second one beside it", async () => {
+      const release: Array<() => void> = [];
+      indexInit.impl = () => new Promise<void>((resolve) => { release.push(resolve); });
+      await mountAfterStartup();
+
+      // The startup pass is still walking the old root.
+      void runGlobalIndexPass();
+      act(() => useSettingsStore.getState().setICloudNotesagePath(CLOUD));
+      await settle();
+      expect(initsFor("global")).toBe(1);
+
+      release.shift()!();
+      await settle();
+      expect(initsFor("global")).toBe(2);
+      // The roots were in place before the second pass started.
+      expect(calls.indexOf(`roots:${CLOUD},${LIB}`)).toBeLessThan(calls.lastIndexOf("init:global"));
+      for (const r of release.splice(0)) r();
+      await settle();
+    });
+
+    it("does not run the pass when the roots could not be reported", async () => {
+      api.indexSetLibraryRoots.mockRejectedValueOnce(new Error("ipc down"));
+      await mountAfterStartup();
+
+      act(() => useSettingsStore.getState().setICloudNotesagePath(CLOUD));
+      await settle();
+
+      expect(initsFor("global")).toBe(0);
+    });
   });
 });

@@ -121,5 +121,36 @@ check(
 let empty = bottomColumnOffsets(hasSearch: false, hasTransport: false, hasStatus: false)
 check("an empty column is the inset", empty.search, inset)
 
+// --- The audio transport is taller, and the status must clear ITS height. ---
+//
+// Playing a recording back has a second row (the scrubber), so the island is
+// not the size of the player and the recorder. A status line stacked on the
+// shorter height would sit across the scrubber.
+
+let audioH = ChromeColumnMetrics.audioTransportHeight
+check("the audio transport is the taller one", audioH > transportH, true)
+
+let audioAll = bottomColumnOffsets(
+    hasSearch: true, hasTransport: true, hasStatus: true, transportHeight: audioH)
+check("audio — search still lowest", audioAll.search, inset)
+check("audio — the transport sits where any transport does", audioAll.transport, all.transport)
+check(
+    "audio — the status clears the taller island",
+    audioAll.status,
+    inset + searchH + gap + audioH + gap
+)
+check(
+    "audio — which is a real gap above it, not an overlap",
+    audioAll.status - audioAll.transport >= audioH,
+    true
+)
+check(
+    "a height with no transport changes nothing",
+    bottomColumnOffsets(
+        hasSearch: true, hasTransport: false, hasStatus: true, transportHeight: audioH
+    ).status,
+    searchAndStatus.status
+)
+
 print(failures == 0 ? "\nall good" : "\n\(failures) failed")
 exit(failures == 0 ? 0 : 1)

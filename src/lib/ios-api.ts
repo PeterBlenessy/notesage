@@ -256,6 +256,9 @@ export function iosSetChrome(spec: {
    *  is the one place the slots are written down; a missing one is how a
    *  fifth occupant gets added without anybody arbitrating it. */
   bottomRecorder?: IosChromeRecorder;
+  /** Playing a recording back. Shares the transport rung with the two above;
+   *  the recorder wins it, then this, then read-aloud. */
+  bottomAudio?: IosChromeAudio;
   /** Passive status, highest in the bottom-centre column. */
   bottomStatus?: IosChromeStatus;
   search?: IosChromeSearch;
@@ -889,6 +892,128 @@ export interface IosChromeRecorder {
   level: number;
   interrupted: boolean;
   interruptedLabel?: string;
+}
+
+// --- Playing a recording back (recordings PRD, phase 3) ----------------------
+
+/** `loading` and `downloading` are both "not audible yet"; the second means
+ *  the file is coming down from iCloud and may take a while. */
+export type IosAudioStatus = "idle" | "loading" | "downloading" | "ready";
+
+/** What every audio event carries: the whole picture, not a delta, so a
+ *  listener that missed one (the web layer sleeps with the screen locked)
+ *  is correct again after the next. */
+export interface IosAudioSnapshot {
+  /** The audio FILE being played, relative to the library root. */
+  relPath: string;
+  positionSecs: number;
+  /** 0 until the file has been opened. */
+  durationSecs: number;
+  rate: number;
+  playing: boolean;
+}
+
+export type IosAudioEvent =
+  | ({ event: "loading" | "downloading" | "playing" | "paused" | "tick" } & IosAudioSnapshot)
+  /** `ended`: played to the end. `stopped`: the user. `yielded`: the app gave
+   *  the audio session to read-aloud or to a recording. `replaced`: another
+   *  file was started. Only `ended` forgets the position. */
+  | ({ event: "finished"; reason?: "ended" | "stopped" | "yielded" | "replaced" } & IosAudioSnapshot)
+  /** `recording-in-progress`, `not-found`, `download-failed`, `unplayable`,
+   *  or a library error in the native side's words. */
+  | ({ event: "error"; message: string } & IosAudioSnapshot);
+
+export interface IosAudioState extends IosAudioSnapshot {
+  status: IosAudioStatus;
+}
+
+/**
+ * Play an audio file from the library, resuming at `startSecs`.
+ *
+ * Resolves when the load is ACCEPTED, not when there is sound: a file that is
+ * still an iCloud placeholder is downloaded first, and `downloading`,
+ * `playing` and `error` arrive as events. Rejects with
+ * `recording-in-progress` while a recording runs.
+ */
+export function iosAudioPlay(options: {
+  relPath: string;
+  /** The lock screen's words. */
+  title?: string;
+  subtitle?: string;
+  startSecs?: number;
+  rate?: number;
+}): Promise<void> {
+  return invoke("ios_audio_play", {
+    relPath: options.relPath,
+    title: options.title ?? null,
+    subtitle: options.subtitle ?? null,
+    startSecs: options.startSecs ?? 0,
+    rate: options.rate ?? 1,
+  });
+}
+
+export function iosAudioPause(): Promise<void> {
+  return invoke("ios_audio_pause");
+}
+
+export function iosAudioResume(): Promise<void> {
+  return invoke("ios_audio_resume");
+}
+
+export function iosAudioStop(): Promise<void> {
+  return invoke("ios_audio_stop");
+}
+
+/** Absolute position in seconds; clamped natively. */
+export function iosAudioSeek(position: number): Promise<void> {
+  return invoke("ios_audio_seek", { position });
+}
+
+/** Move by `delta` seconds from where the player is now; negative goes back. */
+export function iosAudioSkip(delta: number): Promise<void> {
+  return invoke("ios_audio_skip", { delta });
+}
+
+/** Playback speed as a plain multiplier. */
+export function iosAudioSetRate(rate: number): Promise<void> {
+  return invoke("ios_audio_set_rate", { rate });
+}
+
+export function iosAudioState(): Promise<IosAudioState> {
+  return invoke<IosAudioState>("ios_audio_state");
+}
+
+/** Subscribe to the native audio player (`notesage:audio` window events). */
+export function onIosAudioEvent(handler: (event: IosAudioEvent) => void): () => void {
+  const listener = (event: Event) => {
+    const detail = (event as CustomEvent).detail as IosAudioEvent | undefined;
+    if (detail?.event) handler(detail);
+  };
+  window.addEventListener("notesage:audio", listener);
+  return () => window.removeEventListener("notesage:audio", listener);
+}
+
+/**
+ * The audio transport (`bottomAudio`): a recording being played back.
+ *
+ * No position on purpose. The native island reads the player's clock itself,
+ * several times a second; `elapsedSecs` / `durationSecs` are only what it
+ * shows before that clock has a file to read.
+ */
+export interface IosChromeAudio {
+  playing: boolean;
+  /** Fetching or opening the file; nothing can be played yet. */
+  loading?: boolean;
+  /** Localised line shown in the scrubber's place while `loading`. */
+  status?: string;
+  /** Pre-formatted "1.5×". */
+  rate: string;
+  elapsedSecs?: number;
+  durationSecs?: number;
+  /** VoiceOver's words, by control: `play`, `pause`, `back`, `forward`,
+   *  `speed`, `close`, `position`, `positionValue` (a template with
+   *  `{elapsed}` and `{total}`), `route`. */
+  labels?: Record<string, string>;
 }
 
 // --- Notifications: badge, banners, background refresh ---------------------

@@ -1,7 +1,8 @@
+import { useEffect, useState } from "react";
 import { Mic } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
-import { recoverRecording } from "@/lib/recording-controller";
+import { offerRecoveryNatively, recoverRecording } from "@/lib/recording-controller";
 import { useMobileStore } from "@/stores/mobile-store";
 
 /**
@@ -9,10 +10,33 @@ import { useMobileStore } from "@/stores/mobile-store";
  * launch: keep (finalise into the library) or discard. Never decided for the
  * user — a recoverable meeting silently dropped, or a broken one silently
  * filed, would both be worse than a question.
+ *
+ * The question is asked NATIVELY where it can be, and this sheet is the
+ * fallback for builds with no native layer (desktop dev, tests). It used to
+ * be the only form, and at launch it was drawn by a web view that sits
+ * behind Home's native screen: present, and invisible. See
+ * `offerRecoveryNatively`.
  */
 export function RecoverRecordingSheet() {
   const orphan = useMobileStore((s) => s.recording.orphan);
-  if (!orphan) return null;
+  const dir = orphan?.dir ?? null;
+  // Which orphan the native layer declined to ask about — keyed by folder so
+  // a second orphan is offered natively again rather than inheriting the
+  // first one's answer.
+  const [fallbackFor, setFallbackFor] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!dir) return;
+    let cancelled = false;
+    void offerRecoveryNatively().then((asked) => {
+      if (!cancelled && !asked) setFallbackFor(dir);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [dir]);
+
+  if (!orphan || fallbackFor !== orphan.dir) return null;
   return (
     <div className="fixed inset-0 z-40 flex items-end justify-center bg-background/60 p-4 backdrop-blur-sm" role="dialog" aria-label={t("recording.recoverTitle")}>
       <div className="w-full max-w-sm rounded-2xl border border-border bg-popover p-5 shadow-lg">

@@ -91,6 +91,10 @@ protocol LibraryFolderHost: AnyObject {
     /// Start, pause or resume reading a document aloud (#833). The host asks
     /// the web controller rather than playing anything itself.
     func toggleListen(for rel: String)
+    /// Start, pause or resume PLAYING a recording or an audio file. Asked of
+    /// the web controller for the same reason as `toggleListen`: it knows
+    /// which audio file a recording's folder means and where it was left.
+    func togglePlayback(for rel: String)
     /// What read-aloud is doing right now.
     func speechState() -> LibrarySpeechState
     /// Ask to be told when that changes.
@@ -431,18 +435,24 @@ final class LibraryFolderScreen: UIViewController, LibrarySpeechObserver {
         let rel = relPath
         loadGeneration += 1
         let generation = loadGeneration
+        // Read here, on the main thread: the closure below runs off it.
+        let folderCap = Self.searchWarmCap
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let listed = (try? LibraryAccess.listDirectory(rel)) ?? []
             // Hidden entries are excluded outright — internal machinery and
             // comment sidecars must not be one tap away in the browser.
-            let visible =
-                listed
-                .filter { !$0.hidden && !$0.name.hasPrefix(".") }
-                .map {
-                    LibraryEntry(
-                        name: $0.name, path: $0.path, isDirectory: $0.is_directory,
-                        modified: $0.modified, childCount: $0.child_count)
-                }
+            let shown = listed.filter { !$0.hidden && !$0.name.hasPrefix(".") }
+            // Which folders are recordings — decided here, on the listing
+            // queue, so a row can offer Play without a read during cell
+            // configuration. Bounded like the other warm passes.
+            let folders = shown.filter { $0.is_directory }.prefix(folderCap).map { $0.path }
+            let recordings = LibraryAccess.recordingBundles(among: folders)
+            let visible = shown.map {
+                LibraryEntry(
+                    name: $0.name, path: $0.path, isDirectory: $0.is_directory,
+                    modified: $0.modified, childCount: $0.child_count,
+                    isRecording: recordings.contains($0.path))
+            }
             DispatchQueue.main.async {
                 guard let self, generation == self.loadGeneration else { return }
                 self.refreshControl.endRefreshing()
@@ -765,7 +775,11 @@ final class LibraryFolderScreen: UIViewController, LibrarySpeechObserver {
     private func listenLabel(for entry: LibraryEntry) -> String {
         guard let host else { return "" }
         if host.speechState().recording { return host.localized("recording.inProgress") }
-        guard host.speechState().relPath == entry.path else { return host.localized("action.listen") }
+        guard host.speechState().relPath == entry.path else {
+            // A recording is PLAYED, not listened to in the read-aloud sense,
+            // and a screen reader has nothing but this word to tell them apart.
+            return host.localized(libraryIsPlayable(entry) ? "audio.play" : "action.listen")
+        }
         return host.localized(
             host.speechState().playing ? "reader.listenPause" : "reader.listenResume")
     }
@@ -783,7 +797,13 @@ final class LibraryFolderScreen: UIViewController, LibrarySpeechObserver {
         let path =
             (view as? LibraryListCell)?.listenPath ?? (view as? LibraryGridCell)?.listenPath
         guard let path else { return }
-        host?.toggleListen(for: path)
+        // The same disc starts two different things. Decided from the entry
+        // the path names NOW, not from anything the cell remembers.
+        if let entry = byPath[path], libraryIsPlayable(entry) {
+            host?.togglePlayback(for: path)
+        } else {
+            host?.toggleListen(for: path)
+        }
     }
 
     /// Redraw only the rows whose control actually changed — the one that was

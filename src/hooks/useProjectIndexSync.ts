@@ -2,7 +2,8 @@ import { useEffect, useRef } from "react";
 import { tauriApi } from "@/lib/tauri";
 import { log } from "@/lib/logger";
 import { isReservedLibraryFolder } from "@/lib/library-reserved-folders";
-import { ensureProjectIndex, forgetProjectIndex } from "@/lib/project-index-sync";
+import { libraryIndexRoots } from "@/lib/library-index-roots";
+import { ensureProjectIndex, forgetProjectIndex, runGlobalIndexPass } from "@/lib/project-index-sync";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 
@@ -34,6 +35,38 @@ async function indexAddedProjects(paths: string[]): Promise<void> {
 }
 
 /**
+ * The library moved (to or from iCloud, or the notes root was changed): tell
+ * the backend where it is now and run the global pass again.
+ *
+ * That pass indexes the Inbox, the recordings and the loose notes at the new
+ * root, and prunes the rows of the old one, whose files are no longer there.
+ * The projects' databases are opened first: the global pass leaves the
+ * folders of registered projects to their own passes, and a project that
+ * moved with the library has a path the backend may not have seen yet.
+ *
+ * The backend announces the finished pass with `index-ready`, like any other.
+ */
+async function followLibraryRoots(roots: string[]): Promise<void> {
+  try {
+    await tauriApi.indexSetLibraryRoots(roots);
+  } catch (error) {
+    // The pass would walk the old roots again and find nothing new.
+    log.warn("index", "Could not tell the index where the library moved to", error);
+    return;
+  }
+  const projects = useWorkspaceStore
+    .getState()
+    .projects.map((p) => p.path)
+    .filter((path) => !isReservedFolder(path));
+  try {
+    await tauriApi.indexOpen(projects);
+  } catch (error) {
+    log.warn("index", "Could not open the index databases after the library moved", error);
+  }
+  await runGlobalIndexPass();
+}
+
+/**
  * Index a project that joins the workspace while the app is running.
  *
  * The document index used to be built at startup only, so a project that was
@@ -47,6 +80,11 @@ async function indexAddedProjects(paths: string[]): Promise<void> {
  * `ensureProjectIndex`, so neither can double the other. A renamed or moved
  * project is a new path here and is indexed as one.
  *
+ * The same goes for the library itself: the root(s) known when startup
+ * finishes were reported by the startup pass, and a root that changes after
+ * that (the library is moved to or from iCloud, the notes root is changed) is
+ * reported, and indexed, here. See `followLibraryRoots`.
+ *
  * Must be mounted in App.tsx.
  */
 export function useProjectIndexSync() {
@@ -58,6 +96,26 @@ export function useProjectIndexSync() {
   );
   /** The project paths seen last; null until startup has finished. */
   const known = useRef<Set<string> | null>(null);
+  // Joined for the same reason; the roots are derived from three settings.
+  const libraryRootsKey = useSettingsStore((s) => libraryIndexRoots(s).join(KEY_SEPARATOR));
+  /** The library roots reported last; null until startup has finished. */
+  const knownRoots = useRef<string | null>(null);
+
+  // Declared before the projects' effect, so that when the library and its
+  // projects move in the same update, the roots are on their way to the
+  // backend before the moved projects' passes are started.
+  useEffect(() => {
+    if (!startupReady) return;
+    const previous = knownRoots.current;
+    knownRoots.current = libraryRootsKey;
+    // First look: the startup pass reported these and is indexing them.
+    if (previous === null || previous === libraryRootsKey) return;
+
+    const roots = libraryRootsKey === "" ? [] : libraryRootsKey.split(KEY_SEPARATOR);
+    void followLibraryRoots(roots).catch((error) => {
+      log.error("index", "Indexing the moved library failed", error);
+    });
+  }, [startupReady, libraryRootsKey]);
 
   useEffect(() => {
     // Until reloadTrees() has validated the paths, nothing is settled.

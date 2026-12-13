@@ -14,7 +14,11 @@ import { ArticleRow } from "./ArticleRow";
 import { GalleryView } from "./GalleryView";
 import { NotificationPrePrompt } from "./NotificationPrePrompt";
 import { RecordingBar } from "./RecordingBar";
-import { formatElapsed, pauseRecording, resumeRecording, startRecording, stopRecording } from "@/lib/recording-controller";
+import { AudioPlayerBar } from "./AudioPlayerBar";
+import { useAudioChrome } from "./useAudioChrome";
+import { stopAudio, toggleAudio } from "@/lib/audio-controller";
+import { isPlayableAudioName } from "@/lib/recording-bundle";
+import { LIBRARY_CHANGED_EVENT, formatElapsed, pauseRecording, resumeRecording, startRecording, stopRecording } from "@/lib/recording-controller";
 import { BrowserSkeleton, BrowserError } from "./BrowserStates";
 import { defaultHomeFolders } from "@/lib/home-file";
 import { RECORDINGS_FOLDER_NAME } from "@/lib/notes-root";
@@ -107,6 +111,8 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
   // Recording (recordings PRD): the island follows the store; the folder
   // `Recordings/` makes "+" record.
   const recordingStatus = useMobileStore((s) => s.recording.status);
+  // The transport for a recording being played back, and what its buttons do.
+  const audioChrome = useAudioChrome();
   const recordingElapsed = useMobileStore((s) => s.recording.elapsedSecs);
   const recordingLevel = useMobileStore((s) => s.recording.level);
   const recordingInterrupted = useMobileStore((s) => s.recording.interrupted);
@@ -250,6 +256,19 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
     const onSwept = () => void load(true);
     window.addEventListener(INLINE_SWEEP_EVENT, onSwept);
     return () => window.removeEventListener(INLINE_SWEEP_EVENT, onSwept);
+  }, [load]);
+
+  // A recording was finalised into the library. Every OTHER mutation reloads
+  // because the action that made it calls `load(true)` itself; a recording is
+  // stopped from an island that has no listing to reload, and is written by
+  // the native side — so this was the one new item that did not appear until
+  // the folder was left and re-entered (v0.66.0, device). Reloads whichever
+  // folder is showing, not only `Recordings/`: Home's card counts what is in
+  // it, and the root listing is where that count comes from.
+  useEffect(() => {
+    const onChanged = () => void load(true);
+    window.addEventListener(LIBRARY_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(LIBRARY_CHANGED_EVENT, onChanged);
   }, [load]);
 
   // Web pull-to-refresh (#650). The native pull gesture hung off the WEBVIEW's
@@ -458,6 +477,14 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
       return;
     }
     const kind = classifyFile(entry.name);
+    if (isPlayableAudioName(entry.name)) {
+      // Audio plays in the app's own player — lock-screen controls, a
+      // remembered position, the transcript beside it — rather than in a
+      // QuickLook modal that has none of them. The list stays; the transport
+      // appears over it.
+      toggleAudio(entry);
+      return;
+    }
     if (kind === "media" || kind === "doc") {
       // Native QuickLook: video/audio playback and DOCX/PPTX/EPUB rendering
       // the web reader doesn't do. Presented OVER the browser — no
@@ -522,6 +549,10 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
       // writing its position back; stop it before forgetting.
       const playing = useMobileStore.getState().speech?.relPath;
       if (playing && (playing === relPath || playing.startsWith(`${relPath}/`))) stopSpeech();
+      // Likewise a recording being played from under it: the native player
+      // would be reading a file that is gone.
+      const audio = useMobileStore.getState().audio?.relPath;
+      if (audio && (audio === relPath || audio.startsWith(`${relPath}/`))) stopAudio();
       void forgetPath(relPath);
     },
     isOnHome: (relPath) => homeSet.has(relPath),
@@ -882,6 +913,9 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
               interrupted: recordingInterrupted,
               interruptedLabel: t("recording.interrupted"),
             },
+      // A recording being played back: started from a row here, so this is
+      // where its transport has to be. Declared by the Reader too.
+      bottomAudio: audioChrome.spec,
       search: {
         placeholder: t("library.searchFolder"),
         status:
@@ -922,6 +956,7 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
       "create-recording": () => void startRecording(),
       "rec-toggle": () => (recordingStatus === "recording" ? pauseRecording() : resumeRecording()),
       "rec-stop": () => void stopRecording(),
+      ...audioChrome.actions,
       "search-query": (value?: string) => setQuery(value ?? ""),
       "search-close": () => setQuery(""),
       ...Object.fromEntries(
@@ -1267,6 +1302,9 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
       {/* Button islands (iOS 26 / Notes layout): nav top-left, actions
           top-right, passive status bottom-center. */}
       {!nativeChrome && <RecordingBar onStop={() => void stopRecording()} />}
+      {/* Not while recording: the recorder has the transport's slot, as it
+          does natively, and nothing is playing then anyway. */}
+      {!nativeChrome && recordingStatus === "idle" && <AudioPlayerBar />}
       {!nativeChrome && (
         <Island corner="top-right">
           <ChromeButton
