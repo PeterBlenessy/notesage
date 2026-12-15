@@ -210,7 +210,7 @@ fi
 
 # ALWAYS re-run the integration, not only on first generation.
 #
-# `integrate-share-extension.py` owns the extension's source list, and the
+# `integrate-share-extension.mjs` owns the extension's source list, and the
 # generated project is a cache of whatever that list said when it last ran. Gate
 # this behind "only when gen/apple is missing" and a Swift file added afterwards
 # is simply never compiled: on 2026-08-20 `PageRenderer.swift` had been in the
@@ -223,7 +223,7 @@ fi
 # cost of running it every time is a few seconds against a build measured in
 # minutes. Only gitignored files under `gen/` are touched.
 echo "==> Syncing the Xcode project with the extension source list"
-python3 src-tauri/ios/integrate-share-extension.py
+node src-tauri/ios/integrate-share-extension.mjs
 
 # Keep the Share Extension's marketing version on the app's.
 #

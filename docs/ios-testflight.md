@@ -44,7 +44,7 @@ Do this twice — once for the app, once for the Share Extension.
    Continue → *App* → Continue.
 2. Description: `Notesage` (then `Notesage Share`). Bundle ID: **Explicit**,
    `com.notesage.app` (then **`com.notesage.app.ShareExtension`** — the exact
-   string in `project.yml` and `integrate-share-extension.py`; NOT
+   string in `project.yml` and `integrate-share-extension.mjs`; NOT
    `com.notesage.app.share`).
 
    Both App IDs may ALREADY EXIST, auto-registered by Xcode during dev builds.
@@ -158,13 +158,13 @@ screenshots, description, support URL or privacy-policy URL required.
 ## Build side (in-repo, done)
 
 - **Export compliance baked in**: `ITSAppUsesNonExemptEncryption: false` on
-  BOTH targets (`integrate-share-extension.py` → `project.yml`). Notesage
+  BOTH targets (`integrate-share-extension.mjs` → `project.yml`). Notesage
   uses only standard HTTPS/TLS, which is exempt; declaring it stops App Store
   Connect asking on every upload and prevents builds parking in "Missing
   Compliance".
 - **Icon alpha stripped**: `tauri icon` emits RGBA icons whose alpha is fully
   opaque, and App Store Connect rejects an app icon that merely *has* an
-  alpha channel. `strip_icon_alpha()` in the integrator flattens them onto
+  alpha channel. `stripIconAlpha()` in the integrator flattens them onto
   white (pixels unchanged) and re-runs on every integration, so a later icon
   regeneration cannot reintroduce the rejection.
 - **Privacy label answer**: **Data Not Collected** — backed by the verified
@@ -331,7 +331,7 @@ account is plainly listed, which is what blocked the first export.
 
 ### Two things that failed validation the first time
 
-Both are fixed permanently in `integrate-share-extension.py`, so they cannot
+Both are fixed permanently in `integrate-share-extension.mjs`, so they cannot
 come back when `tauri ios init` regenerates the project.
 
 - **ITMS-90171, "libapp.a is not permitted"** — Tauri's generated

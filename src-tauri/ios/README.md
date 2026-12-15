@@ -8,7 +8,7 @@ Notesage mobile reader + share capture. PRD:
 > **Status: integrated and device-validated.** The generated iOS project
 > (`src-tauri/gen/apple/`, gitignored) is produced by `tauri ios init` on a
 > Mac; the library bridge wires automatically via the plugin crate, and the
-> Share Extension wires via `integrate-share-extension.py` (below). Nothing
+> Share Extension wires via `integrate-share-extension.mjs` (below). Nothing
 > here needs hand-editing in Xcode. On non-Mac platforms the Rust command
 > layer still compiles everywhere and the iOS commands return a clear
 > platform error.
@@ -52,7 +52,7 @@ is xcodegen-driven — so the extension is wired declaratively instead of by
 hand:
 
 ```bash
-python3 src-tauri/ios/integrate-share-extension.py   # after `tauri ios init`; idempotent
+node src-tauri/ios/integrate-share-extension.mjs   # after `tauri ios init`; idempotent
 ```
 
 The script adds a `NotesageShare` app-extension target to

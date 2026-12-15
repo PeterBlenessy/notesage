@@ -20,7 +20,7 @@
 //
 // Compiled into BOTH targets: the app via this plugin crate's Swift package
 // (wired by `tauri ios init`), and the Share Extension as a direct source
-// (wired by `src-tauri/ios/integrate-share-extension.py`).
+// (wired by `src-tauri/ios/integrate-share-extension.mjs`).
 // PRDs: docs/prds/2026-06-28-ios-mobile-app.md (tasks #3, #4, #8),
 // docs/prds/2026-09-05-icloud-container-library.md (tasks #3, #4).
 
@@ -64,7 +64,7 @@ enum LibraryAccess {
     /// Set to the real App Group id (must match the entitlement on both targets).
     static let APP_GROUP_ID = "group.com.notesage.app"
     /// The app's own iCloud container (must match the iCloud entitlement on
-    /// both targets and `ICLOUD_CONTAINER` in integrate-share-extension.py).
+    /// both targets and `ICLOUD_CONTAINER` in integrate-share-extension.mjs).
     static let CONTAINER_ID = "iCloud.com.notesage.app"
     private static let bookmarkKey = "notesage.library.bookmark"
     private static let modeKey = "notesage.library.mode"

@@ -16,11 +16,12 @@
 import { describe, it, expect } from "vitest";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { SHARE_TARGET } from "../../../src-tauri/ios/integrate-share-extension.mjs";
 
 const ROOT = resolve(__dirname, "../../..");
 const APP = join(ROOT, "src-tauri/ios/privacy/app/PrivacyInfo.xcprivacy");
 const SHARE = join(ROOT, "src-tauri/ios/privacy/share/PrivacyInfo.xcprivacy");
-const INTEGRATE = join(ROOT, "src-tauri/ios/integrate-share-extension.py");
+const INTEGRATE = join(ROOT, "src-tauri/ios/integrate-share-extension.mjs");
 
 /** Category → reason codes, straight out of the plist XML. */
 function declared(path: string): Record<string, string[]> {
@@ -37,9 +38,10 @@ function declared(path: string): Record<string, string[]> {
 
 /** Every Swift file the extension target compiles, per the integration script. */
 function shareSources(): string[] {
-  const py = readFileSync(INTEGRATE, "utf8");
-  const target = py.slice(py.indexOf("SHARE_TARGET = {"), py.indexOf("# NO \"info\" key"));
-  return [...target.matchAll(/"path": "\.\.\/\.\.\/([^"]+\.swift)"/g)].map((m) => m[1]);
+  return SHARE_TARGET.sources
+    .map((source) => source.path)
+    .filter((path) => path.endsWith(".swift"))
+    .map((path) => path.replace(/^\.\.\/\.\.\//, ""));
 }
 
 function swiftText(paths: string[]): string {
@@ -86,9 +88,9 @@ describe("iOS privacy manifests", () => {
   it("are copied into both targets by the integration script", () => {
     // `tauri ios init` regenerates project.yml, so anything not re-applied by
     // this script is silently dropped on the next CI run.
-    const py = readFileSync(INTEGRATE, "utf8");
-    expect(py).toContain("ios/privacy/share/PrivacyInfo.xcprivacy");
-    expect(py).toContain("ios/privacy/app/PrivacyInfo.xcprivacy");
+    const script = readFileSync(INTEGRATE, "utf8");
+    expect(script).toContain("ios/privacy/share/PrivacyInfo.xcprivacy");
+    expect(script).toContain("ios/privacy/app/PrivacyInfo.xcprivacy");
   });
 
   it("declare no tracking and no collection, matching the App Privacy answers", () => {

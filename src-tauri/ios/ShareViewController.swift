@@ -25,7 +25,7 @@
 //    fails outright.
 //
 // Reuses the shared grant (App Group bookmark) and the Rust
-// `notesage-capture` C ABI. Wired by integrate-share-extension.py.
+// `notesage-capture` C ABI. Wired by integrate-share-extension.mjs.
 
 import LinkPresentation
 import UIKit

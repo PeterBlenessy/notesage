@@ -6,7 +6,7 @@
   continuous image — the storyboard hands off to the cover with no visible
   change — and the cover then dissolves the icon into the loaded UI.
 
-  Canonical source: this file. `integrate-share-extension.py` copies it (and
+  Canonical source: this file. `integrate-share-extension.mjs` copies it (and
   the LaunchLogo imageset) into `gen/apple/`, so re-running `tauri ios init`
   cannot silently drop the logo.
 -->

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Share Extension entitlements (reference). `integrate-share-extension.py`
+  Share Extension entitlements (reference). `integrate-share-extension.mjs`
   writes the same keys into the generated project; this file is what that
   output must mirror.
 

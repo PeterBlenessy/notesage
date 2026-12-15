@@ -2,7 +2,7 @@
 <!--
   The Share Extension's Info.plist — the REAL one, for both platforms.
 
-  iOS: `integrate-share-extension.py` copies this to
+  iOS: `integrate-share-extension.mjs` copies this to
   `gen/apple/NotesageShare/Info.plist` and points INFOPLIST_FILE at that copy.
   macOS: `scripts/build-macos-share-extension.sh` copies it into the appex.
 
