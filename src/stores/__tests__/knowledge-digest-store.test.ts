@@ -1,0 +1,241 @@
+// @vitest-environment jsdom
+import "@/test/tauri-mock";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setMockInvokeHandler } from "@/test/tauri-mock";
+import type { Connection } from "@/lib/ai/connections";
+import type { KnowledgeCandidate } from "@/lib/knowledge/types";
+
+type Options = { workDir: string; model?: string };
+const completeOnce = vi.fn<(prompt: string, connection: Connection, options: Options) => Promise<string>>();
+vi.mock("@/lib/knowledge/complete", async (original) => ({
+  ...(await original<typeof import("@/lib/knowledge/complete")>()),
+  completeOnce: (prompt: string, connection: Connection, options: Options) =>
+    completeOnce(prompt, connection, options),
+}));
+
+import {
+  DEFAULT_DAILY_LIMIT,
+  localDay,
+  MAX_DAILY_LIMIT,
+  NOT_READY_RETRY_MS,
+  resetKnowledgeDigestForTests,
+  useKnowledgeDigestStore,
+} from "@/stores/knowledge-digest-store";
+import { useFlagStore } from "@/stores/flag-store";
+import { useInboxStore } from "@/stores/inbox-store";
+import { useRoutingStore } from "@/stores/routing-store";
+
+const DIR = "/lib/Inbox";
+const TEXT = "The panel array produced 4.2 kWh on a cloudy day in March. ".repeat(12);
+const QUOTE = "The panel array produced 4.2 kWh on a cloudy day in March.";
+const ANSWER = JSON.stringify({
+  summary: "A solar array's output.",
+  topics: [{ name: "Solar power", kind: "concept" }],
+  claims: [{ text: "The array made 4.2 kWh on a cloudy day.", quote: QUOTE, topics: ["Solar power"] }],
+});
+
+const connection = {
+  id: "c1", provider: "openai", authMethod: "api_key", label: "OpenAI",
+  credentials: { type: "api_key" }, config: { model: "gpt-x" },
+} as unknown as Connection;
+
+function candidate(n: number): KnowledgeCandidate {
+  return { path: `${DIR}/doc-${n}.html`, title: `Doc ${n}`, kind: "html", id: `hash-${n}`, size: 1000, modifiedMs: n };
+}
+
+/** A tiny stand-in for the backend: a queue that shrinks as digests are saved. */
+function backend(count: number) {
+  const waiting = Array.from({ length: count }, (_, i) => candidate(i + 1));
+  const saved: string[] = [];
+  setMockInvokeHandler("knowledge_candidates", (args) => waiting.slice(0, Number(args?.limit)));
+  setMockInvokeHandler("knowledge_topic_names", () => []);
+  setMockInvokeHandler("knowledge_source_text", (args) => {
+    const found = waiting.find((c) => c.path === args?.path) ?? candidate(0);
+    return { id: found.id, path: found.path, title: found.title, url: null, kind: "html", text: TEXT, truncated: false };
+  });
+  setMockInvokeHandler("knowledge_save_digest", (args) => {
+    saved.push(String(args?.id));
+    const at = waiting.findIndex((c) => c.id === args?.id);
+    if (at !== -1) waiting.splice(at, 1);
+    return { id: String(args?.id), kept: 1, dropped: 0 };
+  });
+  setMockInvokeHandler("knowledge_mark_skipped", (args) => {
+    const at = waiting.findIndex((c) => c.id === args?.id);
+    if (at !== -1) waiting.splice(at, 1);
+    return undefined;
+  });
+  return { waiting, saved };
+}
+
+function route(to: Connection | null, model?: string) {
+  useRoutingStore.setState({
+    getConnectionForUseCase: () => to,
+    getModelForUseCase: () => model,
+  } as unknown as Partial<ReturnType<typeof useRoutingStore.getState>>);
+}
+
+describe("knowledge-digest-store", () => {
+  beforeEach(() => {
+    resetKnowledgeDigestForTests();
+    completeOnce.mockReset();
+    completeOnce.mockResolvedValue(ANSWER);
+    useKnowledgeDigestStore.setState({
+      autoProcess: true, dailyLimit: DEFAULT_DAILY_LIMIT, usage: { day: localDay(), count: 0 },
+      status: "idle", current: null, pending: 0, savedThisSession: 0, lastError: null, retryAt: 0,
+    });
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    useInboxStore.setState({ dir: DIR });
+    route(connection);
+  });
+
+  it("does nothing — not one command — while the Labs flag is off", async () => {
+    useFlagStore.setState({ enabled: [] });
+    // No handlers registered: any command would throw and fail the run.
+    await useKnowledgeDigestStore.getState().run();
+    await useKnowledgeDigestStore.getState().run({ manual: true });
+    expect(completeOnce).not.toHaveBeenCalled();
+    expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+  });
+
+  it("reads everything waiting, counts each document against today, and ends idle", async () => {
+    const { saved } = backend(3);
+    await useKnowledgeDigestStore.getState().run();
+
+    expect(saved).toEqual(["hash-1", "hash-2", "hash-3"]);
+    const state = useKnowledgeDigestStore.getState();
+    expect(state.status).toBe("idle");
+    expect(state.usedToday()).toBe(3);
+    expect(state.savedThisSession).toBe(3);
+    expect(state.pending).toBe(0);
+    expect(state.current).toBeNull();
+    // The agent is scoped to the Inbox folder and nothing wider.
+    expect(completeOnce.mock.calls[0][2]).toEqual({ workDir: DIR, model: undefined });
+  });
+
+  it("uses the model chosen for the use case in Settings, and records it on the digest", async () => {
+    backend(1);
+    const labels: unknown[] = [];
+    setMockInvokeHandler("knowledge_save_digest", (args) => {
+      labels.push((args?.digest as { model?: string }).model);
+      return { id: "hash-1", kept: 1, dropped: 0 };
+    });
+    route(connection, "gpt-small");
+    await useKnowledgeDigestStore.getState().run();
+    expect(completeOnce.mock.calls[0][2].model).toBe("gpt-small");
+    expect(labels[0]).toBe("OpenAI / gpt-small");
+  });
+
+  it("stops at the daily limit and says so, leaving the rest for tomorrow", async () => {
+    const { saved, waiting } = backend(5);
+    useKnowledgeDigestStore.setState({ dailyLimit: 2 });
+    await useKnowledgeDigestStore.getState().run();
+
+    expect(saved).toHaveLength(2);
+    expect(waiting).toHaveLength(3);
+    expect(useKnowledgeDigestStore.getState().status).toBe("limit");
+    expect(useKnowledgeDigestStore.getState().pending).toBe(3);
+
+    // "Read now" does not get around the allowance either.
+    await useKnowledgeDigestStore.getState().run({ manual: true });
+    expect(saved).toHaveLength(2);
+  });
+
+  it("starts a new allowance on a new day", () => {
+    useKnowledgeDigestStore.setState({ usage: { day: "2001-01-01", count: 30 } });
+    expect(useKnowledgeDigestStore.getState().usedToday()).toBe(0);
+  });
+
+  it("does not run on its own when automatic reading is off, but does when asked", async () => {
+    const { saved } = backend(1);
+    useKnowledgeDigestStore.getState().setAutoProcess(false);
+    await useKnowledgeDigestStore.getState().run();
+    expect(saved).toHaveLength(0);
+    await useKnowledgeDigestStore.getState().run({ manual: true });
+    expect(saved).toHaveLength(1);
+  });
+
+  it("says when there is no AI connection, or one that cannot do this", async () => {
+    backend(1);
+    route(null);
+    await useKnowledgeDigestStore.getState().run();
+    expect(useKnowledgeDigestStore.getState().status).toBe("no-connection");
+
+    route({ ...connection, authMethod: "agent_managed", credentials: { type: "agent_managed", agentBinary: "copilot-language-server" } } as unknown as Connection);
+    await useKnowledgeDigestStore.getState().run();
+    expect(useKnowledgeDigestStore.getState().status).toBe("unsupported-connection");
+    expect(completeOnce).not.toHaveBeenCalled();
+  });
+
+  it("backs off when the connection keeps failing, and only a person can override the wait", async () => {
+    const { saved } = backend(4);
+    completeOnce.mockRejectedValue(new Error("429 rate limited"));
+    await useKnowledgeDigestStore.getState().run();
+
+    const state = useKnowledgeDigestStore.getState();
+    expect(state.status).toBe("failing");
+    expect(state.lastError).toContain("429");
+    expect(state.retryAt).toBeGreaterThan(Date.now());
+    // Two documents tried, not all four: a dead provider is not hammered.
+    expect(completeOnce).toHaveBeenCalledTimes(2);
+
+    completeOnce.mockResolvedValue(ANSWER);
+    await useKnowledgeDigestStore.getState().run();
+    expect(saved).toHaveLength(0);
+    await useKnowledgeDigestStore.getState().run({ manual: true });
+    expect(saved).toHaveLength(4);
+    expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+  });
+
+  it("stops after the document in hand when asked to", async () => {
+    const { saved } = backend(3);
+    completeOnce.mockImplementation(async () => {
+      useKnowledgeDigestStore.getState().stop();
+      return ANSWER;
+    });
+    await useKnowledgeDigestStore.getState().run();
+    expect(saved).toHaveLength(1);
+    expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+  });
+
+  it("is one pass at a time", async () => {
+    const { saved } = backend(2);
+    await Promise.all([useKnowledgeDigestStore.getState().run(), useKnowledgeDigestStore.getState().run()]);
+    expect(saved).toEqual(["hash-1", "hash-2"]);
+  });
+
+  it("reports a failing store without looping on it", async () => {
+    setMockInvokeHandler("knowledge_candidates", () => {
+      throw new Error("records folder is read-only");
+    });
+    await useKnowledgeDigestStore.getState().run();
+    const state = useKnowledgeDigestStore.getState();
+    expect(state.status).toBe("failing");
+    expect(state.lastError).toContain("read-only");
+    expect(state.retryAt).toBeGreaterThan(Date.now());
+  });
+
+  it("comes back in a moment when the backend does not know the library yet", async () => {
+    setMockInvokeHandler("knowledge_candidates", () => {
+      throw new Error("knowledge:not-ready");
+    });
+    const before = Date.now();
+    await useKnowledgeDigestStore.getState().run();
+    const state = useKnowledgeDigestStore.getState();
+    // Not shown as a failing connection, and not a ten-minute wait.
+    expect(state.status).toBe("idle");
+    expect(state.lastError).toBeNull();
+    expect(state.retryAt).toBeGreaterThan(before);
+    expect(state.retryAt).toBeLessThanOrEqual(Date.now() + NOT_READY_RETRY_MS);
+    expect(completeOnce).not.toHaveBeenCalled();
+  });
+
+  it("keeps the daily limit inside sane bounds", () => {
+    const store = useKnowledgeDigestStore.getState();
+    store.setDailyLimit(0);
+    expect(useKnowledgeDigestStore.getState().dailyLimit).toBe(1);
+    store.setDailyLimit(99999);
+    expect(useKnowledgeDigestStore.getState().dailyLimit).toBe(MAX_DAILY_LIMIT);
+    store.setDailyLimit(12.6);
+    expect(useKnowledgeDigestStore.getState().dailyLimit).toBe(13);
+  });
+});

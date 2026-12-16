@@ -2,6 +2,7 @@ import { memo, useEffect, useState, type DragEvent, type KeyboardEvent, type Mou
 import { Pin, Trash2 } from "lucide-react";
 import { FileIcon } from "@/components/sidebar/FileIcon";
 import { useInboxStore, type InboxItem } from "@/stores/inbox-store";
+import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { getDesktopThumbnail, type DesktopThumbnail, type ThumbnailSlot } from "@/lib/desktop-thumbnails";
 import { isFinished, isUnread, type ReadingProgressEntry } from "@/lib/reading-progress-file";
 import { readingLine } from "@/components/mobile/reading-progress";
@@ -31,6 +32,9 @@ export interface InboxRowProps {
   onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
   registerRef: (path: string, el: HTMLElement | null) => void;
 }
+
+/** Topics shown on a row; the rest are on the topic pages. */
+const ROW_TOPICS = 4;
 
 function formatSize(item: InboxItem): string | null {
   return item.kind === "html" || item.kind === "markdown" ? null : item.kind.toUpperCase();
@@ -89,6 +93,11 @@ function InboxRowImpl({
   const line = meta ? readingLine(meta.minutes, fraction) : null;
   const type = formatSize(item);
   const sub = [meta?.site, line].filter(Boolean);
+  // What was learned from it, once it has been read: says more than the
+  // page's own opening lines, and its topics are a way into Knowledge.
+  const brief = useKnowledgeStore((s) => s.briefs[item.path]);
+  const summary = brief?.summary || meta?.excerpt;
+  const topics = brief?.topics.slice(0, ROW_TOPICS) ?? [];
 
   const onClick = (event: MouseEvent<HTMLElement>) => {
     if (event.detail === 2) {
@@ -172,8 +181,32 @@ function InboxRowImpl({
               </span>
             )}
           </span>
-          {!condensed && meta?.excerpt && (
-            <span className="line-clamp-2 text-[12.5px] leading-snug text-muted-foreground">{meta.excerpt}</span>
+          {!condensed && summary && (
+            <span className="line-clamp-2 text-[12.5px] leading-snug text-muted-foreground" data-testid="inbox-row-summary">
+              {summary}
+            </span>
+          )}
+          {!condensed && topics.length > 0 && (
+            <span
+              className="mt-0.5 flex flex-wrap items-center gap-1"
+              aria-label={t("knowledge.rowTopics", { topics: topics.join(", ") })}
+              data-testid="inbox-row-topics"
+            >
+              {topics.map((topic) => (
+                <button
+                  key={topic}
+                  type="button"
+                  tabIndex={-1}
+                  className="h-5 max-w-[14rem] truncate rounded-full border border-border px-2 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    useKnowledgeStore.getState().openKnowledge(topic);
+                  }}
+                >
+                  {topic}
+                </button>
+              ))}
+            </span>
           )}
         </span>
         <span

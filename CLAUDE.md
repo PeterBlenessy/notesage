@@ -71,6 +71,7 @@ Reversible + cheap → act, then report. Otherwise → ask first.
 | iOS mobile app (read-only reader + share capture) | docs/features/mobile.md |
 | Inbox on the desktop (read-later list, filing, the shared reading-progress sidecar) | docs/features/inbox.md |
 | Speaker identification (voices in a recording, remembered voices, privacy model, deleting them) | docs/features/speakers.md |
+| Knowledge (Inbox items read in the background, topics, claims with verified quotes, the daily limit) — Labs | docs/features/knowledge.md |
 
 ## Performance Tracking
 

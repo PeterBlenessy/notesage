@@ -1,6 +1,7 @@
 mod commands;
 mod export;
 mod index;
+mod knowledge;
 pub mod library_marker;
 mod tray;
 
@@ -147,6 +148,7 @@ pub fn run() {
         .manage(NetworkProxyState::new())
         .manage(SandboxMonitorState::new())
         .manage(IndexState::new())
+        .manage(knowledge::KnowledgeState::new())
         .manage(tray::TrayState::new())
         .manage(html_preview::HtmlPreviewState::new())
         .manage(AutomationSchedulerState::new())
@@ -498,6 +500,20 @@ pub fn run() {
             index::get_outlinks,
             index::get_broken_links,
             index::resolve_wikilink,
+            // Knowledge: digests, topics and claims (desktop only, like the index)
+            knowledge::knowledge_candidates,
+            knowledge::knowledge_source_text,
+            knowledge::knowledge_save_digest,
+            knowledge::knowledge_mark_skipped,
+            knowledge::knowledge_sync,
+            knowledge::knowledge_overview,
+            knowledge::knowledge_topics,
+            knowledge::knowledge_topic_names,
+            knowledge::knowledge_topic,
+            knowledge::knowledge_for_source,
+            knowledge::knowledge_for_sources,
+            knowledge::knowledge_search,
+            knowledge::knowledge_forget_source,
             discover_skills,
             extract_skill_tools,
             read_skill_content,

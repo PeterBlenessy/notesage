@@ -1,7 +1,7 @@
 pub mod db;
 mod file_scanner;
-mod fs_access;
-mod html_text;
+pub(crate) mod fs_access;
+pub(crate) mod html_text;
 pub mod icloud;
 pub mod links;
 pub mod parser;
@@ -27,7 +27,7 @@ pub use reindex_queue::process_reindex_queue;
 
 /// One content-index database: a connection behind its own lock, shared
 /// between the registry (`global_db` / `project_dbs`) and whoever is using it.
-pub(super) type DbHandle = Arc<Mutex<Connection>>;
+pub(crate) type DbHandle = Arc<Mutex<Connection>>;
 
 /// Managed state for the document index.
 ///
@@ -118,8 +118,15 @@ impl IndexState {
     /// set to any folder. The Inbox, the recordings and loose notes live
     /// directly in it and belong to no project, so this is the only way they
     /// are found by a pass.
-    pub(super) fn library_roots(&self) -> Vec<PathBuf> {
+    pub(crate) fn library_roots(&self) -> Vec<PathBuf> {
         self.library_roots_with_home(dirs::home_dir().as_deref())
+    }
+
+    /// Whether the frontend has reported the library root(s) yet. Until it
+    /// has, [`Self::library_roots`] is only the `~/Notesage` fallback, which
+    /// may not be where the library is.
+    pub(crate) fn library_roots_reported(&self) -> bool {
+        self.library_roots.lock().is_some()
     }
 
     /// [`Self::library_roots`] with the home directory passed in (tests).
@@ -276,6 +283,19 @@ impl IndexState {
                 }
             }
         }
+        if let Some(handle) = self.global_db.lock().as_ref() {
+            handles.push(handle.clone());
+        }
+        handles
+    }
+
+    /// Every open content database: the registered projects' and the global
+    /// one. The handles are cloned out, so no registry lock is held while
+    /// they are used. For readers outside the index (the knowledge module
+    /// looks content hashes up in them); each handle is locked per query,
+    /// like any other connection here.
+    pub(crate) fn content_dbs(&self) -> Vec<DbHandle> {
+        let mut handles: Vec<DbHandle> = self.project_dbs.lock().values().cloned().collect();
         if let Some(handle) = self.global_db.lock().as_ref() {
             handles.push(handle.clone());
         }
@@ -439,7 +459,7 @@ fn init_project_db(state: &IndexState, project_path: &str) -> Result<(), String>
 }
 
 /// Compute SHA-256 hash of content.
-fn content_hash(content: &str) -> String {
+pub(crate) fn content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -1066,7 +1086,7 @@ fn reindex_directories(
 /// True when the path, or the placeholder older macOS versions leave for an
 /// evicted iCloud file (`.name.icloud` beside it), exists. Uses `stat` only,
 /// so it never downloads anything.
-fn path_is_present(path: &str) -> bool {
+pub(crate) fn path_is_present(path: &str) -> bool {
     let path = Path::new(path);
     if path.exists() {
         return true;
@@ -1288,7 +1308,7 @@ fn reindex_global(
 /// while holding an index lock. Done on an async worker it ties that worker
 /// up for the whole pass, and every other index command then parks a second
 /// worker on the same lock, which stalls unrelated async commands.
-async fn run_blocking<T, F>(work: F) -> Result<T, String>
+pub(crate) async fn run_blocking<T, F>(work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,

@@ -82,6 +82,12 @@ adds selection, keyboard, and drag-to-project.
   4 min left` with a progress bar · two-line excerpt. Documents show their
   type instead of a reading time. Grouped by date with sticky headers
   (`inbox-grouping.ts`: Today · Yesterday · Previous 7 Days · months).
+- **What was learned from it** (Labs flag `knowledge`,
+  docs/features/knowledge.md): once an item has been read in the background,
+  its row shows the digest's summary in place of the page's own excerpt, and
+  up to four of its topics; a topic opens Knowledge at that topic. Rows read
+  it from `knowledge-store.briefs`; with the flag off nothing changes. Not in
+  the gallery or the condensed list.
 - **Gallery** (`InboxCard`): the same items and selection as cards, at three
   sizes. Layout, density and size are global preferences in settings-store
   (`inboxLayout`, `inboxCondensed`, `inboxGallerySize`).

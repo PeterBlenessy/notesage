@@ -37,6 +37,7 @@ import { TagsSection } from "./TagsSection";
 import { MentionsSection } from "./MentionsSection";
 import { InboxSection } from "@/components/sidebar/quiet/InboxSection";
 import { RecordingsSection } from "@/components/sidebar/quiet/RecordingsSection";
+import { KnowledgeSection } from "@/components/sidebar/quiet/KnowledgeSection";
 import { t } from "@/lib/i18n";
 
 /**
@@ -252,6 +253,7 @@ export function QuietSidebar({
         {filter.length > 0 && <FilterBadge filter={filter} onClear={() => setFilter("")} />}
         <InboxSection filter={filter} />
         <RecordingsSection filter={filter} />
+        <KnowledgeSection filter={filter} />
     <PinnedSection filter={filter} />
         <ProjectsSection filter={filter} onAdd={handleAddProject} onAddExisting={onOpenFolder} />
         {/* Sidebar-simplification task #10 — Folders section sits

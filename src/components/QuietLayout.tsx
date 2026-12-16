@@ -21,10 +21,12 @@ import { useQuietChrome } from "@/lib/quiet-chrome";
 import { InboxView } from "@/components/inbox/InboxView";
 import { RecordingDocumentBar } from "@/components/recordings/RecordingDocumentBar";
 import { RecordingsView } from "@/components/recordings/RecordingsView";
+import { KnowledgeView } from "@/components/knowledge/KnowledgeView";
 import { InboxReaderControls } from "@/components/inbox/InboxReaderControls";
 import { PillLeadingContext } from "@/components/inbox/pill-leading-context";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useRecordingsStore } from "@/stores/recordings-store";
+import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { cn } from "@/lib/utils";
 
@@ -86,6 +88,7 @@ export interface QuietLayoutProps {
 export function QuietLayout(props: QuietLayoutProps) {
   const inboxOpen = useInboxStore((s) => s.open);
   const recordingsOpen = useRecordingsStore((s) => s.open);
+  const knowledgeOpen = useKnowledgeStore((s) => s.open);
   const inboxActiveItemPath = useInboxStore((s) => s.activeItem);
   // The reader controls belong to the Inbox item only while it is the ACTIVE
   // document; opening anything else from the sidebar drops them.
@@ -393,6 +396,10 @@ export function QuietLayout(props: QuietLayoutProps) {
               ) : recordingsOpen ? (
                 <ErrorBoundary name="Recordings">
                   <RecordingsView />
+                </ErrorBoundary>
+              ) : knowledgeOpen ? (
+                <ErrorBoundary name="Knowledge">
+                  <KnowledgeView />
                 </ErrorBoundary>
               ) : (
                 <div className="flex h-full flex-col">

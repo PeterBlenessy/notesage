@@ -25,6 +25,8 @@ import {
 import { CodeEditor } from "./CodeEditor";
 import { ViewerToolbarPill } from "./ViewerToolbarPill";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useEditorStore } from "@/stores/editor-store";
+import { locateQuote, quoteProbe, revealQuote } from "@/lib/knowledge/locate-quote";
 import { registerZoomController } from "@/hooks/useEditorZoom";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 import {
@@ -593,6 +595,48 @@ export function HtmlViewer({
     },
     [isIframeMode, postFind, getSearchContainer],
   );
+
+  // Opened at a passage (a claim on a Knowledge page leads here): find the
+  // quoted words in the rendered document, scroll to them and mark them.
+  //
+  // The quote was taken from this document's visible text, so it is looked up
+  // in the tree rather than by offset — the tree is the sanitised rendering,
+  // whose text nodes break in different places than the extracted text did.
+  const jumpQuote = useEditorStore((s) => s.openDocuments.find((d) => d.id === tabId)?.scrollToText);
+  const clearQuoteRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!jumpQuote || sourceMode || isEmpty) return;
+    if (isIframeMode) {
+      // The sandboxed frame cannot be reached from here; its find can. A
+      // long quote rarely survives exact matching, so search for its opening
+      // words and leave the find bar open on them.
+      const probe = quoteProbe(jumpQuote);
+      useEditorStore.getState().setScrollToText(tabId, undefined);
+      if (!probe) return;
+      setSearchQuery(probe);
+      openFind();
+      handleSearch(probe);
+      return;
+    }
+    // Not mounted yet (a large document is prepared off the first paint):
+    // this runs again when it is.
+    if (preparedBody === null) return;
+    const host = renderRef.current;
+    if (!host) return;
+    useEditorStore.getState().setScrollToText(tabId, undefined);
+    const range = locateQuote(host, jumpQuote);
+    if (!range) return;
+    clearQuoteRef.current?.();
+    clearQuoteRef.current = revealQuote(range, scrollContainerRef.current);
+  }, [jumpQuote, preparedBody, isIframeMode, sourceMode, isEmpty, tabId, openFind, handleSearch]);
+
+  // The mark belongs to one rendering of one document.
+  useEffect(() => {
+    return () => {
+      clearQuoteRef.current?.();
+      clearQuoteRef.current = null;
+    };
+  }, [tabId, content, sourceMode, isIframeMode]);
 
   // A large document arrives after the find bar can already be open with a
   // query typed into it. Run that query over the tree once it is there (the

@@ -1433,6 +1433,200 @@ const results = await tauriApi.indexSearchResearch(
 );
 ```
 
+## Knowledge
+
+Located in `src-tauri/src/knowledge/` (`mod.rs`: managed state `KnowledgeState`, the command logic and the thin command wrappers; `text.rs`: the text a source is digested from; `verify.rs`: quote verification; `records.rs`: the record files; `db.rs`: the derived database). Desktop only: none of these commands is in the iOS handler list.
+
+The app digests documents (mainly `Inbox/` captures) into a summary, topics and claims. The model call happens in the frontend; these commands extract the text a source is digested from, **verify every claim's quote against that text**, and store and query the result.
+
+Conventions: arguments are camelCase on the frontend side (every argument here is a single word), the fields of every returned struct and of `DigestInput` are camelCase, and every command returns `Result<T, String>`. All of them run on the blocking pool (`run_blocking`), never on an async worker.
+
+**Source identity.** A source's `id` is the lowercase hex SHA-256 of the file's content: the same value the index stores in `files.content_hash`. A source is "the file with this content", so a digest keeps pointing at its document after the file is moved (Inbox → a project) or renamed, and stops matching once the document is edited.
+
+**Storage.** Two layers:
+
+- *Records* are the durable truth: one pretty-printed JSON file per digested source at `<library root>/.notesage/knowledge/sources/<id>.json`, written atomically (temporary file in the same folder, then rename). They are inside the library, so iCloud carries them to the user's other devices. The record of a source lives under the library root that contains it (`path` is then relative to that root, forward slashes); a source outside every root is recorded under the first root with an absolute `path`, which is informational only (see below: an absolute path in a record is never followed).
+- `~/.notesage/knowledge.db` is derived from the records on each device and can be deleted at any time. Plain SQLite (WAL, FTS5 with the index's `porter unicode61` tokenizer); its schema version is `PRAGMA user_version`, and a mismatch drops every table so the next reconcile rebuilds them.
+
+```json
+{
+  "version": 1,
+  "id": "<sha256 hex>",
+  "path": "Inbox/Some title.html",
+  "title": "Some title",
+  "url": "https://example.com/a",
+  "kind": "html",
+  "digestedAt": "2026-12-16T10:00:00Z",
+  "model": "anthropic / claude-…",
+  "summary": "Two to four sentences.",
+  "topics": [{ "name": "Riksbanken", "kind": "organization" }],
+  "claims": [
+    { "text": "The policy rate was left unchanged.", "quote": "lämnar räntan oförändrad", "start": 1234, "topics": ["Riksbanken"] }
+  ],
+  "dropped": 1
+}
+```
+
+`kind` is `html`, `markdown` or `text`. A topic's `kind` is one of `person`, `organization`, `place`, `concept`, `event`, `work`, `other`; anything else is stored as `other`. `start` is the **character offset** (Unicode scalar index: not bytes, not UTF-16 units) of `quote` in the extracted text. `url` is `null` when the source records none. A record written by `knowledge_mark_skipped` has the same shape plus `"skipped": "<reason>"`, with an empty `summary`, `topics` and `claims`; a record without the key is a digest.
+
+**Reconcile.** The database is brought in line with the record files on the first knowledge command after the library roots are known, whenever the library roots differ from the ones it was last reconciled with, and on `knowledge_sync`. Each record file is statted and read only when its modification time changed; rows of a record that is gone are deleted. That is one `stat` per record when nothing changed. A record file is **never deleted or rewritten** by a reconcile. What happens to one that cannot be taken in:
+
+- *Not downloaded* (a dataless iCloud file, or a `.<id>.json.icloud` stub): never read, because reading it would download it. Rows it already has are kept. One this Mac has never read gets a bookkeeping row, so its source counts as done, and is looked at again by every reconcile.
+- *Could not be read* (the read itself failed): the same. A failed read is not remembered, so every reconcile tries again.
+- *Not a record* (read in full, but invalid JSON or an id that does not match its file name) or a `version` above 1: skipped with a warning and remembered, so it is not read again until it changes.
+
+A source that has any record file, readable or not, downloaded or not, counts as done for `knowledge_candidates`.
+
+**A record is not trusted.** Records sync between devices and can be edited by hand, so each one is held to the limits of a digest before its rows are written (the file itself is left as it is): the summary is cut to 1200 characters, the title to 300, the model label and a skip reason to 200; at most 12 topics and 40 claims are kept, and 6 topics per claim; a topic name over 80 characters is dropped; a claim is dropped when its text is empty or over 400 characters, or its quote is empty or over 2400. Quotes are not verified again. Its `path` is followed only when it is relative and stays inside the library root it was found under: an absolute path, one with a `..` component and an empty one all mean "no recorded path".
+
+**Writes are decided from the record on disk.** The database is only as fresh as the last reconcile, so `knowledge_save_digest` and `knowledge_mark_skipped` look at the record file that is in place at that moment, under the same lock as the write, and never at the database.
+
+**Topics.** A topic's identity is its name without regard to case (Unicode, so `Östersund` and `ÖSTERSUND` are one topic) or spacing. The spelling it was first seen with is kept, and so is its kind, except that the first specific kind replaces `other` (so a topic first met in a claim, and listed as a `person` by a later source, is a `person`; a specific kind is never replaced). A source's topics are those it lists plus those its claims name; a claim naming a topic the source does not list creates it with kind `other`. A topic no source refers to any more is deleted.
+
+**Where a source's document is now** (`SourceRef.path`, `stale`, `missing`): (1) a file the index lists with this content hash, if it still has that content (the recorded path when that is one of several); (2) else the recorded path, if the record has one that stays inside its library root and a file is there, with `stale: true` when its content is no longer what was digested; (3) else `path: null`, `missing: true`.
+
+### Events
+
+| Event | Payload | When |
+| --- | --- | --- |
+| `knowledge-changed` | `{ sourceId: string \| null }` | After `knowledge_save_digest` and `knowledge_forget_source` (`sourceId` is the source), and after a `knowledge_sync` that changed something (`sourceId: null`). `knowledge_mark_skipped` emits it only when it found that the source already has a digest this Mac had not read yet (`sourceId` is the source); writing a skip marker changes no query result and emits nothing. |
+
+### Error prefixes
+
+Four errors are fixed strings the frontend can compare or prefix-match; anything else is a message for the log.
+
+| Error | Meaning |
+| --- | --- |
+| `knowledge:unsupported` | The file is not a kind that can be digested (PDF, image, audio, office document, EPUB, …), or is larger than 64 MB. |
+| `knowledge:not-ready` | The frontend has not reported the library roots yet (`index_set_library_roots`). **Every** knowledge command fails with this until it has, and does nothing: no reconcile, no database write, no record. Without the roots the only library the backend could assume is `~/Notesage`, which is the wrong folder for an iCloud or custom library. Try again once the roots are set. |
+| `knowledge:not-downloaded` | The file's content is not on this Mac (an evicted iCloud file). It is recognised from its metadata and not read, because reading it would download it. From `knowledge_save_digest` and `knowledge_mark_skipped` it can also mean the source's **record** is in the library but not downloaded, or cannot be read or parsed right now (a sync in progress): nothing was written; try again later. |
+| `knowledge:changed` | The file's content is not the content the given `id` was computed from. Ask for the text again. |
+
+### knowledge_candidates
+
+```rust
+async fn knowledge_candidates(folder: String, limit: u32) -> Result<Vec<Candidate>, String>
+```
+
+Documents under `folder` (recursively) that can be digested and have no record for their current content, newest first by modification time, at most `limit`. `Candidate`: `{ path, title, kind, id, size, modifiedMs }` (`path` absolute, `size` in bytes, `modifiedMs` since the unix epoch).
+
+The folder is walked on disk, so a capture that has just arrived is found before the index has seen it. Supported extensions: `html`, `htm`, `md`, `markdown`, `mdx`, `txt` (any letter case). Hidden files and folders are skipped (that covers every `.notesage/`), and so are files that are empty, larger than 64 MB or not downloaded. A file's hash comes from the index when the index row is current for it (same modification time and size); otherwise the file is read and hashed, newest first, and only until `limit` candidates have been found. Two files with the same content are one candidate. A source is left out when the database has a record for it, and also when a record file for its id is on disk under any library root (downloaded or not) that the database has not been reconciled with yet. `title` is the index's title when the hash came from the index (for HTML that is the file name without extension) and the document's own title otherwise; `knowledge_source_text` returns the authoritative one.
+
+### knowledge_source_text
+
+```rust
+async fn knowledge_source_text(path: String) -> Result<SourceText, String>
+```
+
+The text the document at `path` is digested from. `SourceText`: `{ id, path, title, url, kind, text, truncated }` (`url` is `string | null`; `path` is the path that was asked for).
+
+- **HTML** (`.html`, `.htm`): the visible text (`html_text::visible_text`, whitespace collapsed to single spaces). `url` is the page a capture was clipped from (`notesage_capture::article_source_url`, the "Clipped from" footer every capture format writes); `title` is the capture's `<title>`, else the page's `og:title` / `<title>`.
+- **Markdown** (`.md`, `.markdown`, `.mdx`): the raw markdown below the YAML frontmatter block. `title` is resolved the way the index does (frontmatter `title`, first H1, file name without extension); `url` is frontmatter `source_url`.
+- **Text** (`.txt`): the content as it is.
+
+At most 60,000 characters are returned, cut at a word; `truncated` says whether anything was cut. `title` falls back to the file name without extension. Errors: `knowledge:unsupported`, `knowledge:not-downloaded`.
+
+### knowledge_save_digest
+
+```rust
+async fn knowledge_save_digest(path: String, id: String, digest: DigestInput) -> Result<SavedDigest, String>
+```
+
+`DigestInput`: `{ summary, topics: [{ name, kind }], claims: [{ text, quote, topics: [string] }], model }`. `SavedDigest`: `{ id, kept, dropped }`.
+
+Reads the file again, fails with `knowledge:changed` unless its hash is still `id`, extracts the text again and verifies every claim against it. A claim is kept only if its `quote` occurs in the text. Both sides are compared after: collapsing every run of whitespace (including NBSP, narrow NBSP, the zero-width characters U+200B–U+200D and the BOM) to one space; mapping typographic quotes, apostrophes, primes and guillemets to `'` / `"`; mapping hyphen and dash variants and U+2212 to `-`; mapping `…` to `...`; lowercasing. The quote is trimmed, and one pair of wrapping quotation marks and a leading or trailing ellipsis are disregarded. After that it must be 12 to 600 characters long. The first occurrence wins. No Unicode normalisation is applied.
+
+What is stored is never what was submitted: `start` is the offset found here, and `quote` is the exact substring of the source text the match covers (the source's own case, punctuation and line breaks), so the frontend can find it in the document verbatim.
+
+Limits: `summary` is cut to 1,200 characters; at most 12 topics, each name 1 to 80 characters; a claim's `text` must be 1 to 400 characters; at most 40 claims are kept; at most 6 topics per claim. `dropped` counts every submitted claim that was not kept, whatever the reason. A digest whose claims were all dropped is still saved.
+
+Before anything is written, the record already in place for this `id` is looked at on disk: if it is there but not downloaded, or cannot be read or parsed right now, the call fails with `knowledge:not-downloaded` and writes nothing; if it was written by a newer version of the app, the call is refused (a plain message) and writes nothing. Otherwise the record is written (over a skip marker or an earlier digest of the same content) and the database updated in one transaction.
+
+Records made for the same `path` under another `id` are then removed, but only those that really are earlier versions of this document. Sharing a path is not enough (a capture digested in the Inbox and then filed keeps the Inbox path in its record, and a later capture with the same title lands on it), so another record is deleted only when all of this holds, and kept when any of it cannot be established: its `digestedAt` is strictly older than the one just written; the index knows no file that still has its content (an index row whose file is gone or has other content now does not count); and, re-read from disk under the lock, it still names the same path and the record just written is still in place.
+
+Emits `knowledge-changed`. Errors: `knowledge:changed`, `knowledge:unsupported`, `knowledge:not-downloaded` (the source file, or its record as above), `knowledge:not-ready`.
+
+### knowledge_mark_skipped
+
+```rust
+async fn knowledge_mark_skipped(path: String, id: String, reason: String) -> Result<(), String>
+```
+
+Writes a record that only says "do not offer this source again" (too little text, or the model's answer could not be used): `"skipped": "<reason>"` with `kind`, `title`, `url` and `path` filled in as usual. A skipped source is left out of `knowledge_candidates` and is in no other result: not in the overview counts, not in topics, search, `knowledge_for_source` or `knowledge_for_sources`. `knowledge_forget_source` removes the marker, which is how a source is made a candidate again.
+
+Fails with `knowledge:changed` when the file's hash is not `id`. The check for an existing record and the write are one critical section, decided from the record file on disk: it does nothing (and succeeds) when the source already has a digest, under any library root, and takes that digest into the database if it was not there yet (then, and only then, it emits `knowledge-changed`); it fails with `knowledge:not-downloaded` and writes nothing when the source's record is there but not downloaded, or cannot be read or parsed right now; it is refused when that record was written by a newer version of the app. It leaves the digest of an earlier version of the same document in place (which `knowledge_for_source` then returns with `stale: true`).
+
+### knowledge_sync
+
+```rust
+async fn knowledge_sync() -> Result<KnowledgeOverview, String>
+```
+
+Reconciles the database with the record files now and returns the counts. The frontend calls it once at launch and each time the Knowledge screen is opened; that is when records that arrived from another Mac through iCloud are taken in (nothing watches the records folder). Emits `knowledge-changed` when anything was added, updated or removed. Records that are in the library but not downloaded, and that this Mac has never read, are then asked for from iCloud (at most 200 per call; a request only, nothing waits for or reads them), so that a later reconcile can take them in.
+
+### knowledge_overview
+
+```rust
+async fn knowledge_overview() -> Result<KnowledgeOverview, String>
+```
+
+`KnowledgeOverview`: `{ sources, topics, claims }`.
+
+### knowledge_topics / knowledge_topic_names
+
+```rust
+async fn knowledge_topics(query: Option<String>, limit: u32) -> Result<Vec<TopicSummary>, String>
+async fn knowledge_topic_names(limit: u32) -> Result<Vec<String>, String>
+```
+
+`TopicSummary`: `{ name, kind, claimCount, sourceCount, lastSeen }`; `lastSeen` is the newest `digestedAt` among the topic's sources. Ordered by `sourceCount`, then `claimCount` (both descending), then name. `query` is a case-insensitive substring filter on the name (`null` or blank for no filter). `knowledge_topic_names` returns the names in the same order, for the digest prompt.
+
+### knowledge_topic
+
+```rust
+async fn knowledge_topic(name: String) -> Result<Option<TopicPage>, String>
+```
+
+`TopicPage`: `{ name, kind, claims: [ClaimView], sources: [SourceRef], related: [{ name, kind, shared }] }`, or `null` when there is no such topic (the name is matched without regard to case or spacing).
+
+- `ClaimView`: `{ text, quote, start, source: SourceRef }`. Claims are ordered newest source first, then in the order the source's digest lists them.
+- `SourceRef`: `{ id, title, url, kind, digestedAt, path, stale, missing }`; `url` and `path` are `string | null`, and `path` is the absolute path of the document now (see above).
+- `related`: the topics that share at least one source with this one, most shared sources first, at most 20.
+
+### knowledge_for_source
+
+```rust
+async fn knowledge_for_source(path: String) -> Result<Option<SourceDigest>, String>
+```
+
+The digest of the document at `path`, or `null`. `SourceDigest`: `{ source: SourceRef, summary, topics: [{ name, kind }], claims: [{ text, quote, start, topics }], dropped, model }`.
+
+Looked up by the file's current content hash (from the index when the index row is current for the file, else by hashing it), which finds the digest of a moved or renamed document; then by the path a record was made for, which finds the digest of an earlier version of an edited document (`source.stale` is then `true`). `source.path` is the path that was asked for.
+
+### knowledge_for_sources
+
+```rust
+async fn knowledge_for_sources(paths: Vec<String>) -> Result<HashMap<String, SourceBrief>, String>
+```
+
+The batch form for list rows: an object keyed by the given path, with an entry only for paths that have a digest. `SourceBrief`: `{ summary, topics: [string], claimCount }`. Uses the index's hashes and the recorded paths only (no file is read or statted), so it is cheap for a few hundred paths.
+
+### knowledge_search
+
+```rust
+async fn knowledge_search(query: String, limit: u32) -> Result<Vec<ClaimHit>, String>
+```
+
+Full-text search over the claims (their text, their quote and their source's title), best match first (bm25). The query follows the rules of `index_search_content`: every word must match, the last one as a prefix. An empty or blank query returns an empty list. `ClaimHit`: `{ text, quote, start, topics: [string], source: SourceRef }`.
+
+### knowledge_forget_source
+
+```rust
+async fn knowledge_forget_source(id: String) -> Result<(), String>
+```
+
+Deletes the record file with this id under every library root, and its rows; topics left without a source are deleted. Works on a skip marker and on an unreadable record like on any other. The source is a candidate again afterwards. Emits `knowledge-changed`.
+
 ## Meeting Recording Operations
 
 Located in `src-tauri/src/commands/recording/` (managed state: `RecordingState`). Capture is separate from transcription: samples go to a file and nothing else happens to them until the recording has stopped. On mobile targets the same command names come from `commands/transcription_stub.rs` and return an "unavailable" error.

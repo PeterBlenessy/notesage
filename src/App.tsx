@@ -49,6 +49,7 @@ import { useTraySync } from "@/hooks/useTraySync";
 import { useApprovalMigrationToast } from "@/hooks/useApprovalMigrationToast";
 import { useFileRenameSync } from "@/hooks/useFileRenameSync";
 import { useInboxArrivals } from "@/hooks/useInboxArrivals";
+import { useKnowledgeDigest } from "@/hooks/useKnowledgeDigest";
 import { useRecentDocumentCycle } from "@/hooks/useRecentDocumentCycle";
 import { useTranscriptionJob } from "@/hooks/useTranscriptionJob";
 import { useRecordingsInbox } from "@/hooks/useRecordingsInbox";
@@ -198,6 +199,7 @@ function App() {
   // sidebar row: the sidebar unmounts on ⌘⇧L and a share from the phone must
   // still be noticed.
   useInboxArrivals();
+  useKnowledgeDigest();
   useFileRenameSync();
   useSkillDiscovery();
   // #105 — keep the OS window title in sync with the active tab

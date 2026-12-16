@@ -1,0 +1,188 @@
+// @vitest-environment jsdom
+import "@/test/tauri-mock";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { emitMockEvent, getListenerCount, setMockInvokeHandler } from "@/test/tauri-mock";
+import { DIGEST_SETTLE_MS, useKnowledgeDigest } from "@/hooks/useKnowledgeDigest";
+import { useFlagStore } from "@/stores/flag-store";
+import { useInboxStore, type InboxItem } from "@/stores/inbox-store";
+import { useKnowledgeStore } from "@/stores/knowledge-store";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
+
+function item(name: string): InboxItem {
+  return { path: `/lib/Inbox/${name}`, name, kind: "html", modified: 1 } as unknown as InboxItem;
+}
+
+describe("useKnowledgeDigest", () => {
+  const invoked: string[] = [];
+  let run: ReturnType<typeof vi.fn<(options?: { manual?: boolean }) => Promise<void>>>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    invoked.length = 0;
+    const record = (name: string, value: unknown) =>
+      setMockInvokeHandler(name, () => {
+        invoked.push(name);
+        return value;
+      });
+    record("knowledge_sync", { sources: 0, topics: 0, claims: 0 });
+    record("knowledge_overview", { sources: 0, topics: 0, claims: 0 });
+    record("knowledge_topics", []);
+    record("knowledge_for_sources", {});
+    run = vi.fn(async () => {});
+    useKnowledgeDigestStore.setState({ run, retryAt: 0, status: "idle" });
+    useFlagStore.setState({ enabled: [] });
+    useInboxStore.setState({ dir: "/lib/Inbox", items: [item("a.html")] });
+    useKnowledgeStore.setState({ briefs: {}, ready: false });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is completely inert while the flag is off", async () => {
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS * 3);
+    });
+    expect(invoked).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
+    expect(getListenerCount("knowledge-changed")).toBe(0);
+  });
+
+  it("syncs at launch, then reads the Inbox once it has settled", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(invoked).toContain("knowledge_sync");
+    expect(invoked).toContain("knowledge_for_sources");
+    expect(run).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith();
+  });
+
+  it("waits for the backend to know the library before reading anything", async () => {
+    let known = false;
+    setMockInvokeHandler("knowledge_sync", () => {
+      invoked.push("knowledge_sync");
+      if (!known) throw new Error("knowledge:not-ready");
+      return { sources: 0, topics: 0, claims: 0 };
+    });
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS * 2);
+    });
+    // Asked more than once, and did nothing else meanwhile.
+    expect(invoked.filter((name) => name === "knowledge_sync").length).toBeGreaterThan(1);
+    expect(invoked.filter((name) => name !== "knowledge_sync")).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
+    expect(useKnowledgeStore.getState().error).toBeNull();
+
+    known = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(invoked).toContain("knowledge_for_sources");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a burst of arrivals as one pass", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    for (const name of ["b.html", "c.html", "d.html"]) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS / 2);
+        useInboxStore.setState({ items: [...useInboxStore.getState().items, item(name)] });
+      });
+    }
+    expect(run).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("repaints what is on screen when a digest is saved", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    invoked.length = 0;
+
+    await act(async () => {
+      emitMockEvent("knowledge-changed", { sourceId: "h1" });
+      emitMockEvent("knowledge-changed", { sourceId: "h2" });
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    // Two saves, one repaint.
+    expect(invoked.filter((name) => name === "knowledge_overview")).toHaveLength(1);
+    expect(invoked.filter((name) => name === "knowledge_for_sources")).toHaveLength(1);
+  });
+
+  it("tries again by itself after the connection stopped answering", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS + 10);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      useKnowledgeDigestStore.setState({ status: "failing", retryAt: Date.now() + 60_000 });
+      await vi.advanceTimersByTimeAsync(59_000);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("takes the screen and the Inbox summaries away when the flag is turned off", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    useKnowledgeStore.setState({
+      open: true,
+      briefs: { "/lib/Inbox/a.html": { summary: "S", topics: ["T"], claimCount: 1 } },
+    });
+
+    invoked.length = 0;
+    await act(async () => {
+      useFlagStore.setState({ enabled: [] });
+    });
+    expect(useKnowledgeStore.getState().open).toBe(false);
+    expect(useKnowledgeStore.getState().briefs).toEqual({});
+    expect(invoked).toEqual([]);
+  });
+
+  it("stops listening and cancels a pending pass when the flag is turned off", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(getListenerCount("knowledge-changed")).toBe(1);
+
+    await act(async () => {
+      useFlagStore.setState({ enabled: [] });
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS * 2);
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(getListenerCount("knowledge-changed")).toBe(0);
+  });
+});
