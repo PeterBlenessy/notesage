@@ -1,10 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
+import type {
+  ClaimHit,
+  DigestInput,
+  KnowledgeCandidate,
+  KnowledgeOverview,
+  SavedDigest,
+  SourceBrief,
+  SourceDigest,
+  SourceText,
+  TopicPage,
+  TopicSummary,
+} from "@/lib/knowledge/types";
 import { assertLibraryUnlocked } from "@/lib/library-lock";
 import type { AIProviderType } from './ai/types';
 import type { BackendTypographyPresets } from './typography-presets';
 import type { AcpListResult, AcpSessionResult } from './ai/acp-utils';
 import type { AcpMcpServerInput } from './ai/acp-mcp';
 import type { AutomationFile } from './automations/types';
+import type { HfAccountStatus } from './huggingface';
 
 /** What the Inbox row shows for a saved article — the capture's own header. */
 export interface InboxCardMeta {
@@ -1873,6 +1886,88 @@ export const tauriApi = {
 
   // --- Link graph (OKF wiki-navigation, ADR 0002–0007) ---
   // All four query the standalone `links.db`, not the content index.
+
+  // --- Knowledge (src-tauri/src/knowledge) -------------------------------
+
+  /** Files under `folder` that can be digested and have not been, newest first. */
+  async knowledgeCandidates(folder: string, limit: number): Promise<KnowledgeCandidate[]> {
+    return await invoke<KnowledgeCandidate[]>("knowledge_candidates", { folder, limit });
+  },
+
+  /** The text a source is digested from (and its quotes are verified against). */
+  async knowledgeSourceText(path: string): Promise<SourceText> {
+    return await invoke<SourceText>("knowledge_source_text", { path });
+  },
+
+  /** Verify the digest's quotes against the source and store what survives. */
+  async knowledgeSaveDigest(path: string, id: string, digest: DigestInput): Promise<SavedDigest> {
+    return await invoke<SavedDigest>("knowledge_save_digest", { path, id, digest });
+  },
+
+  /** Record that a source should not be offered again, and why. */
+  async knowledgeMarkSkipped(path: string, id: string, reason: string): Promise<void> {
+    await invoke("knowledge_mark_skipped", { path, id, reason });
+  },
+
+  /** Pick up records written elsewhere (another Mac, through iCloud). */
+  async knowledgeSync(): Promise<KnowledgeOverview> {
+    return await invoke<KnowledgeOverview>("knowledge_sync");
+  },
+
+  async knowledgeOverview(): Promise<KnowledgeOverview> {
+    return await invoke<KnowledgeOverview>("knowledge_overview");
+  },
+
+  async knowledgeTopics(query: string | null, limit: number): Promise<TopicSummary[]> {
+    return await invoke<TopicSummary[]>("knowledge_topics", { query, limit });
+  },
+
+  /** Topic names, most used first — offered to the model for reuse. */
+  async knowledgeTopicNames(limit: number): Promise<string[]> {
+    return await invoke<string[]>("knowledge_topic_names", { limit });
+  },
+
+  async knowledgeTopic(name: string): Promise<TopicPage | null> {
+    return await invoke<TopicPage | null>("knowledge_topic", { name });
+  },
+
+  /** What is known from the document at `path`, if it has been digested. */
+  async knowledgeForSource(path: string): Promise<SourceDigest | null> {
+    return await invoke<SourceDigest | null>("knowledge_for_source", { path });
+  },
+
+  /** Summaries for list rows, keyed by path; only digested paths are present. */
+  async knowledgeForSources(paths: string[]): Promise<Record<string, SourceBrief>> {
+    return await invoke<Record<string, SourceBrief>>("knowledge_for_sources", { paths });
+  },
+
+  async knowledgeSearch(query: string, limit: number): Promise<ClaimHit[]> {
+    return await invoke<ClaimHit[]>("knowledge_search", { query, limit });
+  },
+
+  /** Forget everything learned from one source (it becomes a candidate again). */
+  async knowledgeForgetSource(id: string): Promise<void> {
+    await invoke("knowledge_forget_source", { id });
+  },
+
+  /** Who is signed in to Hugging Face. Never touches the network. */
+  async hfAccountStatus(): Promise<HfAccountStatus> {
+    return await invoke<HfAccountStatus>("hf_account_status");
+  },
+
+  /** Open the browser and wait (up to five minutes) for the user to approve. */
+  async hfSignIn(): Promise<HfAccountStatus> {
+    return await invoke<HfAccountStatus>("hf_sign_in");
+  },
+
+  /** Make a pending `hfSignIn` give up now. */
+  async hfSignInCancel(): Promise<void> {
+    await invoke("hf_sign_in_cancel");
+  },
+
+  async hfSignOut(): Promise<HfAccountStatus> {
+    return await invoke<HfAccountStatus>("hf_sign_out");
+  },
 
   /** Backlinks ("Linked from") for `path`, grouped by source document. */
   async getBacklinks(path: string): Promise<BacklinkGroup[]> {

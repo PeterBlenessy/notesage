@@ -400,6 +400,14 @@ impl LocalInferenceState {
         cancels.remove(model_id);
     }
 
+    /// Whether a download of this model is running.
+    pub fn is_downloading(&self, model_id: &str) -> bool {
+        self.download_cancels
+            .lock()
+            .map(|cancels| cancels.contains_key(model_id))
+            .unwrap_or(false)
+    }
+
     /// Cancel an active download. Returns false if no active download.
     pub fn cancel_download(&self, model_id: &str) -> bool {
         let cancels = self.download_cancels.lock().unwrap();
@@ -437,46 +445,6 @@ pub struct ServerStatus {
     pub running: bool,
     pub port: Option<u16>,
     pub model: Option<String>,
-}
-
-/// Download a multimodal projector file on demand (e.g., when server starts with
-/// a vision model whose mmproj was not yet downloaded).
-async fn download_mmproj(
-    models_dir: &std::path::Path,
-    filename: &str,
-    url: &str,
-) -> Result<(), String> {
-    use futures::StreamExt;
-
-    let final_path = models_dir.join(filename);
-    let temp_path = models_dir.join(format!("{}.downloading", filename));
-    let _ = std::fs::remove_file(&temp_path);
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-
-    let resp = client.get(url).send().await
-        .map_err(|e| format!("mmproj download failed: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("mmproj download HTTP {}", resp.status()));
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut file = std::fs::File::create(&temp_path)
-        .map_err(|e| format!("Failed to create temp file: {}", e))?;
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download error: {}", e))?;
-        use std::io::Write;
-        file.write_all(&chunk).map_err(|e| format!("Write error: {}", e))?;
-    }
-
-    drop(file);
-    std::fs::rename(&temp_path, &final_path)
-        .map_err(|e| format!("Failed to finalize mmproj: {}", e))?;
-    Ok(())
 }
 
 #[tauri::command]
@@ -655,7 +623,9 @@ pub async fn start_local_server(
         if !mmproj_path.exists() {
             log::info!(target: "notesage::local_ai", "mmproj missing for '{}', downloading: {}", model_id, mmproj_filename);
             let _ = app.emit("local-ai-status", serde_json::json!({ "status": "downloading_mmproj", "model": model_id }));
-            match download_mmproj(&state.models_dir, mmproj_filename, mmproj_url).await {
+            // Resumable, verified, and made as the signed-in Hugging Face
+            // user, like the download of the model itself.
+            match super::model_providers::llm_download::download_mmproj(&state.models_dir, mmproj_filename, mmproj_url).await {
                 Ok(_) => log::info!(target: "notesage::local_ai", "Downloaded mmproj '{}'", mmproj_filename),
                 Err(e) => log::warn!(target: "notesage::local_ai", "Failed to download mmproj: {} — vision will not work", e),
             }

@@ -6,6 +6,6 @@
    tables, which the system dialog knows nothing about.
 
    The English text must stay identical to the value
-   `integrate-share-extension.py` writes into the target's Info.plist: that
+   `integrate-share-extension.mjs` writes into the target's Info.plist: that
    value is the fallback for every language without a .lproj here. */
 "NSMicrophoneUsageDescription" = "Notesage records meetings and voice notes you start yourself. Recordings stay in your library.";

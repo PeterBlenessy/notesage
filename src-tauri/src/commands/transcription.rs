@@ -816,11 +816,14 @@ async fn download_model_inner(
         catalogue_size: Some(meta.size_bytes),
         sha256: meta.sha256.map(|h| h.to_string()),
         magic: Some(super::transcribe::model_download::GGML_MAGIC),
+        // The models come from Hugging Face: as the signed-in user when
+        // there is one.
+        send: Some(super::hf_account::global().sender()),
     };
 
     log::info!(target: "notesage::transcription", "Downloading model '{}' from {}", size, spec.url);
 
-    let client = reqwest::Client::builder()
+    let client = super::hf_account::client_builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Download failed: {}", e))?;

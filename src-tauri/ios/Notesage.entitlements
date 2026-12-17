@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  App-target entitlements (reference). `integrate-share-extension.py` writes
+  App-target entitlements (reference). `integrate-share-extension.mjs` writes
   the same keys into the generated project through project.yml's
   entitlements `properties`; this file is what that output must mirror.
 

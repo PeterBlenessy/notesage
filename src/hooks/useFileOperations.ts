@@ -3,6 +3,7 @@ import { tauriApi, type FileEntry } from "@/lib/tauri";
 import { useEditorStore, type ScrollToTag } from "@/stores/editor-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useRecordingsStore } from "@/stores/recordings-store";
+import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { isHeldPath } from "@/lib/library-follow";
@@ -436,6 +437,7 @@ export function useFileOperations() {
     if (inbox.open) inbox.closeInbox();
     // The Recordings list is the same kind of mode, and was a trap without this.
     useRecordingsStore.getState().closeRecordings();
+    useKnowledgeStore.getState().closeKnowledge();
   };
 
   const openFile = useCallback(

@@ -48,7 +48,7 @@ else in this folder is for later.
 
 Not a copy question — it ships **in the build**, one per bundle, and it is
 already wired: `src-tauri/ios/privacy/app/` and `.../privacy/share/`, copied
-into the app and the Share Extension by `integrate-share-extension.py`.
+into the app and the Share Extension by `integrate-share-extension.mjs`.
 
 Worth knowing because the failure mode is quiet: an upload that uses a
 required-reason API without declaring it gets an **ITMS-91053** warning email,

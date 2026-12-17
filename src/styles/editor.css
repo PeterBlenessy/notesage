@@ -1333,6 +1333,20 @@ mark.dom-find-highlight-active {
   padding: 0 !important;
 }
 
+/* The passage a Knowledge claim was taken from, marked when its source is
+   opened from the claim. Painted with the CSS Custom Highlight API so the
+   document's own nodes are untouched (see lib/knowledge/locate-quote.ts).
+   The HTML viewer's page is white in both themes, so the colours are fixed. */
+::highlight(knowledge-quote) {
+  background-color: var(--color-highlight-yellow);
+  color: #000;
+}
+.knowledge-quote-block {
+  background-color: var(--color-highlight-yellow);
+  color: #000;
+  border-radius: 2px;
+}
+
 /* Highlight marks — themed via data-color attribute */
 .ProseMirror mark {
   border-radius: 2px;

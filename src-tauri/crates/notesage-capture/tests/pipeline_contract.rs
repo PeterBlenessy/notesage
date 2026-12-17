@@ -2012,8 +2012,8 @@ fn report_anchor_taps_are_matched_against_the_document_url() {
 // --- the Share Extension's plist is the one that ships -----------------------
 //
 // `src-tauri/ios/ShareExtension-Info.plist` spent its first months as
-// documentation: the activation rule that actually shipped lived in a Python
-// dict inside `integrate-share-extension.py`, which xcodegen turned into the
+// documentation: the activation rule that actually shipped lived in a
+// dict inside the integration script (then Python), which xcodegen turned into the
 // built plist. Editing the plist changed nothing and reviewed as correct —
 // the same shape as a capture source added without a pipeline row.
 //
@@ -2087,12 +2087,13 @@ fn ios_activation_rule_is_a_predicate_not_the_shorthand() {
 
 #[test]
 fn integration_script_does_not_reclaim_the_plist() {
-    let script = repo_file("src-tauri/ios/integrate-share-extension.py");
+    let script = repo_file("src-tauri/ios/integrate-share-extension.mjs");
     let target = script
         .split_once("SHARE_TARGET = {")
         .expect("SHARE_TARGET literal not found")
         .1;
-    let target = target.split("\ndef ").next().unwrap_or(target);
+    // The literal ends at the first `};` in column 0.
+    let target = target.split("\n};").next().unwrap_or(target);
 
     assert!(
         !target.contains("\"info\":"),
@@ -2106,7 +2107,7 @@ fn integration_script_does_not_reclaim_the_plist() {
          against no plist at all"
     );
     assert!(
-        script.contains("def copy_share_info_plist"),
+        script.contains("function copyShareInfoPlist"),
         "the step that installs the tracked plist into gen/ is gone"
     );
 }

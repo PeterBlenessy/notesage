@@ -319,22 +319,36 @@ struct ClientRegistrationResponse {
 }
 
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
     #[serde(default)]
-    refresh_token: Option<String>,
+    pub(crate) refresh_token: Option<String>,
     #[serde(default)]
-    token_type: Option<String>,
+    pub(crate) token_type: Option<String>,
     #[serde(default)]
-    expires_in: Option<u64>,
+    pub(crate) expires_in: Option<u64>,
     #[serde(default)]
-    scope: Option<String>,
+    pub(crate) scope: Option<String>,
+}
+
+/// Why a request to a token endpoint failed. Kept apart so a caller can tell
+/// "the server said no" from "the server could not be asked" (the Hugging
+/// Face account signs the user out on the first, not on the second).
+#[derive(Debug)]
+pub(crate) enum TokenRequestError {
+    /// The request did not complete.
+    Transport(reqwest::Error),
+    /// The endpoint answered with a non-success status. The body is read for
+    /// a code exchange only; it is empty for a refresh.
+    Status(reqwest::StatusCode, String),
+    /// A success status whose body is not a token response.
+    Body(reqwest::Error),
 }
 
 /// Max redirect hops for OAuth discovery GETs (matches link_preview's budget).
 const MAX_OAUTH_REDIRECTS: usize = 5;
 
-fn oauth_http_client() -> Result<reqwest::Client, String> {
+pub(crate) fn oauth_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         // Follow redirects manually so every hop is re-validated for SSRF
@@ -465,7 +479,7 @@ async fn register_client(
 }
 
 /// Bind a loopback listener; returns the redirect URI and the listener.
-async fn bind_loopback() -> Result<(String, TcpListener), String> {
+pub(crate) async fn bind_loopback() -> Result<(String, TcpListener), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Failed to bind loopback listener: {}", e))?;
@@ -478,10 +492,23 @@ async fn bind_loopback() -> Result<(String, TcpListener), String> {
 
 /// Accept a single callback request, reply with a friendly page, return params.
 async fn await_callback(listener: TcpListener) -> Result<CallbackParams, String> {
-    let (mut stream, _) = listener
+    accept_callback(&listener).await
+}
+
+/// [`await_callback`] on a listener the caller keeps, so it can go on
+/// accepting when a connection turns out not to be the redirect.
+pub(crate) async fn accept_callback(listener: &TcpListener) -> Result<CallbackParams, String> {
+    let (stream, _) = listener
         .accept()
         .await
         .map_err(|e| format!("Callback accept failed: {}", e))?;
+    read_callback(stream).await
+}
+
+/// Read the request on one accepted connection, reply with a friendly page,
+/// return the params. Apart from [`accept_callback`] so that a caller can
+/// keep accepting while a connection that has sent nothing yet is waited on.
+pub(crate) async fn read_callback(mut stream: tokio::net::TcpStream) -> Result<CallbackParams, String> {
     let mut buf = [0u8; 4096];
     let n = stream
         .read(&mut buf)
@@ -514,6 +541,36 @@ async fn exchange_code(
     // Defense-in-depth: the token endpoint comes from attacker-controllable
     // metadata — re-validate immediately before POSTing credentials to it.
     validate_external_url(token_endpoint)?;
+    exchange_code_unchecked(
+        client,
+        token_endpoint,
+        client_id,
+        client_secret,
+        code,
+        verifier,
+        redirect_uri,
+    )
+    .await
+    .map_err(|e| match e {
+        TokenRequestError::Transport(e) => format!("Token exchange failed: {}", e),
+        TokenRequestError::Status(status, text) => {
+            format!("Token endpoint returned HTTP {}: {}", status, text)
+        }
+        TokenRequestError::Body(e) => format!("Invalid token response: {}", e),
+    })
+}
+
+/// [`exchange_code`] without the SSRF check, for a token endpoint that is a
+/// constant of the app rather than something a server told us.
+pub(crate) async fn exchange_code_unchecked(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<TokenResponse, TokenRequestError> {
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -529,15 +586,13 @@ async fn exchange_code(
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("Token exchange failed: {}", e))?;
+        .map_err(TokenRequestError::Transport)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Token endpoint returned HTTP {}: {}", status, text));
+        return Err(TokenRequestError::Status(status, text));
     }
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid token response: {}", e))
+    resp.json().await.map_err(TokenRequestError::Body)
 }
 
 async fn refresh_with(
@@ -549,6 +604,23 @@ async fn refresh_with(
     // re-validate before POSTing to it (catches tokens stored before this
     // guard existed, and is cheap defense-in-depth otherwise).
     validate_external_url(&tokens.token_endpoint)?;
+    refresh_unchecked(client, tokens, refresh_token)
+        .await
+        .map_err(|e| match e {
+            TokenRequestError::Transport(e) => format!("Token refresh failed: {}", e),
+            TokenRequestError::Status(status, _) => {
+                format!("Token refresh returned HTTP {}", status)
+            }
+            TokenRequestError::Body(e) => format!("Invalid refresh response: {}", e),
+        })
+}
+
+/// [`refresh_with`] without the SSRF check (see [`exchange_code_unchecked`]).
+pub(crate) async fn refresh_unchecked(
+    client: &reqwest::Client,
+    tokens: &OAuthTokens,
+    refresh_token: &str,
+) -> Result<OAuthTokens, TokenRequestError> {
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -562,14 +634,11 @@ async fn refresh_with(
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("Token refresh failed: {}", e))?;
+        .map_err(TokenRequestError::Transport)?;
     if !resp.status().is_success() {
-        return Err(format!("Token refresh returned HTTP {}", resp.status()));
+        return Err(TokenRequestError::Status(resp.status(), String::new()));
     }
-    let token: TokenResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid refresh response: {}", e))?;
+    let token: TokenResponse = resp.json().await.map_err(TokenRequestError::Body)?;
     Ok(OAuthTokens {
         access_token: token.access_token,
         // Some servers omit refresh_token on refresh — keep the prior one.

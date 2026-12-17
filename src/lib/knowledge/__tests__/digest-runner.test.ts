@@ -1,0 +1,386 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  digestOne,
+  MAX_SOURCE_FAILURES,
+  MAX_UNREADABLE_ATTEMPTS,
+  MIN_SOURCE_CHARS,
+  runDigestQueue,
+  type DigestApi,
+  type DigestDeps,
+  type DigestOutcome,
+  type QueueDeps,
+  type SourceFailure,
+} from "../digest-runner";
+import { KNOWLEDGE_ERRORS, type DigestInput, type KnowledgeCandidate, type SourceText } from "../types";
+
+const LONG = "Riksbanken lämnar räntan oförändrad. ".repeat(40);
+
+function candidate(name: string): KnowledgeCandidate {
+  return { path: `/lib/Inbox/${name}.html`, title: name, kind: "html", id: `id-${name}`, size: 10, modifiedMs: 1 };
+}
+
+function sourceFor(c: KnowledgeCandidate, text = LONG): SourceText {
+  return { id: c.id, path: c.path, title: c.title, url: "https://example.com", kind: "html", text, truncated: false };
+}
+
+const GOOD_ANSWER = JSON.stringify({
+  summary: "The rate is unchanged.",
+  topics: [{ name: "Riksbanken", kind: "organization" }],
+  claims: [{ text: "The rate was left unchanged.", quote: "lämnar räntan oförändrad", topics: ["Riksbanken"] }],
+});
+
+interface FakeApi extends DigestApi {
+  saved: Array<{ path: string; id: string; digest: DigestInput }>;
+  skipped: Array<{ id: string; reason: string }>;
+}
+
+function fakeApi(overrides: Partial<DigestApi> = {}): FakeApi {
+  const api: FakeApi = {
+    saved: [],
+    skipped: [],
+    knowledgeSourceText: async (path) =>
+      sourceFor(candidate(path.replace("/lib/Inbox/", "").replace(".html", ""))),
+    knowledgeTopicNames: async () => ["Riksbanken"],
+    knowledgeSaveDigest: async (path, id, digest) => {
+      api.saved.push({ path, id, digest });
+      return { id, kept: digest.claims.length, dropped: 0 };
+    },
+    knowledgeMarkSkipped: async (_path, id, reason) => {
+      api.skipped.push({ id, reason });
+    },
+    ...overrides,
+  };
+  return api;
+}
+
+function deps(api: DigestApi, complete: (prompt: string) => Promise<string>): DigestDeps {
+  return { api, complete, modelLabel: "Test / model", unreadable: new Map() };
+}
+
+describe("digestOne", () => {
+  it("saves a digest with the model label and reports what was kept", async () => {
+    const api = fakeApi();
+    const complete = vi.fn(async (_prompt: string) => GOOD_ANSWER);
+    const outcome = await digestOne(candidate("a"), deps(api, complete));
+
+    expect(outcome).toEqual({ status: "saved", kept: 1, dropped: 0 });
+    expect(api.saved).toHaveLength(1);
+    expect(api.saved[0]).toMatchObject({ path: "/lib/Inbox/a.html", id: "id-a" });
+    expect(api.saved[0].digest.model).toBe("Test / model");
+    // The model was shown the document and the topics that already exist.
+    expect(complete.mock.calls[0][0]).toContain(LONG.trim());
+    expect(complete.mock.calls[0][0]).toContain("Riksbanken");
+  });
+
+  it("records a source with too little text without asking the model", async () => {
+    const c = candidate("short");
+    const api = fakeApi({ knowledgeSourceText: async () => sourceFor(c, "x".repeat(MIN_SOURCE_CHARS - 1)) });
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const onModelCall = vi.fn();
+
+    expect(await digestOne(c, { ...deps(api, complete), onModelCall })).toEqual({ status: "skipped", reason: "too-short" });
+    expect(complete).not.toHaveBeenCalled();
+    expect(onModelCall).not.toHaveBeenCalled();
+    expect(api.skipped).toEqual([{ id: "id-short", reason: "too-short" }]);
+  });
+
+  it("records an unsupported file, and only waits for one that is not downloaded", async () => {
+    const unsupported = fakeApi({
+      knowledgeSourceText: async () => {
+        throw new Error("knowledge:unsupported: pdf");
+      },
+    });
+    expect(await digestOne(candidate("p"), deps(unsupported, async () => GOOD_ANSWER))).toEqual({
+      status: "skipped",
+      reason: "unsupported",
+    });
+
+    const evicted = fakeApi({
+      knowledgeSourceText: async () => {
+        throw new Error("knowledge:not-downloaded");
+      },
+    });
+    expect(await digestOne(candidate("e"), deps(evicted, async () => GOOD_ANSWER))).toEqual({
+      status: "deferred",
+      reason: "not-downloaded",
+    });
+    expect(evicted.skipped).toEqual([]);
+  });
+
+  it("records a document the model found no content in", async () => {
+    const api = fakeApi();
+    const outcome = await digestOne(candidate("wall"), deps(api, async () => '{"summary":"","topics":[],"claims":[]}'));
+    expect(outcome).toEqual({ status: "skipped", reason: "no-content" });
+    expect(api.saved).toEqual([]);
+  });
+
+  it("fails on a model error and leaves no record", async () => {
+    const api = fakeApi();
+    const outcome = await digestOne(
+      candidate("a"),
+      deps(api, async () => {
+        throw new Error("401 invalid key");
+      }),
+    );
+    expect(outcome).toEqual({ status: "failed", error: "401 invalid key" });
+    expect(api.saved).toEqual([]);
+    expect(api.skipped).toEqual([]);
+  });
+
+  it("asks again after an unreadable answer, then gives the document up", async () => {
+    const api = fakeApi();
+    const shared = deps(api, async () => "Sorry, I cannot do that.");
+    const first = await digestOne(candidate("a"), shared);
+    expect(first.status).toBe("failed");
+    expect(api.skipped).toEqual([]);
+
+    let last: DigestOutcome = first;
+    for (let attempt = 2; attempt <= MAX_UNREADABLE_ATTEMPTS; attempt++) last = await digestOne(candidate("a"), shared);
+    expect(last).toEqual({ status: "skipped", reason: "unreadable-answer" });
+    expect(api.skipped).toEqual([{ id: "id-a", reason: "unreadable-answer" }]);
+  });
+
+  it("forgets earlier unreadable answers once one can be read", async () => {
+    const api = fakeApi();
+    const answers = ["nonsense", GOOD_ANSWER];
+    const shared = deps(api, async () => answers.shift() ?? GOOD_ANSWER);
+    await digestOne(candidate("a"), shared);
+    expect(shared.unreadable.get("id-a")).toBe(1);
+    await digestOne(candidate("a"), shared);
+    expect(shared.unreadable.has("id-a")).toBe(false);
+  });
+
+  it("defers when the file changed between reading and saving", async () => {
+    const api = fakeApi({
+      knowledgeSaveDigest: async () => {
+        throw new Error("knowledge:changed");
+      },
+    });
+    expect(await digestOne(candidate("a"), deps(api, async () => GOOD_ANSWER))).toEqual({
+      status: "deferred",
+      reason: "changed",
+    });
+  });
+
+  it("counts a model call at the moment it is made", async () => {
+    const api = fakeApi();
+    const onModelCall = vi.fn();
+    await digestOne(candidate("a"), { ...deps(api, async () => GOOD_ANSWER), onModelCall });
+    expect(onModelCall).toHaveBeenCalledTimes(1);
+  });
+  it("defers, rather than fails, when the file changed before it could be marked skipped", async () => {
+    const c = candidate("short");
+    const api = fakeApi({
+      knowledgeSourceText: async () => sourceFor(c, "too short"),
+      knowledgeMarkSkipped: async () => {
+        throw new Error(KNOWLEDGE_ERRORS.changed);
+      },
+    });
+    expect(await digestOne(c, deps(api, async () => "{}"))).toEqual({ status: "deferred", reason: "changed" });
+  });
+
+  it("waits when another Mac's record for the source has not been downloaded yet", async () => {
+    // Writing would replace that Mac's digest with this one — or with a skip marker.
+    const c = candidate("a");
+    const save = fakeApi({
+      knowledgeSaveDigest: async () => {
+        throw new Error(KNOWLEDGE_ERRORS.notDownloaded);
+      },
+    });
+    expect(await digestOne(c, deps(save, async () => GOOD_ANSWER))).toEqual({ status: "deferred", reason: "not-downloaded" });
+
+    const short = candidate("short");
+    const skip = fakeApi({
+      knowledgeSourceText: async () => sourceFor(short, "too short"),
+      knowledgeMarkSkipped: async () => {
+        throw new Error(KNOWLEDGE_ERRORS.notDownloaded);
+      },
+    });
+    expect(await digestOne(short, deps(skip, async () => "{}"))).toEqual({ status: "deferred", reason: "not-downloaded" });
+  });
+
+  it("lets any other failure to mark a skip surface as the store failing", async () => {
+    const c = candidate("short");
+    const api = fakeApi({
+      knowledgeSourceText: async () => sourceFor(c, "too short"),
+      knowledgeMarkSkipped: async () => {
+        throw new Error("records folder is read-only");
+      },
+    });
+    await expect(digestOne(c, deps(api, async () => "{}"))).rejects.toThrow("read-only");
+  });
+});
+
+describe("runDigestQueue", () => {
+  /** A queue over `names`; a source leaves it once saved or skipped. */
+  function queue(names: string[], complete: (prompt: string) => Promise<string>, options: Partial<QueueDeps> = {}) {
+    const pending = names.map(candidate);
+    let calls = 0;
+    const api = fakeApi({
+      knowledgeSaveDigest: async (_path, id, digest) => {
+        pending.splice(pending.findIndex((c) => c.id === id), 1);
+        return { id, kept: digest.claims.length, dropped: 0 };
+      },
+      knowledgeMarkSkipped: async (_path, id) => {
+        pending.splice(pending.findIndex((c) => c.id === id), 1);
+      },
+    });
+    const queueDeps: QueueDeps = {
+      ...deps(api, complete),
+      failures: new Map(),
+      candidates: async (limit) => pending.slice(0, limit),
+      callsLeft: () => 100 - calls,
+      shouldContinue: () => true,
+      onModelCall: () => {
+        calls += 1;
+      },
+      ...options,
+    };
+    return { queueDeps, pending, calls: () => calls };
+  }
+
+  it("digests everything, one at a time, and reports done", async () => {
+    let running = 0;
+    let overlapped = false;
+    const { queueDeps, pending } = queue(["a", "b", "c"], async () => {
+      running += 1;
+      if (running > 1) overlapped = true;
+      await Promise.resolve();
+      running -= 1;
+      return GOOD_ANSWER;
+    });
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 3, skipped: 0 });
+    expect(pending).toEqual([]);
+    expect(overlapped).toBe(false);
+  });
+
+  it("stops at the day's allowance and leaves the rest", async () => {
+    let calls = 0;
+    const { queueDeps, pending } = queue(["a", "b", "c"], async () => GOOD_ANSWER, {
+      callsLeft: () => 2 - calls,
+      onModelCall: () => {
+        calls += 1;
+      },
+    });
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "limit", saved: 2, skipped: 0 });
+    expect(pending.map((c) => c.id)).toEqual(["id-c"]);
+  });
+
+  it("stops when told to, before starting the next document", async () => {
+    let go = true;
+    const { queueDeps } = queue(["a", "b"], async () => GOOD_ANSWER, {
+      shouldContinue: () => go,
+      onOutcome: () => {
+        go = false;
+      },
+    });
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "stopped", saved: 1, skipped: 0 });
+  });
+
+  it("gives up for now after two failures in a row", async () => {
+    const complete = vi.fn(async () => {
+      throw new Error("no credit");
+    });
+    const { queueDeps } = queue(["a", "b", "c"], complete);
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "failing", saved: 0, skipped: 0, error: "no credit" });
+    expect(complete).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not count failures that have a success between them", async () => {
+    const answers: Array<string | Error> = [new Error("blip"), GOOD_ANSWER, new Error("blip"), GOOD_ANSWER];
+    const { queueDeps } = queue(["a", "b", "c", "d"], async () => {
+      const next = answers.shift();
+      if (next instanceof Error) throw next;
+      return next ?? GOOD_ANSWER;
+    });
+    // a and c fail once each and are set aside for this pass; b and d are saved.
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 2, skipped: 0 });
+  });
+
+  it("does not offer a deferred source again in the same pass", async () => {
+    const started: string[] = [];
+    const { queueDeps } = queue(["a"], async () => GOOD_ANSWER, {
+      onStart: (c) => started.push(c.id),
+    });
+    queueDeps.api = {
+      ...queueDeps.api,
+      knowledgeSourceText: async () => {
+        throw new Error("knowledge:not-downloaded");
+      },
+    };
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 0, skipped: 0 });
+    expect(started).toEqual(["id-a"]);
+  });
+
+  describe("documents that keep failing", () => {
+    /** A queue where the documents in `poison` always fail and the rest are
+     *  read fine. `failures` is shared by every pass, as the store's is. */
+    function poisoned(names: string[], poison: string[], failures = new Map<string, SourceFailure>()) {
+      const started: string[] = [];
+      let current = "";
+      const made = queue(
+        names,
+        async () => {
+          if (poison.includes(current)) throw new Error("too long for this model");
+          return GOOD_ANSWER;
+        },
+        {
+          failures,
+          onStart: (c) => {
+            current = c.id;
+            started.push(c.id);
+          },
+        },
+      );
+      return { ...made, started, failures };
+    }
+
+    it("reads what is behind them on the next pass instead of stopping at the head again", async () => {
+      const { queueDeps, started, pending } = poisoned(["bad1", "bad2", "c", "d"], ["id-bad1", "id-bad2"]);
+
+      // First pass: nothing to tell these from an outage, so it stops.
+      expect((await runDigestQueue(queueDeps)).end).toBe("failing");
+      expect(started).toEqual(["id-bad1", "id-bad2"]);
+
+      // Second pass: the two go to the back, and the rest is read.
+      started.length = 0;
+      const second = await runDigestQueue(queueDeps);
+      expect(started).toEqual(["id-c", "id-d", "id-bad1", "id-bad2"]);
+      expect(second).toMatchObject({ end: "failing", saved: 2 });
+      expect(pending.map((c) => c.id)).toEqual(["id-bad1", "id-bad2"]);
+    });
+
+    it("stops asking for them once the connection is known to work", async () => {
+      const { queueDeps, calls } = poisoned(["bad1", "bad2", "c"], ["id-bad1", "id-bad2"]);
+      const ends: string[] = [];
+      for (let pass = 0; pass < 6; pass += 1) ends.push((await runDigestQueue(queueDeps)).end);
+
+      // Each failing document: once before anything was known, then
+      // MAX_SOURCE_FAILURES times with the connection proven. Plus the good one.
+      expect(calls()).toBe(2 * (1 + MAX_SOURCE_FAILURES) + 1);
+      expect(ends.slice(-2)).toEqual(["done", "done"]);
+    });
+
+    it("gives up on none of them while nothing is being answered", async () => {
+      const { queueDeps, failures, started } = poisoned(["a", "b", "c"], ["id-a", "id-b", "id-c"]);
+      for (let pass = 0; pass < 8; pass += 1) expect((await runDigestQueue(queueDeps)).end).toBe("failing");
+
+      // An outage: every pass still tries, and no document is blamed.
+      expect([...failures.values()].every((f) => f.blamed === 0)).toBe(true);
+      expect(new Set(started)).toEqual(new Set(["id-a", "id-b", "id-c"]));
+    });
+
+    it("clears a document's failures when it is read after all", async () => {
+      const failures = new Map<string, SourceFailure>([["id-a", { suspect: true, blamed: 1 }]]);
+      const { queueDeps } = poisoned(["a"], [], failures);
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 1, skipped: 0 });
+      expect(failures.has("id-a")).toBe(false);
+    });
+
+    it("blames a document that fails right after another was read", async () => {
+      const { queueDeps, failures } = poisoned(["c", "bad"], ["id-bad"]);
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 1, skipped: 0 });
+      expect(failures.get("id-bad")).toEqual({ suspect: true, blamed: 1 });
+    });
+  });
+});

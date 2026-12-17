@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { SUPPORTED_LOCALES } from "../i18n";
+import { USAGE_DESCRIPTIONS } from "../../../src-tauri/ios/integrate-share-extension.mjs";
 
 /**
  * The iOS permission prompts are localised, and stay in step (#990).
@@ -13,7 +14,7 @@ import { SUPPORTED_LOCALES } from "../i18n";
  * existed for the app target.
  *
  * That leaves the same sentence in three places with nothing binding them:
- * the English `.lproj`, the value `integrate-share-extension.py` writes into
+ * the English `.lproj`, the value `integrate-share-extension.mjs` writes into
  * the generated Info.plist (the fallback for every language with no `.lproj`),
  * and `src-tauri/Info.plist` (macOS). Edit one and a device in a third
  * language consents to different words from an English one, with nothing
@@ -38,16 +39,10 @@ function parseStrings(path: string): Record<string, string> {
  * English-only prompt #990 fixed, with all four of these tests green.
  */
 const REQUIRED_KEYS = (() => {
-  const integrator = readFileSync(
-    resolve(REPO, "src-tauri/ios/integrate-share-extension.py"),
-    "utf8",
-  );
-  // ASSIGNMENTS only — `app_info["NS…UsageDescription"] = …`. Matching every
-  // mention would let a comment ("we deliberately do not request
-  // NSCameraUsageDescription") demand a string nothing declares.
-  const declared = [...integrator.matchAll(/app_info\[["'](NS\w+UsageDescription)["']\]\s*=/g)].map(
-    (m) => m[1],
-  );
+  // What the integrator actually writes, not every key its comments mention:
+  // a remark ("we deliberately do not request NSCameraUsageDescription")
+  // must not demand a string nothing declares.
+  const declared = Object.keys(USAGE_DESCRIPTIONS);
   // Union with whatever the English bundle already carries, so a key that
   // reaches the Info.plist by another route — Tauri's own plist merge, a hand
   // edit — is still required in every language rather than silently exempt.
@@ -81,17 +76,14 @@ describe("iOS usage descriptions", () => {
     // .lproj is shown, so a drift between them means two users consent to
     // different sentences.
     const english = parseStrings(resolve(APP_RESOURCES, "en.lproj/InfoPlist.strings"));
-    const integrator = readFileSync(
-      resolve(REPO, "src-tauri/ios/integrate-share-extension.py"),
-      "utf8",
-    );
+    const written = Object.values(USAGE_DESCRIPTIONS);
     const macPlist = readFileSync(resolve(REPO, "src-tauri/Info.plist"), "utf8");
 
     for (const key of REQUIRED_KEYS) {
       const text = english[key];
       expect(
-        integrator.includes(text),
-        `${key} in en.lproj does not match the value integrate-share-extension.py writes`,
+        written.includes(text),
+        `${key} in en.lproj does not match the value integrate-share-extension.mjs writes`,
       ).toBe(true);
       expect(
         macPlist.includes(text),

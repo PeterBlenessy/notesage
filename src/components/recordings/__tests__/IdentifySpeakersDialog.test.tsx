@@ -53,6 +53,20 @@ vi.mock("@/hooks/useMeetingRecording", () => ({
 
 const toastSuccess = toast.success as ReturnType<typeof vi.fn>;
 const toastError = toast.error as ReturnType<typeof vi.fn>;
+
+/**
+ * Error toasts about the thing under test.
+ *
+ * The storage layer raises one of its own — "Some saved data could not be
+ * loaded" — 1.5 s after this file's stores first try to read a store file the
+ * mock does not have (`READ_FAILURE_TOAST_DELAY_MS` in `tauri-storage.ts`).
+ * Which test that lands in depends on how fast the earlier ones ran, so a
+ * bare "no error toast" assertion fails on a loaded machine for a reason that
+ * has nothing to do with what it is checking.
+ */
+function errorToasts(): unknown[][] {
+  return toastError.mock.calls.filter(([message]) => message !== "Some saved data could not be loaded");
+}
 const toastInfo = toast.info as ReturnType<typeof vi.fn>;
 
 for (const m of ["hasPointerCapture", "releasePointerCapture", "setPointerCapture", "scrollIntoView"] as const) {
@@ -455,7 +469,7 @@ describe("Identify speakers — the analysis job", () => {
 
     await waitFor(() => expect(dialog.getAttribute("data-view")).toBe("setup"));
     expect(within(dialog).queryByTestId("identify-error")).toBeNull();
-    expect(toastError).not.toHaveBeenCalled();
+    expect(errorToasts()).toEqual([]);
     expect(useSpeakersStore.getState().prepared).toEqual({});
     expect(preparedAnalysisDirs()).toEqual([]);
   });
@@ -1317,7 +1331,7 @@ describe("Identify speakers automatically after transcription", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
     expect(backend.argsOf("analyze_speakers")).toHaveLength(0);
-    expect(toastError).not.toHaveBeenCalled();
+    expect(errorToasts()).toEqual([]);
     expect(useSpeakersStore.getState().jobErrors).toEqual({});
   });
 });

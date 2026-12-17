@@ -52,9 +52,18 @@ check("a folder that no longer exists", missing, shouldThrow: true)
 let container = fm.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Mobile Documents/iCloud~com~notesage~app/Documents")
 let marker = container.appendingPathComponent(".notesage/library.json")
-let migrated = (try? Data(contentsOf: marker))
-    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-    .map { !(($0?["migratedFrom"] as? String) ?? "").isEmpty } ?? false
+// Spelled out step by step. As one chain of `flatMap`/`map` over `try?` and
+// `as?` this compiled to `Bool` with Xcode 26.6 and to `Bool?` with Xcode 26.3
+// (how many optionals `try? … as? …` flattens to differs between them), which
+// failed this check on the macOS 15 backup runner and nowhere else.
+let migrated: Bool = {
+    guard let data = try? Data(contentsOf: marker),
+          let object = try? JSONSerialization.jsonObject(with: data),
+          let json = object as? [String: Any],
+          let from = json["migratedFrom"] as? String
+    else { return false }
+    return !from.isEmpty
+}()
 
 if migrated {
     print("note: this Mac's library HAS migrated into the container")

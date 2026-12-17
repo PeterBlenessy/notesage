@@ -521,7 +521,7 @@ pub fn query_filenames(
 
 /// Build an FTS5 query string from user input.
 /// Appends * to the last token for prefix matching.
-fn build_fts_query(input: &str) -> String {
+pub(crate) fn build_fts_query(input: &str) -> String {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     if tokens.is_empty() {
         return String::new();

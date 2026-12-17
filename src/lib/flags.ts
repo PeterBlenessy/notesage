@@ -69,6 +69,28 @@ export const FLAGS = {
     introducedIn: "0.57.0",
     default: false,
   },
+  /**
+   * Knowledge: Inbox captures are read by a model and kept as topics and
+   * claims, each claim tied to the passage it came from.
+   *
+   * Flagged because turning it on starts SENDING DOCUMENTS TO THE AI
+   * CONNECTION without a prompt per document — that is the feature, and it is
+   * also the thing nobody should discover by accident. Off, nothing is read
+   * and the Knowledge row is not shown; what was already learned stays on
+   * disk untouched.
+   */
+  knowledge: {
+    stage: "experimental",
+    summary: "Turn Inbox captures into knowledge",
+    details:
+      "New items in the Inbox are read by the AI connection you use for " +
+      "Agent Tasks and kept as topics and claims, each linked to the exact " +
+      "passage it came from. This sends the text of every processed document " +
+      "to that connection, up to a daily limit you can change. Turn this on, " +
+      "then open Knowledge in the sidebar to see progress and what it found.",
+    introducedIn: "0.68.0",
+    default: false,
+  },
 } as const satisfies Record<string, FlagSpec>;
 
 export type FlagId = keyof typeof FLAGS;

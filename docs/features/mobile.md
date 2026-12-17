@@ -433,7 +433,7 @@ be the iOS exception is the whole product's behaviour.
   this per call site — the guards were mutation-tested, since this file has
   repeatedly shipped tests that passed for the wrong reason.
 - **Share Extension wiring is scripted.** `tauri ios init` cannot create
-  extension targets; `src-tauri/ios/integrate-share-extension.py` adds the
+  extension targets; `src-tauri/ios/integrate-share-extension.mjs` adds the
   `NotesageShare` app-extension target to the generated xcodegen project
   (sources, bridging header, a cargo phase building the capture staticlib for
   the SDK's triple, App Group entitlements on BOTH targets, version keys
@@ -1408,7 +1408,7 @@ hidden on iOS, so we cover it instead):
 
 The storyboard and the `LaunchLogo` imageset live in
 `src-tauri/ios/LaunchAssets/` and are re-applied by
-`integrate-share-extension.py` on every integration, because `tauri ios init`
+`integrate-share-extension.mjs` on every integration, because `tauri ios init`
 regenerates both from its own templates.
 
 **Verify with video, never screenshots.** The flash is 20–100 ms; polling
@@ -1477,7 +1477,7 @@ reviewer: a card on the Inbox listing once the Inbox holds an item, or the
 *Badge unread count* / *Notify about new items* rows in the root "…" menu.
 The demo path above (grant a local folder, browse, read) never shows it.
 The microphone is declared (`NSMicrophoneUsageDescription`, written into
-the app target by `integrate-share-extension.py`) and asked for only when
+the app target by `integrate-share-extension.mjs`) and asked for only when
 the reviewer starts a recording themselves (*New Recording* under the "+");
 recording never starts on its own and the audio never leaves the device
 except through the user's own iCloud Drive. No camera, photo library,
@@ -1524,7 +1524,7 @@ the third is not optional: with the category alone iOS gives a backgrounded app
 the ordinary ~30 s grace period and then SUSPENDS it, so playback dies shortly
 after the screen locks — the feature silently broken in exactly the case it
 exists for. The background mode is declared from
-`integrate-share-extension.py` (the app plist is generated), and verified
+`integrate-share-extension.mjs` (the app plist is generated), and verified
 present in the built `.app`. The mode makes speech duck politely against
 navigation prompts rather than fight them.
 
@@ -1688,4 +1688,4 @@ bad voice" and falls back — selection is verifiable, audible output is not.
 | `src-tauri/src/commands/ios_library.rs` | iOS commands (cfg-gated) |
 | `src-tauri/crates/notesage-capture/` | Pure capture-note builder + tests (C ABI for the Share Extension) |
 | `src-tauri/crates/tauri-plugin-notesage-ios/` | The Tauri bridge as a plugin crate (`LibraryAccess.swift` + `NotesageIosPlugin.swift` in its Swift package) — wired automatically by `tauri ios init` via `.ios_path()` |
-| `src-tauri/ios/` | Share Extension sources + `integrate-share-extension.py` (extension wiring) + `make-ios-icon.py` (icon set) + wiring README |
+| `src-tauri/ios/` | Share Extension sources + `integrate-share-extension.mjs` (extension wiring) + `make-ios-icon.py` (icon set) + wiring README |

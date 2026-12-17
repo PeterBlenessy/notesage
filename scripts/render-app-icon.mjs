@@ -127,7 +127,7 @@ if (existsSync(appIconSet)) {
 // The launch logo's canonical home is `src-tauri/ios/LaunchAssets/`, NOT the
 // generated catalogue.
 //
-// `integrate-share-extension.py`'s `sync_launch_assets()` runs on every build
+// `integrate-share-extension.mjs`'s `syncLaunchAssets()` runs on every build
 // and does `rmtree` + `copytree` from LaunchAssets over the generated imageset
 // — it has to, because `tauri ios init` would otherwise drop the launch logo
 // (#675). So anything written to `gen/` is deleted before the build reads it.

@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
+use super::hf_account::{self, HfAccount};
 use super::local_inference::LocalInferenceState;
+use super::model_providers::llm_download::{self, is_gguf, partial_path};
+use super::transcribe::model_download::Tuning;
 
 // Re-export submodule types so existing `use super::model_management::*` paths keep working.
 pub use super::model_providers::binary_resolution::{
@@ -314,115 +317,54 @@ async fn download_model_inner(
     entry: &CatalogEntry,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    use futures::StreamExt;
-
-    std::fs::create_dir_all(models_dir)
-        .map_err(|e| format!("Failed to create models directory: {}", e))?;
-
-    let final_path = models_dir.join(&entry.filename);
-    let temp_path = models_dir.join(format!("{}.downloading", &entry.filename));
-
-    let _ = std::fs::remove_file(&temp_path);
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let response = client
-        .get(&entry.huggingface_url)
-        .send()
-        .await
-        .map_err(|e| format!("Download failed: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("Download failed with status: {}", response.status()));
-    }
-
-    let total = response.content_length().unwrap_or(entry.size_bytes);
-    let mut downloaded: u64 = 0;
-    let mut file = std::fs::File::create(&temp_path)
-        .map_err(|e| format!("Failed to create temp file: {}", e))?;
-
-    let mut stream = response.bytes_stream();
-    let mut last_percent: u64 = 0;
-
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err("Download cancelled".to_string());
-        }
-
-        let chunk = chunk.map_err(|e| format!("Download error: {}", e))?;
-        use std::io::Write;
-        file.write_all(&chunk)
-            .map_err(|e| format!("Write error: {}", e))?;
-
-        downloaded += chunk.len() as u64;
-
-        let percent = if total > 0 { (downloaded * 100) / total } else { 0 };
-        if percent != last_percent {
-            last_percent = percent;
-            let _ = app.emit(
-                "local-model-download-progress",
-                serde_json::json!({
-                    "model": entry.id,
-                    "downloaded": downloaded,
-                    "total": total
-                }),
-            );
-        }
-    }
-
-    drop(file);
-    std::fs::rename(&temp_path, &final_path)
-        .map_err(|e| format!("Failed to finalize download: {}", e))?;
-
-    log::info!(target: "notesage::local_ai", "Downloaded model '{}' ({} bytes)", entry.id, downloaded);
+    // Throttled inside the download engine (about ten a second).
+    let mut on_progress = |downloaded: u64, total: u64| {
+        let _ = app.emit(
+            "local-model-download-progress",
+            serde_json::json!({
+                "model": entry.id,
+                "downloaded": downloaded,
+                // The catalogue's size when the server announced none.
+                "total": if total > 0 { total } else { entry.size_bytes }
+            }),
+        );
+    };
+    llm_download::download_model_files(
+        models_dir,
+        entry,
+        cancel,
+        hf_account::global(),
+        Tuning::default(),
+        &mut on_progress,
+    )
+    .await?;
 
     // Auto-parse GGUF header and cache metadata (Task 9)
-    if entry.filename.ends_with(".gguf") {
-        super::model_metadata::parse_and_cache_gguf_for_model(&entry.id, &final_path);
+    if is_gguf(&entry.filename) {
+        super::model_metadata::parse_and_cache_gguf_for_model(&entry.id, &models_dir.join(&entry.filename));
     }
-
-    // Download mmproj file for vision models (needed by llama-server --mmproj)
-    if let (Some(ref mmproj_filename), Some(ref mmproj_url)) = (&entry.mmproj_filename, &entry.mmproj_url) {
-        let mmproj_path = models_dir.join(mmproj_filename);
-        if !mmproj_path.exists() {
-            log::info!(target: "notesage::local_ai", "Downloading mmproj for '{}': {}", entry.id, mmproj_filename);
-            let mmproj_temp = models_dir.join(format!("{}.downloading", mmproj_filename));
-            let _ = std::fs::remove_file(&mmproj_temp);
-
-            let mmproj_resp = client.get(mmproj_url).send().await
-                .map_err(|e| format!("mmproj download failed: {}", e))?;
-            if !mmproj_resp.status().is_success() {
-                log::warn!(target: "notesage::local_ai", "mmproj download failed with status {}", mmproj_resp.status());
-                return Ok(()); // Non-fatal — model itself is usable without vision
-            }
-
-            let mut mmproj_stream = mmproj_resp.bytes_stream();
-            let mut mmproj_file = std::fs::File::create(&mmproj_temp)
-                .map_err(|e| format!("Failed to create mmproj temp file: {}", e))?;
-            while let Some(chunk) = mmproj_stream.next().await {
-                if cancel.load(Ordering::Relaxed) {
-                    drop(mmproj_file);
-                    let _ = std::fs::remove_file(&mmproj_temp);
-                    return Ok(()); // Model is already downloaded, just skip mmproj
-                }
-                let chunk = chunk.map_err(|e| format!("mmproj download error: {}", e))?;
-                use std::io::Write;
-                mmproj_file.write_all(&chunk)
-                    .map_err(|e| format!("mmproj write error: {}", e))?;
-            }
-            drop(mmproj_file);
-            std::fs::rename(&mmproj_temp, &mmproj_path)
-                .map_err(|e| format!("Failed to finalize mmproj download: {}", e))?;
-            log::info!(target: "notesage::local_ai", "Downloaded mmproj '{}'", mmproj_filename);
-        }
-    }
-
     Ok(())
+}
+
+/// Delete partial downloads nothing can continue: of a custom model that has
+/// been removed, or of a file the catalogue no longer lists. The partial
+/// download of a model that is still offered is kept, since continuing it is
+/// the point. Run once at startup; returns the names removed.
+pub fn remove_unresumable_partial_files(models_dir: &std::path::Path) -> Vec<String> {
+    let mut filenames = Vec::new();
+    for (entry, _) in get_all_models(models_dir) {
+        filenames.push(entry.filename);
+        filenames.extend(entry.mmproj_filename);
+    }
+    llm_download::remove_unresumable_partial_files(models_dir, &filenames)
+}
+
+/// Remove what a download of `filename` left unfinished. Not while that
+/// download is running: it is still writing the file.
+fn remove_partial_download(state: &LocalInferenceState, model_id: &str, filename: &str) {
+    if !state.is_downloading(model_id) {
+        let _ = std::fs::remove_file(partial_path(state.models_dir(), filename));
+    }
 }
 
 #[tauri::command]
@@ -456,6 +398,7 @@ pub async fn delete_local_model(
             .map_err(|e| format!("Failed to delete model: {}", e))?;
         log::info!(target: "notesage::local_ai", "Deleted model '{}'", model_id);
     }
+    remove_partial_download(&state, &model_id, &entry.filename);
 
     Ok(())
 }
@@ -463,6 +406,67 @@ pub async fn delete_local_model(
 // ---------------------------------------------------------------------------
 // Custom model management
 // ---------------------------------------------------------------------------
+
+/// What a custom model URL must be, said to the user when it is not.
+const CUSTOM_URL_HELP: &str = "Enter the https:// download URL of a .gguf file, for example https://huggingface.co/<owner>/<repo>/resolve/main/<file>.gguf";
+
+/// Check a custom model URL and return the URL to download from and the
+/// name of the file.
+///
+/// Any `https` host is allowed (only the Hugging Face token is restricted to
+/// Hugging Face); the path has to name a `.gguf` file, whatever query
+/// follows it. A Hugging Face link to the file's page (`/blob/`) is turned
+/// into the link to the file (`/resolve/`): the page is HTML, which the
+/// download would then reject as not being a model.
+fn custom_model_url(raw: &str) -> Result<(String, String), String> {
+    let help = || CUSTOM_URL_HELP.to_string();
+    let mut url = url::Url::parse(raw.trim()).map_err(|_| help())?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err(help());
+    }
+    if hf_account::is_hf_url(url.as_str()) {
+        let segments: Vec<String> = url
+            .path_segments()
+            .map(|s| s.map(str::to_string).collect())
+            .unwrap_or_default();
+        if segments.get(2).map(String::as_str) == Some("blob") {
+            let mut path = segments;
+            path[2] = "resolve".to_string();
+            url.set_path(&path.join("/"));
+        }
+    }
+    let segment = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+    // Decoded, so the name on disk (and the id derived from it) is the
+    // file's own name; a decoded separator must not get into a path.
+    let filename = urlencoding::decode(segment)
+        .map(|name| name.into_owned())
+        .unwrap_or_else(|_| segment.to_string());
+    let stem_len = filename.len().saturating_sub(".gguf".len());
+    if !is_gguf(&filename)
+        || stem_len == 0
+        || filename.starts_with('.')
+        || filename.contains(['/', '\\', '\0'])
+    {
+        return Err(help());
+    }
+    Ok((url.to_string(), filename))
+}
+
+/// The size of the file at `url`, from a HEAD request made as `account`
+/// when the URL is a Hugging Face one. 0 when it cannot be told: the model
+/// can still be added, and the download finds out.
+async fn probe_size(account: &HfAccount, client: &reqwest::Client, url: &str) -> u64 {
+    match account.send(client.head(url)).await {
+        Ok(response) if response.status().is_success() => response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or_else(|| response.content_length())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
 
 #[tauri::command]
 pub async fn add_custom_local_model(
@@ -480,17 +484,7 @@ pub async fn add_custom_local_model(
     license: Option<String>,
     base_model: Option<String>,
 ) -> Result<LocalModelInfo, String> {
-    // Validate URL
-    if !url.contains("huggingface.co") && !url.ends_with(".gguf") {
-        return Err("URL must point to a .gguf file (Hugging Face recommended)".to_string());
-    }
-
-    // Derive filename from URL
-    let filename = url
-        .split('/')
-        .next_back()
-        .unwrap_or("custom-model.gguf")
-        .to_string();
+    let (url, filename) = custom_model_url(&url)?;
 
     // Derive ID from filename (lowercase, stripped of extension)
     let id = filename
@@ -509,8 +503,11 @@ pub async fn add_custom_local_model(
         .map_err(|e| format!("Failed to create models directory: {}", e))?;
 
     // Probe the URL to get file size (HEAD request)
-    let size_bytes = match reqwest::Client::new().head(&url).send().await {
-        Ok(resp) => resp.content_length().unwrap_or(0),
+    let size_bytes = match hf_account::client_builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(client) => probe_size(hf_account::global(), &client, &url).await,
         Err(_) => 0,
     };
 
@@ -642,6 +639,7 @@ pub async fn remove_custom_local_model(
             std::fs::remove_file(&path)
                 .map_err(|e| format!("Failed to delete model file: {}", e))?;
         }
+        remove_partial_download(&state, &model_id, &entry.filename);
     }
 
     // Remove from custom-models.json
@@ -660,6 +658,134 @@ pub async fn remove_custom_local_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_model_url_must_be_https_and_name_a_gguf_file() {
+        // What the app itself builds (`hf_search` download URLs), and what
+        // Hugging Face's own "copy download link" gives.
+        for (url, filename) in [
+            (
+                "https://huggingface.co/bartowski/google_gemma-4-E4B-it-GGUF/resolve/main/google_gemma-4-E4B-it-Q4_K_M.gguf",
+                "google_gemma-4-E4B-it-Q4_K_M.gguf",
+            ),
+            (
+                "https://huggingface.co/owner/repo/resolve/main/model-Q4_K_M.gguf?download=true",
+                "model-Q4_K_M.gguf",
+            ),
+            ("https://huggingface.co/owner/repo/resolve/main/sub/dir/model.gguf", "model.gguf"),
+            ("https://huggingface.co/owner/repo/resolve/main/MODEL.GGUF", "MODEL.GGUF"),
+            // Any https host: only the token is restricted to Hugging Face.
+            ("https://models.example.com/files/model-Q8_0.gguf", "model-Q8_0.gguf"),
+            ("https://example.com:8443/m.gguf#fragment", "m.gguf"),
+        ] {
+            let (stored, name) = custom_model_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(name, filename, "{url}");
+            assert_eq!(stored, url, "{url}");
+        }
+
+        // Pasted with whitespace around it.
+        let (stored, _) = custom_model_url("  https://huggingface.co/o/r/resolve/main/m.gguf\n").unwrap();
+        assert_eq!(stored, "https://huggingface.co/o/r/resolve/main/m.gguf");
+
+        // A name with a space, as the search results give it and as a
+        // browser encodes it: the same file name, and so the same model id.
+        let (stored, name) = custom_model_url("https://huggingface.co/o/r/resolve/main/my model.gguf").unwrap();
+        assert_eq!(name, "my model.gguf");
+        assert_eq!(stored, "https://huggingface.co/o/r/resolve/main/my%20model.gguf");
+        let (_, name) = custom_model_url("https://huggingface.co/o/r/resolve/main/my%20model.gguf").unwrap();
+        assert_eq!(name, "my model.gguf");
+
+        for bad in [
+            "",
+            "model.gguf",
+            "not a url",
+            // Not https.
+            "http://huggingface.co/owner/repo/resolve/main/model.gguf",
+            "ftp://example.com/model.gguf",
+            "file:///Users/me/model.gguf",
+            // Not a .gguf file (these used to pass for merely mentioning
+            // Hugging Face).
+            "https://huggingface.co/owner/repo",
+            "https://huggingface.co/owner/repo/resolve/main/model.safetensors",
+            "https://huggingface.co/owner/repo/resolve/main/model.bin?file=model.gguf",
+            "https://example.com/huggingface.co",
+            "https://example.com/.gguf",
+            "https://example.com/dir.gguf/",
+            // A separator smuggled into the file name.
+            "https://example.com/..%2F..%2Fevil.gguf",
+            "https://example.com/a%5Cb.gguf",
+        ] {
+            assert_eq!(custom_model_url(bad), Err(CUSTOM_URL_HELP.to_string()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_hugging_face_page_link_becomes_the_file_link() {
+        let (stored, name) =
+            custom_model_url("https://huggingface.co/owner/repo/blob/main/model-Q4_K_M.gguf").unwrap();
+        assert_eq!(stored, "https://huggingface.co/owner/repo/resolve/main/model-Q4_K_M.gguf");
+        assert_eq!(name, "model-Q4_K_M.gguf");
+        // Only on Hugging Face, and only in that position.
+        let (stored, _) = custom_model_url("https://example.com/owner/repo/blob/main/model.gguf").unwrap();
+        assert_eq!(stored, "https://example.com/owner/repo/blob/main/model.gguf");
+        let (stored, _) = custom_model_url("https://huggingface.co/owner/repo/resolve/main/blob/model.gguf").unwrap();
+        assert_eq!(stored, "https://huggingface.co/owner/repo/resolve/main/blob/model.gguf");
+    }
+
+    #[tokio::test]
+    async fn the_size_probe_is_made_as_the_signed_in_user() {
+        use super::super::hf_account::test_support::{account_for, serve, MockResponse};
+
+        let server = serve(|request| {
+            if request.header("authorization") == Some("Bearer good") {
+                MockResponse::bytes(200, vec![0u8; 12_345])
+            } else {
+                MockResponse::status(401)
+            }
+        });
+        let client = hf_account::client_builder().no_proxy().build().unwrap();
+        let url = format!("{}/owner/gated/resolve/main/model.gguf", server.origin);
+
+        let account = account_for(&server, Some("good"));
+        assert_eq!(probe_size(&account, &client, &url).await, 12_345);
+        let request = server.requests().pop().unwrap();
+        assert_eq!(request.method, "HEAD");
+        assert_eq!(request.header("authorization"), Some("Bearer good"));
+
+        // Refused, or unreachable: unknown, and adding the model goes on.
+        let anonymous = account_for(&server, None);
+        assert_eq!(probe_size(&anonymous, &client, &url).await, 0);
+        assert_eq!(probe_size(&account, &client, "http://127.0.0.1:1/model.gguf").await, 0);
+    }
+
+    #[test]
+    fn partial_downloads_of_offered_models_survive_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let curated = load_curated_catalog();
+        let offered = &curated[0];
+        let with_mmproj = curated.iter().find(|e| e.mmproj_filename.is_some()).unwrap();
+        let mmproj = with_mmproj.mmproj_filename.clone().unwrap();
+        std::fs::write(
+            dir.path().join("custom-models.json"),
+            r#"[{"id":"mine","name":"Mine","filename":"mine-Q4_K_M.gguf","size_bytes":0,
+                "ram_required_bytes":0,"description":"","huggingface_url":"https://example.com/mine-Q4_K_M.gguf"}]"#,
+        )
+        .unwrap();
+        let keep = [
+            format!("{}.downloading", offered.filename),
+            format!("{mmproj}.downloading"),
+            "mine-Q4_K_M.gguf.downloading".to_string(),
+        ];
+        for name in keep.iter().map(String::as_str).chain(["removed-model.gguf.downloading", "mine-Q4_K_M.gguf"]) {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+
+        assert_eq!(remove_unresumable_partial_files(dir.path()), vec!["removed-model.gguf.downloading"]);
+        for name in &keep {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
+        assert!(dir.path().join("mine-Q4_K_M.gguf").exists());
+    }
 
     #[test]
     fn test_jinja_flag_added_when_tool_calling_supported() {

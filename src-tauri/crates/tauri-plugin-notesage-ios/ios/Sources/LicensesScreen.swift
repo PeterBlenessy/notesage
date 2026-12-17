@@ -154,7 +154,7 @@ final class LicensesScreen: UIViewController {
   /// Read the generated catalogue out of the app bundle.
   ///
   /// A missing or unreadable file is a packaging fault — the resource is wired
-  /// into the Xcode project by `src-tauri/ios/integrate-share-extension.py` —
+  /// into the Xcode project by `src-tauri/ios/integrate-share-extension.mjs` —
   /// and it surfaces on screen rather than as an empty list, because an empty
   /// list looks like "nothing to acknowledge", which is the opposite of true.
   /// A packaging fault, carrying the sentence shown on screen.

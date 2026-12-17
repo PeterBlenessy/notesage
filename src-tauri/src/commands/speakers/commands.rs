@@ -151,6 +151,8 @@ async fn download_models_inner(app: &AppHandle, cancel: &AtomicBool) -> Result<(
             catalogue_size: Some(model.size_bytes),
             sha256: Some(model.sha256.to_string()),
             magic: None,
+            // GitHub releases: no account is involved.
+            send: None,
         };
         log::info!(target: "notesage::speakers", "Downloading voice model '{}' from {}", model.id, spec.url);
         let mut on_progress = |downloaded: u64, total: u64| {

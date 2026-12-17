@@ -486,6 +486,7 @@ export async function setupTauriMock(page: Page, options: TauriMockOptions = {})
         network_proxy_status: () => [],
         stop_local_server: () => null,
         list_local_models: () => [],
+        hf_account_status: () => ({ configured: true, signedIn: false, username: null, name: null, needsSignIn: false }),
         get_system_memory: () => ({ total_bytes: 16_000_000_000, available_bytes: 8_000_000_000 }),
 
         // Sync

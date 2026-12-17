@@ -1,0 +1,1350 @@
+//! Knowledge: documents digested into topics and claims, every claim backed
+//! by a quote that is verified against its source.
+//!
+//! The model call happens in the frontend. This module owns the rest:
+//!
+//! - `text.rs`: the text a source is digested from, and a source's identity
+//!   (the SHA-256 of its content, the same hash the index stores);
+//! - `verify.rs`: quote verification, the trust guarantee of the feature;
+//! - `records.rs`: the digests as JSON records in the library's hidden
+//!   `.notesage/knowledge/sources/` folder. These are the durable truth and
+//!   travel between devices with the library (iCloud);
+//! - `db.rs`: `~/.notesage/knowledge.db`, derived from the records on each
+//!   device and rebuildable at any time. Plain SQLite with FTS5.
+//!
+//! This file holds the managed state, the command logic as plain methods on
+//! [`Ctx`] (tested without a Tauri app), and the thin `#[tauri::command]`
+//! wrappers. All commands are desktop only.
+
+mod db;
+mod records;
+mod text;
+mod verify;
+
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::index::fs_access::{FileAccess, RealFs};
+use crate::index::{run_blocking, DbHandle, IndexState};
+
+pub use db::{KnowledgeOverview, RelatedTopic, SourceBrief, TopicSummary};
+pub use records::{ClaimRecord, TopicEntry};
+
+use db::SourceRow;
+use records::{
+    clamp_label, clean_topic_names, SourceRecord, Target, MAX_CLAIMS, MAX_CLAIM_TOPICS, MAX_LABEL_CHARS,
+    MAX_SUMMARY_CHARS, MAX_TITLE_CHARS,
+};
+use text::{SourceKind, ERR_CHANGED, ERR_NOT_DOWNLOADED, ERR_NOT_READY};
+
+/// Emitted when what the knowledge queries return may have changed. Payload:
+/// `{ sourceId: string | null }` (the source that was saved or forgotten;
+/// `null` after a reconcile).
+const EVENT_CHANGED: &str = "knowledge-changed";
+
+/// Hashes remembered for files the index has no current row for.
+const HASH_CACHE_CAP: usize = 4096;
+/// At most this many evicted records are asked for per `knowledge_sync`.
+const MAX_DOWNLOAD_REQUESTS: usize = 200;
+
+// ---- Managed state ----
+
+/// A file's hash, remembered with the stat it was computed at.
+struct CachedHash {
+    mtime_ns: i64,
+    size: i64,
+    id: String,
+    title: Option<String>,
+}
+
+/// Managed state for the knowledge feature.
+///
+/// # Locking
+///
+/// `db` is the connection lock: taken per command for its queries or its one
+/// write transaction, like a connection in `IndexState`. Record files are
+/// read and written while it is held (they are small), and every decision to
+/// write or delete one is made from what is on disk at that moment, inside
+/// the same critical section as the write: the database may be behind the
+/// records (it is reconciled on first use, on a roots change and on
+/// `knowledge_sync`), so it is never what such a decision rests on. Source
+/// documents are never read while it is held.
+///
+/// `synced_roots` and `hashes` are leaves: held for a lookup or an insert,
+/// with nothing else taken while they are (`synced_roots` is read and set
+/// while `db` is held, never the other way round).
+///
+/// **No index lock and the knowledge lock are ever held together.** Every
+/// command first asks the index what it needs (the library roots, hashes for
+/// paths), with only index locks, then works on the knowledge database, then,
+/// with that released, asks the index where the sources it found live now.
+pub struct KnowledgeState {
+    /// `~/.notesage/knowledge.db`, opened on first use.
+    db: Mutex<Option<Connection>>,
+    /// The library roots the database was last reconciled with. `None` until
+    /// the first reconcile after launch; a different value means the library
+    /// moved and the records have to be looked at again.
+    synced_roots: Mutex<Option<Vec<PathBuf>>>,
+    /// Hashes of files the index could not vouch for (not indexed yet, or
+    /// changed since), by path, so each is read once per version.
+    hashes: Mutex<HashMap<String, CachedHash>>,
+    /// Where the database is. `None` means `~/.notesage/knowledge.db`.
+    db_path: Option<PathBuf>,
+}
+
+impl KnowledgeState {
+    pub fn new() -> Self {
+        Self {
+            db: Mutex::new(None),
+            synced_roots: Mutex::new(None),
+            hashes: Mutex::new(HashMap::new()),
+            db_path: None,
+        }
+    }
+
+    /// A state whose database lives at `db_path` (tests).
+    #[cfg(test)]
+    fn at(db_path: PathBuf) -> Self {
+        Self { db_path: Some(db_path), ..Self::new() }
+    }
+
+    /// Open the database. It is derived, so one that cannot be opened is
+    /// deleted and created again; the next reconcile fills it.
+    fn open(&self) -> Result<Connection, String> {
+        let db_path = match &self.db_path {
+            Some(path) => path.clone(),
+            None => dirs::home_dir()
+                .ok_or("Cannot find home directory")?
+                .join(".notesage")
+                .join("knowledge.db"),
+        };
+        let conn = match db::open_or_create(&db_path) {
+            Ok(conn) => conn,
+            Err(first) => {
+                log::warn!(target: "notesage::knowledge", "{}; recreating the knowledge DB", first);
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+                }
+                db::open_or_create(&db_path)?
+            }
+        };
+        log::info!(target: "notesage::knowledge", "Knowledge DB initialized at {}", db_path.display());
+        Ok(conn)
+    }
+
+    /// Run `work` on the connection, opening the database first if needed.
+    fn with_conn<T>(&self, work: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let mut guard = self.db.lock();
+        if guard.is_none() {
+            *guard = Some(self.open()?);
+        }
+        match guard.as_ref() {
+            Some(conn) => work(conn),
+            None => Err("Knowledge DB is not open".to_string()),
+        }
+    }
+
+    /// Reconcile the database with the records under `roots` now.
+    fn sync(&self, conn: &Connection, roots: &[PathBuf]) -> Result<db::SyncOutcome, String> {
+        let outcome = db::sync_records(conn, roots)?;
+        *self.synced_roots.lock() = Some(roots.to_vec());
+        Ok(outcome)
+    }
+
+    /// Run `work` on a database that has been reconciled with the records
+    /// under `roots`: on first use after launch, and again whenever the roots
+    /// are not the ones it was last reconciled with.
+    fn with_db<T>(
+        &self,
+        roots: &[PathBuf],
+        work: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_conn(|conn| {
+            let reconciled = self.synced_roots.lock().as_deref() == Some(roots);
+            if !reconciled {
+                // A failed reconcile is retried by the next command; what the
+                // database already holds is still served.
+                if let Err(e) = self.sync(conn, roots) {
+                    log::warn!(target: "notesage::knowledge", "Knowledge reconcile failed: {}", e);
+                }
+            }
+            work(conn)
+        })
+    }
+}
+
+// ---- What the index knows ----
+
+/// A file's row in a content index.
+#[derive(Debug, Clone)]
+struct IndexedFile {
+    hash: String,
+    mtime: Option<i64>,
+    size: Option<i64>,
+    title: Option<String>,
+}
+
+/// Read access to the content indexes (the global one and every open
+/// project's), for content hashes. Each database is locked for one query at
+/// a time; a failed query is logged and answers "nothing known", because the
+/// index is a shortcut here, never the authority.
+pub(crate) struct IndexLookup {
+    dbs: Vec<DbHandle>,
+}
+
+/// How many values go into one `IN (…)` list.
+const LOOKUP_CHUNK: usize = 400;
+
+impl IndexLookup {
+    fn from_state(index: &IndexState) -> Self {
+        Self { dbs: index.content_dbs() }
+    }
+
+    fn placeholders(count: usize) -> String {
+        vec!["?"; count].join(", ")
+    }
+
+    /// The index rows whose content hash is one of `ids`, by hash.
+    fn files_for_hashes(&self, ids: &[String]) -> HashMap<String, Vec<(String, IndexedFile)>> {
+        let mut found: HashMap<String, Vec<(String, IndexedFile)>> = HashMap::new();
+        for chunk in ids.chunks(LOOKUP_CHUNK) {
+            let query = format!(
+                "SELECT path, content_hash, mtime, size, title FROM files WHERE content_hash IN ({})",
+                Self::placeholders(chunk.len())
+            );
+            let mut rows: HashMap<String, IndexedFile> = HashMap::new();
+            self.collect_files(&query, chunk, &mut rows);
+            for (path, file) in rows {
+                found.entry(file.hash.clone()).or_default().push((path, file));
+            }
+        }
+        // The same order every time.
+        for files in found.values_mut() {
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        found
+    }
+
+    fn collect_files(&self, query: &str, params: &[String], into: &mut HashMap<String, IndexedFile>) {
+        for handle in &self.dbs {
+            let conn = handle.lock();
+            let rows: rusqlite::Result<Vec<(String, IndexedFile)>> = conn.prepare(query).and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                    Ok((
+                        row.get(0)?,
+                        IndexedFile { hash: row.get(1)?, mtime: row.get(2)?, size: row.get(3)?, title: row.get(4)? },
+                    ))
+                })?
+                .collect()
+            });
+            match rows {
+                Ok(rows) => {
+                    for (path, file) in rows {
+                        // A project's database is asked before the global one.
+                        into.entry(path).or_insert(file);
+                    }
+                }
+                Err(e) => log::debug!(target: "notesage::knowledge", "Index file lookup failed: {}", e),
+            }
+        }
+    }
+
+    /// The index rows for exactly these paths.
+    fn files_at(&self, paths: &[String]) -> HashMap<String, IndexedFile> {
+        let mut found = HashMap::new();
+        for chunk in paths.chunks(LOOKUP_CHUNK) {
+            let query = format!(
+                "SELECT path, content_hash, mtime, size, title FROM files WHERE path IN ({})",
+                Self::placeholders(chunk.len())
+            );
+            self.collect_files(&query, chunk, &mut found);
+        }
+        found
+    }
+
+    /// The index rows for every file below `folder`.
+    fn files_under(&self, folder: &str) -> HashMap<String, IndexedFile> {
+        let base = folder.trim_end_matches('/');
+        // '0' is the character after '/', so [prefix, upper) is every path below it.
+        let bounds = [format!("{}/", base), format!("{}0", base)];
+        let mut found = HashMap::new();
+        self.collect_files(
+            "SELECT path, content_hash, mtime, size, title FROM files WHERE path >= ?1 AND path < ?2",
+            &bounds,
+            &mut found,
+        );
+        found
+    }
+}
+
+// ---- IPC types ----
+
+/// A document that could be digested and has not been.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Candidate {
+    /// Absolute path.
+    pub path: String,
+    pub title: String,
+    /// `html`, `markdown` or `text`.
+    pub kind: String,
+    /// The id to pass to `knowledge_save_digest`.
+    pub id: String,
+    /// Bytes.
+    pub size: u64,
+    /// Modification time, milliseconds since the unix epoch.
+    pub modified_ms: i64,
+}
+
+/// A source's identity and the text it is digested from.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceText {
+    pub id: String,
+    /// The path that was asked for.
+    pub path: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub kind: String,
+    pub text: String,
+    /// True when the source had more text than is returned.
+    pub truncated: bool,
+}
+
+/// A topic as the model lists it.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicInput {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// A claim as the model states it. `start` is not part of the input: where
+/// the quote is in the source is found here, never taken on trust.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimInput {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default)]
+    pub topics: Vec<String>,
+}
+
+/// What the frontend submits for one source.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestInput {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub topics: Vec<TopicInput>,
+    #[serde(default)]
+    pub claims: Vec<ClaimInput>,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// What became of a submitted digest.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDigest {
+    pub id: String,
+    /// Claims that were verified and stored.
+    pub kept: u32,
+    /// Submitted claims that were not: an unverifiable quote, a claim outside
+    /// the length limits, or more claims than a digest keeps.
+    pub dropped: u32,
+}
+
+/// A digested source and where its document is now.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRef {
+    pub id: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub kind: String,
+    pub digested_at: String,
+    /// Absolute path of the document now; `None` when it cannot be found.
+    pub path: Option<String>,
+    /// The document is where the record says, but its content has changed
+    /// since it was digested.
+    pub stale: bool,
+    /// No file has this content any more and nothing is at the recorded path.
+    pub missing: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimView {
+    pub text: String,
+    pub quote: String,
+    /// Character offset (Unicode scalar index) of `quote` in the source text.
+    pub start: u64,
+    pub source: SourceRef,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicPage {
+    pub name: String,
+    pub kind: String,
+    pub claims: Vec<ClaimView>,
+    pub sources: Vec<SourceRef>,
+    pub related: Vec<RelatedTopic>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceDigest {
+    pub source: SourceRef,
+    pub summary: String,
+    pub topics: Vec<TopicEntry>,
+    pub claims: Vec<ClaimRecord>,
+    pub dropped: u32,
+    pub model: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimHit {
+    pub text: String,
+    pub quote: String,
+    pub start: u64,
+    pub topics: Vec<String>,
+    pub source: SourceRef,
+}
+
+// ---- Helpers ----
+
+/// Where a digested source's document is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resolution {
+    path: Option<String>,
+    stale: bool,
+    missing: bool,
+}
+
+fn source_ref(source: &SourceRow, resolution: Resolution) -> SourceRef {
+    SourceRef {
+        id: source.id.clone(),
+        title: source.title.clone(),
+        url: source.url.clone(),
+        kind: source.kind.clone(),
+        digested_at: source.digested_at.clone(),
+        path: resolution.path,
+        stale: resolution.stale,
+        missing: resolution.missing,
+    }
+}
+
+/// A document found by the candidate walk.
+struct FoundFile {
+    path: String,
+    kind: SourceKind,
+    mtime_ns: i64,
+    size: i64,
+}
+
+/// List the digestible documents under `dir`, recursively. Hidden entries are
+/// not entered or listed: that covers `.notesage/` (where the records
+/// themselves live) and the `.name.icloud` stubs of evicted files. A file
+/// whose content is not on this Mac, an empty one and one too large to digest
+/// are left out. Metadata only: nothing is read.
+fn walk_sources(dir: &Path, found: &mut Vec<FoundFile>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else { continue };
+        let path = entry.path();
+        if file_type.is_dir() {
+            walk_sources(&path, found);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue; // Symlinks are not followed.
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let Some(kind) = SourceKind::of_path(&path_str) else { continue };
+        let Ok(stat) = RealFs.stat(&path) else { continue };
+        if stat.dataless || stat.size <= 0 || stat.size as u64 > text::MAX_SOURCE_BYTES {
+            continue;
+        }
+        found.push(FoundFile { path: path_str, kind, mtime_ns: stat.mtime_ns, size: stat.size });
+    }
+}
+
+fn file_stem(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Clean a submitted digest's own topic list: names trimmed and collapsed, 1
+/// to `MAX_TOPIC_NAME_CHARS` characters, kinds coerced to known ones, each
+/// topic once, at most `MAX_TOPICS`.
+fn clean_topics(topics: Vec<TopicInput>) -> Vec<TopicEntry> {
+    records::clean_topic_entries(topics.into_iter().map(|topic| (topic.name, topic.kind)))
+}
+
+/// Verify and clamp the claims of a submitted digest against the text the
+/// source was digested from. Returns the claims that are kept, with `start`
+/// and `quote` taken from the source, and how many were dropped.
+fn verify_claims(source_text: &str, claims: Vec<ClaimInput>) -> (Vec<ClaimRecord>, u32) {
+    let index = verify::QuoteIndex::new(source_text);
+    let submitted = claims.len();
+    let mut kept: Vec<ClaimRecord> = Vec::new();
+    for claim in claims {
+        if kept.len() == MAX_CLAIMS {
+            break;
+        }
+        let text = claim.text.trim();
+        let Ok(found) = index.find(&claim.quote) else { continue };
+        // The same limits a record is held to when it is read back.
+        if !records::claim_fits(text, &found.quote) {
+            continue;
+        }
+        kept.push(ClaimRecord {
+            text: text.to_string(),
+            quote: found.quote,
+            start: found.start as u64,
+            topics: clean_topic_names(claim.topics, MAX_CLAIM_TOPICS),
+        });
+    }
+    let dropped = (submitted - kept.len()) as u32;
+    (kept, dropped)
+}
+
+// ---- Command logic ----
+
+/// What a command works with: the knowledge state, the library roots and
+/// read access to the content indexes. Built per command from the app's
+/// managed state, and by hand in tests.
+pub(crate) struct Ctx<'a> {
+    state: &'a KnowledgeState,
+    roots: Vec<PathBuf>,
+    index: IndexLookup,
+}
+
+/// What [`Ctx::store`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// The record was written.
+    Written,
+    /// Nothing was written: the source has a digest, and what was offered
+    /// was only a skip marker. `ingested` when that digest was not in the
+    /// database yet and has been taken in.
+    KeptExisting { ingested: bool },
+}
+
+/// What a reconcile on request came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncReport {
+    pub overview: KnowledgeOverview,
+    /// Whether any query result may have changed.
+    pub changed: bool,
+    /// Records that are in the library but not downloaded, and that this Mac
+    /// has never read.
+    pub not_downloaded: Vec<PathBuf>,
+}
+
+/// A file's current identity, and what was learned on the way to it.
+struct FileIdentity {
+    id: String,
+    /// The title, when the index or the cache knows it.
+    title: Option<String>,
+    /// The content, when the file had to be read for its hash.
+    content: Option<String>,
+}
+
+impl Ctx<'_> {
+    /// The hash of the file at `path` as it is now, or `None` for a file that
+    /// is not a digestible document, is not downloaded, or cannot be read.
+    ///
+    /// The index's hash is used when its row was made from this very version
+    /// of the file (same mtime and size); so is a hash computed here earlier.
+    /// Only otherwise is the file read.
+    fn identity(&self, path: &str, indexed: Option<&IndexedFile>) -> Option<FileIdentity> {
+        SourceKind::of_path(path)?;
+        let stat = RealFs.stat(Path::new(path)).ok()?;
+        if let Some(row) = indexed {
+            // Also for an evicted file: its stat is still the stat of the
+            // content the index read.
+            if row.mtime == Some(stat.mtime_ns) && row.size == Some(stat.size) {
+                let title = row.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| file_stem(path));
+                return Some(FileIdentity { id: row.hash.clone(), title: Some(title), content: None });
+            }
+        }
+        if stat.dataless || stat.size as u64 > text::MAX_SOURCE_BYTES {
+            return None;
+        }
+        if let Some(cached) = self.state.hashes.lock().get(path) {
+            if cached.mtime_ns == stat.mtime_ns && cached.size == stat.size {
+                return Some(FileIdentity { id: cached.id.clone(), title: cached.title.clone(), content: None });
+            }
+        }
+        let loaded = text::load_source(path).ok()?;
+        self.remember(path, loaded.mtime_ns, loaded.size, &loaded.id, None);
+        Some(FileIdentity { id: loaded.id, title: None, content: Some(loaded.content) })
+    }
+
+    fn remember(&self, path: &str, mtime_ns: i64, size: i64, id: &str, title: Option<String>) {
+        let mut hashes = self.state.hashes.lock();
+        if hashes.len() >= HASH_CACHE_CAP {
+            // Dropped whole rather than tracking recency: a miss costs one read.
+            hashes.clear();
+        }
+        hashes.insert(path.to_string(), CachedHash { mtime_ns, size, id: id.to_string(), title });
+    }
+
+    /// The library root `path` is in (else the first root), and the path as a
+    /// record stores it: relative to that root when inside it, else absolute.
+    fn locate(&self, path: &str) -> Result<(PathBuf, String), String> {
+        for root in &self.roots {
+            if let Some(relative) = db::relative_path(root, Path::new(path)) {
+                return Ok((root.clone(), relative));
+            }
+        }
+        let first = self.roots.first().ok_or("No library folder to keep knowledge records in")?;
+        Ok((first.clone(), path.to_string()))
+    }
+
+    /// Where each of `sources` lives now.
+    ///
+    /// 1. A file the index lists with this content hash, if it still has
+    ///    that content (the recorded path when that is one of them): the
+    ///    document, possibly moved or renamed since. The index row is
+    ///    believed when it is current for the file (same mtime and size);
+    ///    when the index is behind, the file's own hash decides.
+    /// 2. Else the recorded path, if a file is there. `stale` when its
+    ///    content is not what was digested.
+    /// 3. Else nothing: `missing`.
+    ///
+    /// Call with the knowledge connection released: this asks the index.
+    fn resolve<'s>(&self, sources: impl IntoIterator<Item = &'s SourceRow>) -> HashMap<String, Resolution> {
+        let mut unique: Vec<&SourceRow> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for source in sources {
+            if seen.insert(source.id.as_str()) {
+                unique.push(source);
+            }
+        }
+        let ids: Vec<String> = unique.iter().map(|s| s.id.clone()).collect();
+        let by_hash = self.index.files_for_hashes(&ids);
+
+        let mut resolved: HashMap<String, Resolution> = HashMap::new();
+        let mut at_recorded: Vec<(&SourceRow, &str)> = Vec::new();
+        for source in unique {
+            // `None` for a record whose path this build does not follow (an
+            // absolute one, one that climbs out of its root): such a source
+            // is found by its content or not at all.
+            let recorded = source.abs_path.as_deref();
+            let listed = by_hash.get(&source.id).map(Vec::as_slice).unwrap_or_default();
+            let by_content = listed
+                .iter()
+                .filter(|(path, _)| Some(path.as_str()) == recorded)
+                .chain(listed.iter().filter(|(path, _)| Some(path.as_str()) != recorded))
+                .find(|(path, row)| self.identity(path, Some(row)).is_some_and(|found| found.id == source.id))
+                .map(|(path, _)| path.clone());
+            match (by_content, recorded) {
+                (Some(path), _) => {
+                    resolved.insert(source.id.clone(), Resolution { path: Some(path), stale: false, missing: false });
+                }
+                (None, Some(recorded)) if crate::index::path_is_present(recorded) => at_recorded.push((source, recorded)),
+                (None, _) => {
+                    resolved.insert(source.id.clone(), Resolution { path: None, stale: false, missing: true });
+                }
+            }
+        }
+
+        // Something is at the recorded path, and the index did not say it is
+        // this content (not indexed yet, or changed): the file's hash decides.
+        let paths: Vec<String> = at_recorded.iter().map(|(_, path)| path.to_string()).collect();
+        let rows = self.index.files_at(&paths);
+        for (source, recorded) in at_recorded {
+            let current = self.identity(recorded, rows.get(recorded));
+            // A file that cannot be hashed now (evicted) is not called stale.
+            let stale = current.is_some_and(|found| found.id != source.id);
+            resolved.insert(
+                source.id.clone(),
+                Resolution { path: Some(recorded.to_string()), stale, missing: false },
+            );
+        }
+        resolved
+    }
+
+    fn resolved_ref(resolved: &HashMap<String, Resolution>, source: &SourceRow) -> SourceRef {
+        let resolution = resolved
+            .get(&source.id)
+            .cloned()
+            .unwrap_or(Resolution { path: None, stale: false, missing: true });
+        source_ref(source, resolution)
+    }
+
+    /// True when a record file for `id` is in the library right now, under
+    /// any root, downloaded or not. Metadata only.
+    ///
+    /// The database says which sources have a record as of the last
+    /// reconcile; a record that another Mac made since then is on disk and
+    /// not in it. Offering such a source would be a second model call for
+    /// something that is already digested.
+    fn has_record_file(&self, id: &str) -> bool {
+        self.roots
+            .iter()
+            .any(|root| crate::index::path_is_present(&records::record_path(root, id).to_string_lossy()))
+    }
+
+    /// `knowledge_candidates`.
+    pub(crate) fn candidates(&self, folder: &str, limit: u32) -> Result<Vec<Candidate>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The walk is the authority on what exists: a capture that has just
+        // arrived may not be in the index yet.
+        let mut files: Vec<FoundFile> = Vec::new();
+        walk_sources(Path::new(folder), &mut files);
+        files.sort_by(|a, b| b.mtime_ns.cmp(&a.mtime_ns).then_with(|| a.path.cmp(&b.path)));
+
+        let indexed = self.index.files_under(folder);
+        let done = self.state.with_db(&self.roots, db::known_ids)?;
+
+        let mut offered: HashSet<String> = HashSet::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        // Newest first, and no further than needed: a file is only hashed
+        // (when the index cannot say) until `limit` candidates are found.
+        for file in files {
+            let Some(identity) = self.identity(&file.path, indexed.get(&file.path)) else { continue };
+            if done.contains(&identity.id) || offered.contains(&identity.id) || self.has_record_file(&identity.id) {
+                continue;
+            }
+            offered.insert(identity.id.clone());
+            let title = match (identity.title, identity.content) {
+                (Some(title), _) if !title.trim().is_empty() => title,
+                (_, Some(content)) => {
+                    let title = text::describe(&file.path, file.kind, &content).0;
+                    self.remember(&file.path, file.mtime_ns, file.size, &identity.id, Some(title.clone()));
+                    title
+                }
+                // Hashed earlier (and remembered) without its title.
+                _ => match text::load_source(&file.path) {
+                    Ok(loaded) => {
+                        let title = text::describe(&file.path, loaded.kind, &loaded.content).0;
+                        self.remember(&file.path, loaded.mtime_ns, loaded.size, &loaded.id, Some(title.clone()));
+                        title
+                    }
+                    Err(_) => file_stem(&file.path),
+                },
+            };
+            candidates.push(Candidate {
+                path: file.path,
+                title,
+                kind: file.kind.as_str().to_string(),
+                id: identity.id,
+                size: file.size as u64,
+                modified_ms: file.mtime_ns.div_euclid(1_000_000),
+            });
+            if candidates.len() >= limit as usize {
+                break;
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// `knowledge_source_text`.
+    pub(crate) fn source_text(&self, path: &str) -> Result<SourceText, String> {
+        let loaded = text::load_source(path)?;
+        let extracted = text::extract(path, loaded.kind, &loaded.content);
+        self.remember(path, loaded.mtime_ns, loaded.size, &loaded.id, Some(extracted.title.clone()));
+        Ok(SourceText {
+            id: loaded.id,
+            path: path.to_string(),
+            title: extracted.title,
+            url: extracted.url,
+            kind: extracted.kind.as_str().to_string(),
+            text: extracted.text,
+            truncated: extracted.truncated,
+        })
+    }
+
+    /// Of `ids`, those that are the content of a file that exists now, as
+    /// far as the index can say: the index lists a file with that hash, and
+    /// the file is still there with that content. A listed file that cannot
+    /// be checked (evicted since the index read it) counts: in doubt, the
+    /// content is taken to exist.
+    ///
+    /// Call with the knowledge connection released: this asks the index.
+    fn ids_with_a_file(&self, ids: &[String]) -> HashSet<String> {
+        let by_hash = self.index.files_for_hashes(ids);
+        ids.iter()
+            .filter(|id| {
+                by_hash.get(*id).is_some_and(|files| {
+                    files.iter().any(|(path, row)| {
+                        crate::index::path_is_present(path)
+                            && self.identity(path, Some(row)).is_none_or(|found| found.id == **id)
+                    })
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Write `record` for the document at `path` and bring the database in
+    /// line. Returns whether the record was written.
+    ///
+    /// Whether to write is decided from the record file that is on disk at
+    /// that moment, under the knowledge lock and in the same critical section
+    /// as the write. The database is not asked: it is only as fresh as the
+    /// last reconcile, and a record another Mac made since then is on disk
+    /// without being in it.
+    ///
+    /// - A record that is there but not downloaded, or cannot be read or
+    ///   parsed just now: `knowledge:not-downloaded`, and nothing is written.
+    ///   Writing would replace a file whose content is unknown.
+    /// - A record written by a newer build: refused, nothing is written.
+    /// - A skip marker for a source that has a digest (under any root): the
+    ///   digest stays, nothing is written, and that is a success.
+    ///
+    /// With `replace_older`, records for earlier versions of the same
+    /// document are then removed (see [`Self::remove_superseded`]).
+    fn store(&self, path: &str, mut record: SourceRecord, replace_older: bool) -> Result<Stored, String> {
+        let (root, recorded_path) = self.locate(path)?;
+        record.path = recorded_path;
+        let root_str = root.to_string_lossy().to_string();
+        let id = record.id.clone();
+
+        let others = self.state.with_db(&self.roots, |conn| {
+            let target = records::inspect(&root, &id, &RealFs);
+            let refused = match &target {
+                Target::NotDownloaded => Some((db::STATE_NOT_DOWNLOADED, ERR_NOT_DOWNLOADED.to_string())),
+                Target::Unreadable(e) | Target::Malformed(e) => {
+                    log::warn!(target: "notesage::knowledge",
+                        "Not writing over the record for {}: it cannot be read ({})", path, e);
+                    Some((db::STATE_UNREADABLE, ERR_NOT_DOWNLOADED.to_string()))
+                }
+                Target::Newer(version) => {
+                    log::info!(target: "notesage::knowledge",
+                        "Not writing over the record for {}: it has record version {}", path, version);
+                    Some((
+                        db::STATE_NEWER,
+                        "This source was digested by a newer version of Notesage".to_string(),
+                    ))
+                }
+                Target::Absent | Target::Record { .. } => None,
+            };
+            if let Some((state, error)) = refused {
+                // It has a record: stop offering the source. The next
+                // reconcile looks at the record again.
+                db::ensure_known(conn, &id, &root_str, state)?;
+                return Err(error);
+            }
+
+            if record.skipped.is_some() {
+                // A skip marker never takes a digest's place, wherever in the
+                // library that digest is.
+                let digest = std::iter::once((root.clone(), target))
+                    .chain(
+                        self.roots
+                            .iter()
+                            .filter(|other| **other != root)
+                            .map(|other| (other.clone(), records::inspect(other, &id, &RealFs))),
+                    )
+                    .find_map(|(digest_root, found)| match found {
+                        Target::Record { record: existing, mtime_ns } if existing.skipped.is_none() => {
+                            Some((digest_root, existing, mtime_ns))
+                        }
+                        _ => None,
+                    });
+                if let Some((digest_root, existing, mtime_ns)) = digest {
+                    log::debug!(target: "notesage::knowledge", "Not marking {} as skipped: it has a digest", path);
+                    let ingested = !db::has_digest(conn, &id)?;
+                    if ingested {
+                        // It arrived since the last reconcile: take it in.
+                        let digest_root = digest_root.to_string_lossy().to_string();
+                        db::in_transaction(conn, || db::upsert_record(conn, &digest_root, &existing, mtime_ns))?;
+                    }
+                    return Ok(Err(Stored::KeptExisting { ingested }));
+                }
+            }
+
+            let file = records::write_record(&root, &record)?;
+            let mtime = RealFs.stat(&file).map(|stat| stat.mtime_ns).unwrap_or(0);
+            db::in_transaction(conn, || {
+                db::upsert_record(conn, &root_str, &record, mtime)?;
+                db::remove_orphan_topics(conn)?;
+                Ok(())
+            })?;
+            let others = if replace_older {
+                db::other_records_for_path(conn, &root_str, &record.path, &id)?
+            } else {
+                Vec::new()
+            };
+            Ok(Ok(others))
+        })?;
+
+        let others = match others {
+            Ok(others) => others,
+            Err(kept) => return Ok(kept),
+        };
+        if !others.is_empty() {
+            // The digest is saved; failing to tidy up after it is not a
+            // failure of the save.
+            if let Err(e) = self.remove_superseded(&root, &record, others) {
+                log::warn!(target: "notesage::knowledge", "Could not remove earlier records for {}: {}", path, e);
+            }
+        }
+        Ok(Stored::Written)
+    }
+
+    /// Remove the records that `record`, just written under `root`, takes the
+    /// place of: other records made for the same path. `candidates` are their
+    /// ids as the database listed them.
+    ///
+    /// Sharing a path is not enough. A capture that was digested in the Inbox
+    /// and then filed keeps the Inbox path in its record, and a later capture
+    /// with the same title lands on that path: two documents, one recorded
+    /// path. So a record is removed only when all of this holds, and kept
+    /// whenever one of them cannot be established:
+    ///
+    /// - no file the index knows has its content any more (asked first, with
+    ///   the knowledge lock released);
+    /// - then, under the lock and read from disk: the record just written is
+    ///   still the one in place, the other record still names the same path,
+    ///   and its `digestedAt` is older (so a save that finishes late cannot
+    ///   remove the record of a newer one).
+    fn remove_superseded(&self, root: &Path, record: &SourceRecord, candidates: Vec<String>) -> Result<(), String> {
+        let alive = self.ids_with_a_file(&candidates);
+        let candidates: Vec<String> = candidates.into_iter().filter(|id| !alive.contains(id)).collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        self.state.with_db(&self.roots, |conn| {
+            match records::inspect(root, &record.id, &RealFs) {
+                Target::Record { record: ours, .. }
+                    if ours.digested_at == record.digested_at && ours.path == record.path => {}
+                _ => return Ok(()), // Replaced or forgotten meanwhile: not ours to tidy up after.
+            }
+            let mut removed: Vec<&String> = Vec::new();
+            for id in &candidates {
+                let Target::Record { record: other, .. } = records::inspect(root, id, &RealFs) else { continue };
+                if other.path != record.path || !records::is_older(&other.digested_at, &record.digested_at) {
+                    continue;
+                }
+                match records::delete_record(root, id) {
+                    Ok(_) => removed.push(id),
+                    Err(e) => log::warn!(target: "notesage::knowledge", "{}", e),
+                }
+            }
+            if removed.is_empty() {
+                return Ok(());
+            }
+            db::in_transaction(conn, || {
+                for id in &removed {
+                    db::remove_record(conn, id)?;
+                }
+                db::remove_orphan_topics(conn)?;
+                Ok(())
+            })
+        })
+    }
+
+    /// `knowledge_save_digest`.
+    pub(crate) fn save_digest(&self, path: &str, id: &str, digest: DigestInput) -> Result<SavedDigest, String> {
+        // The text is extracted again here: quotes are verified against what
+        // the file says now, not against what the frontend was given.
+        let loaded = text::load_source(path)?;
+        if loaded.id != id {
+            return Err(ERR_CHANGED.to_string());
+        }
+        let extracted = text::extract(path, loaded.kind, &loaded.content);
+
+        let (claims, dropped) = verify_claims(&extracted.text, digest.claims);
+        let topics = clean_topics(digest.topics);
+        let kept = claims.len() as u32;
+
+        let record = SourceRecord {
+            version: records::RECORD_VERSION,
+            id: loaded.id.clone(),
+            path: String::new(), // Set by `store`, relative to the root it picks.
+            title: clamp_label(&extracted.title, MAX_TITLE_CHARS),
+            url: extracted.url,
+            kind: extracted.kind.as_str().to_string(),
+            digested_at: notesage_capture::timestamps().0,
+            model: clamp_label(&digest.model, MAX_LABEL_CHARS),
+            summary: text::cap_chars(digest.summary.trim(), MAX_SUMMARY_CHARS).0,
+            topics,
+            claims,
+            dropped,
+            skipped: None,
+        };
+        self.store(path, record, true)?;
+        Ok(SavedDigest { id: loaded.id, kept, dropped })
+    }
+
+    /// `knowledge_mark_skipped`. A source that already has a digest keeps it:
+    /// [`Self::store`] decides that from the record on disk, in the same
+    /// critical section as the write.
+    ///
+    /// Returns whether any query result changed. A skip marker changes none;
+    /// finding a digest the database did not have yet does.
+    pub(crate) fn mark_skipped(&self, path: &str, id: &str, reason: &str) -> Result<bool, String> {
+        let loaded = text::load_source(path)?;
+        if loaded.id != id {
+            return Err(ERR_CHANGED.to_string());
+        }
+        let (title, url) = text::describe(path, loaded.kind, &loaded.content);
+        let reason = clamp_label(reason, MAX_LABEL_CHARS);
+        let record = SourceRecord {
+            version: records::RECORD_VERSION,
+            id: loaded.id,
+            path: String::new(),
+            title: clamp_label(&title, MAX_TITLE_CHARS),
+            url,
+            kind: loaded.kind.as_str().to_string(),
+            digested_at: notesage_capture::timestamps().0,
+            model: String::new(),
+            summary: String::new(),
+            topics: Vec::new(),
+            claims: Vec::new(),
+            dropped: 0,
+            skipped: Some(if reason.is_empty() { "skipped".to_string() } else { reason }),
+        };
+        // A digest of an earlier version of the document is left in place.
+        Ok(self.store(path, record, false)? == Stored::KeptExisting { ingested: true })
+    }
+
+    /// `knowledge_sync`: reconcile now, and say what came of it.
+    pub(crate) fn sync(&self) -> Result<SyncReport, String> {
+        self.state.with_conn(|conn| {
+            let outcome = self.state.sync(conn, &self.roots)?;
+            Ok(SyncReport {
+                overview: db::overview(conn)?,
+                changed: outcome.changed(),
+                not_downloaded: outcome.not_downloaded,
+            })
+        })
+    }
+
+    /// `knowledge_overview`.
+    pub(crate) fn overview(&self) -> Result<KnowledgeOverview, String> {
+        self.state.with_db(&self.roots, db::overview)
+    }
+
+    /// `knowledge_topics`.
+    pub(crate) fn topics(&self, query: Option<&str>, limit: u32) -> Result<Vec<TopicSummary>, String> {
+        self.state.with_db(&self.roots, |conn| db::topics(conn, query, limit))
+    }
+
+    /// `knowledge_topic_names`.
+    pub(crate) fn topic_names(&self, limit: u32) -> Result<Vec<String>, String> {
+        self.state.with_db(&self.roots, |conn| db::topic_names(conn, limit))
+    }
+
+    /// `knowledge_topic`.
+    pub(crate) fn topic(&self, name: &str) -> Result<Option<TopicPage>, String> {
+        let Some(page) = self.state.with_db(&self.roots, |conn| db::topic_page(conn, name))? else {
+            return Ok(None);
+        };
+        let resolved = self.resolve(page.sources.iter().chain(page.claims.iter().map(|c| &c.source)));
+        Ok(Some(TopicPage {
+            name: page.name,
+            kind: page.kind,
+            claims: page
+                .claims
+                .iter()
+                .map(|claim| ClaimView {
+                    text: claim.text.clone(),
+                    quote: claim.quote.clone(),
+                    start: claim.start,
+                    source: Self::resolved_ref(&resolved, &claim.source),
+                })
+                .collect(),
+            sources: page.sources.iter().map(|s| Self::resolved_ref(&resolved, s)).collect(),
+            related: page.related,
+        }))
+    }
+
+    /// `knowledge_for_source`: the digest of the document at `path`.
+    ///
+    /// Looked up by what the file contains now (its hash from the index when
+    /// the index is current for it, else computed), so a moved or renamed
+    /// document is found; then by the path a record was made for, which finds
+    /// the digest of an earlier version of an edited document (`stale`).
+    pub(crate) fn for_source(&self, path: &str) -> Result<Option<SourceDigest>, String> {
+        let wanted = [path.to_string()];
+        let indexed = self.index.files_at(&wanted);
+        let current = self.identity(path, indexed.get(path)).map(|identity| identity.id);
+
+        let found = self.state.with_db(&self.roots, |conn| {
+            if let Some(id) = &current {
+                if let Some(source) = db::source_by_id(conn, id)? {
+                    return Ok(Some((db::source_digest(conn, source)?, false)));
+                }
+            }
+            match db::source_by_abs_path(conn, path)? {
+                // Another version of this document was digested. Without a
+                // current hash (an evicted file) there is nothing to compare.
+                Some(source) => Ok(Some((db::source_digest(conn, source)?, current.is_some()))),
+                None => Ok(None),
+            }
+        })?;
+        Ok(found.map(|(digest, stale)| {
+            let resolution = Resolution {
+                path: Some(path.to_string()),
+                stale,
+                missing: !crate::index::path_is_present(path),
+            };
+            SourceDigest {
+                source: source_ref(&digest.source, resolution),
+                summary: digest.source.summary.clone(),
+                topics: digest.topics,
+                claims: digest.claims,
+                dropped: digest.source.dropped,
+                model: digest.source.model.clone(),
+            }
+        }))
+    }
+
+    /// `knowledge_for_sources`: what list rows show, for many paths at once.
+    /// Uses the index's hashes and the recorded paths only: no file is read
+    /// or even statted, so a document the index has not caught up with is
+    /// matched by its path.
+    pub(crate) fn for_sources(&self, paths: &[String]) -> Result<HashMap<String, SourceBrief>, String> {
+        let indexed = self.index.files_at(paths);
+        self.state.with_db(&self.roots, |conn| {
+            let mut briefs: HashMap<String, SourceBrief> = HashMap::new();
+            for path in paths {
+                let by_hash = match indexed.get(path) {
+                    Some(file) => db::source_by_id(conn, &file.hash)?,
+                    None => None,
+                };
+                let source = match by_hash {
+                    Some(source) => Some(source),
+                    None => db::source_by_abs_path(conn, path)?,
+                };
+                if let Some(source) = source {
+                    briefs.insert(path.clone(), db::source_brief(conn, &source)?);
+                }
+            }
+            Ok(briefs)
+        })
+    }
+
+    /// `knowledge_search`.
+    pub(crate) fn search(&self, query: &str, limit: u32) -> Result<Vec<ClaimHit>, String> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let hits = self.state.with_db(&self.roots, |conn| db::search(conn, query, limit))?;
+        let resolved = self.resolve(hits.iter().map(|hit| &hit.source));
+        Ok(hits
+            .into_iter()
+            .map(|hit| ClaimHit {
+                source: Self::resolved_ref(&resolved, &hit.source),
+                text: hit.text,
+                quote: hit.quote,
+                start: hit.start,
+                topics: hit.topics,
+            })
+            .collect())
+    }
+
+    /// `knowledge_forget_source`: delete the record with this id under every
+    /// root, and its rows. The source is a candidate again afterwards.
+    pub(crate) fn forget_source(&self, id: &str) -> Result<(), String> {
+        if !records::is_valid_id(id) {
+            return Err(format!("Invalid knowledge source id: {}", id));
+        }
+        self.state.with_db(&self.roots, |conn| {
+            let mut failed: Option<String> = None;
+            for root in &self.roots {
+                if let Err(e) = records::delete_record(root, id) {
+                    failed = Some(e);
+                }
+                // An evicted record on an older macOS is a stub beside it.
+                let _ = std::fs::remove_file(records::stub_path(root, id));
+            }
+            // A record that could not be deleted would only come back with
+            // the next reconcile: report it and leave its rows.
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            db::in_transaction(conn, || {
+                db::remove_record(conn, id)?;
+                db::remove_orphan_topics(conn)?;
+                Ok(())
+            })
+        })
+    }
+}
+
+// ---- Tauri commands ----
+
+/// The command context over the app's managed state, or `knowledge:not-ready`
+/// while the frontend has not reported the library roots.
+///
+/// Until it has, `IndexState::library_roots` answers with the `~/Notesage`
+/// fallback, which for an iCloud or custom library is the wrong folder: a
+/// reconcile against it would drop every row as "its record is gone", and a
+/// save would put its record where nothing syncs it. So before the roots are
+/// known no command does anything: no reconcile, no database write, no record.
+///
+/// The index is only asked for the roots and for handles here; no index lock
+/// outlives this function.
+fn ctx_from<'a>(knowledge: &'a KnowledgeState, index: &IndexState) -> Result<Ctx<'a>, String> {
+    if !index.library_roots_reported() {
+        return Err(ERR_NOT_READY.to_string());
+    }
+    Ok(Ctx {
+        state: knowledge,
+        roots: index.library_roots(),
+        index: IndexLookup::from_state(index),
+    })
+}
+
+/// Run `work` with the command context built from the app's managed state.
+fn with_ctx<T>(app: &AppHandle, work: impl FnOnce(&Ctx<'_>) -> Result<T, String>) -> Result<T, String> {
+    let knowledge = app.state::<KnowledgeState>();
+    let index = app.state::<IndexState>();
+    work(&ctx_from(knowledge.inner(), index.inner())?)
+}
+
+/// Ask iCloud for records that are in the library but not on this Mac, so a
+/// later reconcile can read them. Only asks: it returns once the requests are
+/// made, and nothing here waits for or reads a record.
+fn request_record_downloads(files: &[PathBuf]) {
+    for file in files.iter().take(MAX_DOWNLOAD_REQUESTS) {
+        if let Err(e) = crate::commands::sync::request_icloud_download(file) {
+            log::debug!(target: "notesage::knowledge",
+                "Could not ask iCloud for {}: {}", file.display(), e);
+        }
+    }
+}
+
+fn emit_changed(app: &AppHandle, source_id: Option<&str>) {
+    let _ = app.emit(EVENT_CHANGED, serde_json::json!({ "sourceId": source_id }));
+}
+
+/// Documents under `folder` (recursively) that can be digested and have no
+/// record for their current content, newest first, at most `limit`.
+#[tauri::command]
+pub async fn knowledge_candidates(app: AppHandle, folder: String, limit: u32) -> Result<Vec<Candidate>, String> {
+    // Off the async workers, like every command here: file I/O and SQLite.
+    run_blocking(move || with_ctx(&app, |ctx| ctx.candidates(&folder, limit))).await
+}
+
+/// The text the document at `path` is digested from, with its id.
+/// Errors: `knowledge:unsupported`, `knowledge:not-downloaded`.
+#[tauri::command]
+pub async fn knowledge_source_text(app: AppHandle, path: String) -> Result<SourceText, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.source_text(&path))).await
+}
+
+/// Verify and store a digest for the document at `path`, whose content must
+/// still be the content `id` was computed from (else `knowledge:changed`).
+/// `knowledge:not-downloaded` when the source already has a record that is
+/// not on this Mac or cannot be read now: nothing is written, try later.
+#[tauri::command]
+pub async fn knowledge_save_digest(
+    app: AppHandle,
+    path: String,
+    id: String,
+    digest: DigestInput,
+) -> Result<SavedDigest, String> {
+    let emitter = app.clone();
+    let saved = run_blocking(move || with_ctx(&app, |ctx| ctx.save_digest(&path, &id, digest))).await?;
+    emit_changed(&emitter, Some(&saved.id));
+    Ok(saved)
+}
+
+/// Record that the document at `path` should not be offered for digesting
+/// again (until it changes, or the record is forgotten). Errors:
+/// `knowledge:changed`, `knowledge:not-downloaded` (its record is there but
+/// cannot be read now).
+#[tauri::command]
+pub async fn knowledge_mark_skipped(app: AppHandle, path: String, id: String, reason: String) -> Result<(), String> {
+    let emitter = app.clone();
+    let source = id.clone();
+    let found_digest = run_blocking(move || with_ctx(&app, |ctx| ctx.mark_skipped(&path, &id, &reason))).await?;
+    if found_digest {
+        // The source turned out to have a digest this Mac had not read yet.
+        emit_changed(&emitter, Some(&source));
+    }
+    Ok(())
+}
+
+/// Reconcile the database with the record files now (records arrive from
+/// other devices through iCloud) and return the counts.
+#[tauri::command]
+pub async fn knowledge_sync(app: AppHandle) -> Result<KnowledgeOverview, String> {
+    let emitter = app.clone();
+    let report = run_blocking(move || {
+        let report = with_ctx(&app, |ctx| ctx.sync())?;
+        // After the knowledge lock is released: this calls into Foundation.
+        request_record_downloads(&report.not_downloaded);
+        Ok(report)
+    })
+    .await?;
+    if report.changed {
+        emit_changed(&emitter, None);
+    }
+    Ok(report.overview)
+}
+
+#[tauri::command]
+pub async fn knowledge_overview(app: AppHandle) -> Result<KnowledgeOverview, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.overview())).await
+}
+
+#[tauri::command]
+pub async fn knowledge_topics(app: AppHandle, query: Option<String>, limit: u32) -> Result<Vec<TopicSummary>, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.topics(query.as_deref(), limit))).await
+}
+
+#[tauri::command]
+pub async fn knowledge_topic_names(app: AppHandle, limit: u32) -> Result<Vec<String>, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.topic_names(limit))).await
+}
+
+#[tauri::command]
+pub async fn knowledge_topic(app: AppHandle, name: String) -> Result<Option<TopicPage>, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.topic(&name))).await
+}
+
+#[tauri::command]
+pub async fn knowledge_for_source(app: AppHandle, path: String) -> Result<Option<SourceDigest>, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.for_source(&path))).await
+}
+
+#[tauri::command]
+pub async fn knowledge_for_sources(app: AppHandle, paths: Vec<String>) -> Result<HashMap<String, SourceBrief>, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.for_sources(&paths))).await
+}
+
+#[tauri::command]
+pub async fn knowledge_search(app: AppHandle, query: String, limit: u32) -> Result<Vec<ClaimHit>, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.search(&query, limit))).await
+}
+
+#[tauri::command]
+pub async fn knowledge_forget_source(app: AppHandle, id: String) -> Result<(), String> {
+    let emitter = app.clone();
+    let forgotten = id.clone();
+    run_blocking(move || with_ctx(&app, |ctx| ctx.forget_source(&id))).await?;
+    emit_changed(&emitter, Some(&forgotten));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

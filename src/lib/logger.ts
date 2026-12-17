@@ -179,7 +179,9 @@ export const log = {
 startTimer();
 
 // Flush on unload to avoid losing entries on quit
-if (typeof window !== 'undefined') {
+// Guarded on the method, not only on `window`: a non-browser host (a unit
+// test that stands `globalThis` in for `window`) has the one without the other.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('beforeunload', () => {
     flush();
   });

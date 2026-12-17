@@ -18,6 +18,8 @@ import { getChatSandboxScope } from '@/lib/ai/acp-utils';
 import { runLocalAgentSetup, installAgentIfMissing, type LocalAgentSetupResult } from '@/lib/ai/local-agent-setup';
 import { recommendToolCallingModel, resolveLocalAgentContext } from '@/lib/ai/local-agent-model';
 import { log } from '@/lib/logger';
+import { hfProblemMessage, parseHfProblem } from '@/lib/huggingface';
+import { useHfAccountStore } from '@/stores/hf-account-store';
 
 // The engine registry lives in `@/lib/ai/local-agent-engines` so the Add
 // Connection menu, this hook and the setup dialog all read one list. Re-exported
@@ -131,7 +133,16 @@ export function useLocalAgentSetup(): UseLocalAgentSetup {
       },
 
       downloadModel: async (modelId) => {
-        await tauriApi.downloadLocalModel(modelId);
+        try {
+          await tauriApi.downloadLocalModel(modelId);
+        } catch (error) {
+          // The dialog shows the failed stage's message as it is; give it the
+          // sentence, not the backend's code for an account problem.
+          const problem = parseHfProblem(error);
+          if (!problem) throw error;
+          await useHfAccountStore.getState().load();
+          throw new Error(hfProblemMessage(problem, useHfAccountStore.getState().status));
+        }
         await useLocalAIStore.getState().refreshModels();
       },
 

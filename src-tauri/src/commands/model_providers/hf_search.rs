@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::commands::hf_account;
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -205,7 +207,7 @@ pub async fn search_huggingface_models(
     author: Option<String>,
 ) -> Result<Vec<HfModelSearchResult>, String> {
     let limit = limit.unwrap_or(20).min(30);
-    let client = reqwest::Client::builder()
+    let client = hf_account::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
@@ -216,12 +218,12 @@ pub async fn search_huggingface_models(
         "https://huggingface.co/api/models?search={query}+GGUF&filter=gguf&sort=downloads&direction=-1&limit={limit}{author_param}&expand[]=siblings&expand[]=tags&expand[]=config&expand[]=gguf&expand[]=cardData"
     );
 
-    let resp = client
-        .get(&search_url)
-        .header("User-Agent", "Notesage/1.0")
-        .send()
+    // As the signed-in user when there is one (their rate limit, and gated
+    // repositories they may read); a refusal comes back as an `hf:` code.
+    let resp = hf_account::global()
+        .send(client.get(&search_url).header("User-Agent", "Notesage/1.0"))
         .await
-        .map_err(|e| format!("HF API request failed: {}", e))?;
+        .map_err(|e| e.message("HF API request failed"))?;
 
     if !resp.status().is_success() {
         return Err(format!("HF API returned status {}", resp.status()));
@@ -309,18 +311,16 @@ pub async fn search_huggingface_models(
 pub async fn fetch_hf_model_details(
     repo_id: String,
 ) -> Result<HfModelDetails, String> {
-    let client = reqwest::Client::builder()
+    let client = hf_account::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
     let url = format!("https://huggingface.co/api/models/{repo_id}");
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "Notesage/1.0")
-        .send()
+    let resp = hf_account::global()
+        .send(client.get(&url).header("User-Agent", "Notesage/1.0"))
         .await
-        .map_err(|e| format!("HF API request failed: {}", e))?;
+        .map_err(|e| e.message("HF API request failed"))?;
 
     if !resp.status().is_success() {
         return Err(format!("HF API returned status {}", resp.status()));
@@ -355,10 +355,10 @@ pub async fn fetch_hf_model_details(
 
     // Build file list with sizes from tree endpoint
     let tree_url = format!("https://huggingface.co/api/models/{repo}/tree/main");
-    let tree_files: Vec<HfModelFile> = match client
-        .get(&tree_url)
-        .header("User-Agent", "Notesage/1.0")
-        .send()
+    // A refusal here is not an error of its own: the details above were
+    // served, and the file list falls back to the one they carry.
+    let tree_files: Vec<HfModelFile> = match hf_account::global()
+        .send(client.get(&tree_url).header("User-Agent", "Notesage/1.0"))
         .await
     {
         Ok(resp) if resp.status().is_success() => {

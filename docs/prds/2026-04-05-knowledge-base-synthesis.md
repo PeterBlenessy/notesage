@@ -3,7 +3,7 @@
 |  |  |
 | --- | --- |
 | **Date** | 2026-04-05 |
-| **Status** | Draft |
+| **Status** | Superseded (2026-12-16) — never built. The shape that replaced it — claims with verified quotes instead of generated pages — is `docs/adr/0011-knowledge-is-claims-with-verified-quotes-not-pages.md`; the feature is `docs/features/knowledge.md` |
 | **Priority** | Medium |
 | **Impact** | Transforms Notesage from a research storage tool into a living knowledge base — research is automatically synthesized into existing notes, cross-referenced, and maintained for consistency over time |
 | **Inspiration** | [Andrej Karpathy's LLM Wiki gist](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) |

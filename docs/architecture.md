@@ -165,7 +165,7 @@ note-sage/
 │   │   │   ├── CommandBarStream.tsx, AttachmentChips.tsx, prefix-modes.ts, verb-modes.ts
 │   │   │   └── modes/      # Prefix-mode pickers — single-char nouns (SkillMode, ReferenceMode, TagMode, TaskMode, ResearchMode, PaletteMode) + `:` verbs (FileMode)
 │   │   ├── sidebar/        # FileIcon.tsx (shared file-type icon)
-│   │   │   └── quiet/      # Quiet Composer sidebar — QuietSidebar.tsx, InboxSection.tsx, RecordingsSection.tsx, PinnedSection.tsx, ProjectsSection.tsx (+ ProjectRow.tsx, ChildRow.tsx, useProjectInlineEdit.ts, useProjectRowDrag.ts, project-section-utils.ts), FoldersSection.tsx (+ useFolderDrop.ts), RecentSection.tsx, TagsSection.tsx, MentionsSection.tsx, SidebarContextMenu.tsx, SidebarInlineEdit.tsx, SidebarRowIndicators.tsx, FilePreview.tsx, FolderPeek.tsx, aria-announcer.ts, useRovingTabindex.ts, useSidebarItemShortcuts.ts, rename-utils.ts, sidebar-clipboard.ts, file-drag.ts
+│   │   │   └── quiet/      # Quiet Composer sidebar — QuietSidebar.tsx, InboxSection.tsx, RecordingsSection.tsx, KnowledgeSection.tsx, PinnedSection.tsx, ProjectsSection.tsx (+ ProjectRow.tsx, ChildRow.tsx, useProjectInlineEdit.ts, useProjectRowDrag.ts, project-section-utils.ts), FoldersSection.tsx (+ useFolderDrop.ts), RecentSection.tsx, TagsSection.tsx, MentionsSection.tsx, SidebarContextMenu.tsx, SidebarInlineEdit.tsx, SidebarRowIndicators.tsx, FilePreview.tsx, FolderPeek.tsx, aria-announcer.ts, useRovingTabindex.ts, useSidebarItemShortcuts.ts, rename-utils.ts, sidebar-clipboard.ts, file-drag.ts
 │   │   ├── settings/       # ConnectionsSettings, LocalAISettings, TranscriptionSettings, etc.
 │   │   │   └── v2/         # Settings shell — SettingsDialogV2, SettingsShell, SettingsRow, SettingsGroup, SettingsSearch + per-area panels, shown in the nav as Appearance, Writing (`EditorSettings`), AI Providers (`AISettings`), Skills & Agents, Voice, Projects, Automations, System, Labs
 │   │   ├── chat/           # ChatMessage, ChatMessageList, BranchSwitcher, PermissionCard, DomainApprovalCard, AgentSwitchCard, ResendProviderDialog, ChatHistoryView, segments/, etc. — all consumed by FloatingCommandBar / CommandBarStream / CommandBarContext (Quiet Composer is the only shell; the input + attachment chips live in cmd/)
@@ -174,6 +174,7 @@ note-sage/
 │   │   ├── automations/    # MissedRunsDialog.tsx (the builder lives in settings/v2/automations/)
 │   │   ├── git/            # CommitDialog.tsx, BranchComparePopover.tsx
 │   │   ├── recordings/     # RecordingsView.tsx (the Recordings place)
+│   │   ├── knowledge/      # KnowledgeView.tsx, TopicPageView.tsx, DigestStatus.tsx (Labs — docs/features/knowledge.md)
 │   │   ├── editor/viewers/ # EpubViewer, PdfViewer, DocxViewer, PlainTextViewer, CodeEditor, PptxViewer (+ PptxSlideRenderer, PptxChartRenderer, PptxSearchBar, PptxZoomControls)
 │   │   └── ui/             # shadcn/ui components (auto-generated)
 │   ├── hooks/              # React hooks (useEditor, useEditorAutoSave (the 1 s debounced auto-save, extracted from Editor.tsx), useEditorTabContentLoader, useAIOperations, useAcpLifecycle, useAppLifecycle, useScrollPersistence, useEditorResize, useTrayEvents, useTraySync, useFadeOnType, useFocusMode, useWindowFocus, useReducedMotion, useGlobalShortcuts (absorbed useCommandBarShortcuts + useDoubleTapCmd), useRecentDocumentCycle, useTranscriptionJob + useRecordingsInbox (the recording → transcript pipeline and the `<library root>/Recordings` scanner for phone bundles — docs/features/ai-workflows.md § Meeting Recording), etc.)
@@ -316,6 +317,9 @@ All state stores use Zustand with the persist middleware for localStorage:
 | `quiet-sidebar-store` | Quiet Composer sidebar inline-edit signals: `pendingCreate` (new file under a project) and `pendingCreateProject` (new project — created in the synced library `icloudNotesagePath` when iCloud is available and readable, otherwise under the local notes root `~/Notesage`; see `useProjectInlineEdit.ts`) | None |
 | `flag-store` | Which Labs flags are switched on (`enabled: FlagId[]`, only enabled ids stored). Deliberately separate from `settings-store` so a corrupted settings blob cannot enable unfinished behaviour; filtered through the flag registry (`src/lib/flags.ts`) on rehydrate | Full |
 | `recordings-store` | The Recordings place: the `<library root>/Recordings` bundle listing with each bundle's manifest/transcript state, for `RecordingsSection` / `RecordingsView` | None (the folder and its manifests are the truth) |
+| `knowledge-store` | The Knowledge screen (docs/features/knowledge.md): the document-column mode flag, the topic list and filter, the open topic's page, and the digest summaries Inbox rows show | None (the records in the library and the database derived from them are the truth) |
+| `hf-account-store` | Who is signed in to Hugging Face for model downloads (docs/features/ai-providers.md §Hugging Face account), whether a sign-in is waiting in the browser, and the toast that turns an account-related download failure into its fix | None (the backend holds the account; the token stays in the Keychain and never reaches the frontend) |
+| `knowledge-digest-store` | The background reading of Inbox items: whether it runs by itself, the documents-per-day limit and today's count; volatile status (reading / limit / no connection / failing), what is waiting, and the retry time after an outage | `autoProcess`, `dailyLimit`, `usage` |
 | `automation-store` | Automation registry — cache of the on-disk YAML automations (the files are authoritative; `useAutomationDiscovery` repopulates on startup) + durable per-automation run history (`runsByAutomation`, capped + TTL-pruned) | Partial (`runsByAutomation` only — definitions re-scanned from disk) |
 | `cmd-bar-summon-store` | Durable "open the command bar" summon intent (prefix / drilldown + nonce), written by the always-mounted `useGlobalShortcuts` dispatcher so a summon survives a command-bar crash/remount | None |
 | `domain-request-store` | Pending network-domain approval requests from the agent network proxy — hoisted out of `ChatMessageList` so approvals work while the command bar is collapsed | None |
@@ -367,6 +371,18 @@ The jobs:
 4. **iOS Simulator Build** (macOS, only when `src-tauri/**`, `package.json` or the lockfile changed): `tauri ios init --ci` → the Share Extension integration script → `tauri ios build --target aarch64-sim --debug`. The one check that compiles the app's Rust for an iOS target; a required check since #883 (a desktop-only crate broke TestFlight build 42 while every other job stayed green).
 
 All jobs must pass for merge. Perf benchmark results uploaded as CI artifacts (14-day retention).
+
+**macOS backup runners.** The four jobs that need a Mac (iOS Native Checks, iOS Simulator Build, Rust Backend Tests, Real Tauri E2E Tests) run on the macOS 26 image. When GitHub has no such runner free, a job is cancelled after fifteen minutes in the queue without running a step, and a cancelled required check blocks a merge like a failed one — this happened on six of the ten days from 8 to 17 December 2026. Each of those jobs is therefore three:
+
+| Job | Name in the checks list | Runs on | When |
+| --- | --- | --- | --- |
+| `<job>` | `<Check> (primary)` | macOS 26 | as before |
+| `<job>-backup` | `<Check> (backup, macOS 15)` | `macos-15` | only when the primary **never finished** — never when it failed |
+| `<job>-verdict` | `<Check>` | Linux, a few seconds | always |
+
+The verdict carries the name branch protection requires and the release looks for. It passes when the primary passed or was not needed for the change, or when the primary never finished and the backup passed. "Never finished" is `needs.<job>.result` being `abandoned` — the undocumented value a job reports when no runner picked it up, even though the API and the checks list call that job "cancelled" — or `cancelled`. The backup runs the primary's steps through a YAML alias, so the two cannot drift, and builds with the same Xcode major (`scripts/ci-select-xcode.sh` selects Xcode 26 on the macOS 15 image, where the default is 16). To check that the backups still work, run the workflow by hand with **force_backup** ticked: both run, and each verdict then also requires its backup to pass. `src/lib/__tests__/macos-backup-ci.test.ts` pins the structure and runs the verdict and the Xcode selection for real.
+
+Known limits: a primary that hits its own time limit is also "cancelled" and gets a backup run it did not need; the real-app tests were pinned away from macOS 15 for a WebKit regression (#334), so their backup may fail where the primary would have passed; and the release, which waits for the whole workflow, is still blocked by a cancelled primary.
 
 **What runs where, and what is deliberately not on the PR path:**
 

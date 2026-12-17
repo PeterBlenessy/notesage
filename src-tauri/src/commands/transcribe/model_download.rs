@@ -1,11 +1,14 @@
-//! Downloading a Whisper model so that an interrupted download costs nothing.
+//! Downloading a model so that an interrupted download costs nothing.
+//!
+//! Written for the Whisper models; the voice models and the local LLM models
+//! (GGUF) come through the same engine.
 //!
 //! The file is written to `<name>.downloading` and renamed when complete and
 //! verified. A partial file is kept (also across app launches) and continued
 //! with an HTTP `Range` request. A connection that stops sending is noticed
 //! (it used to hang forever, and "cancel" could not interrupt it), the disk
-//! is checked for room first, and nothing that is not a complete Whisper
-//! model is ever given the final name.
+//! is checked for room first, and nothing that is not a complete model is
+//! ever given the final name.
 
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
@@ -31,6 +34,10 @@ pub const MODEL_REVISION: &str = "main";
 /// The first four bytes of every ggml model file (`0x67676d6c`, stored
 /// little-endian).
 pub const GGML_MAGIC: [u8; 4] = *b"lmgg";
+
+/// The first four bytes of every GGUF file (the local LLM models and their
+/// vision projectors).
+pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 
 /// Free space required beyond the bytes still to download.
 const FREE_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
@@ -64,6 +71,12 @@ pub fn temp_file_name(model: &str) -> String {
 /// point of them. Returns the names removed.
 pub fn remove_unresumable_temp_files(dir: &Path, models: &[&str]) -> Vec<String> {
     let keep: Vec<String> = models.iter().map(|m| temp_file_name(m)).collect();
+    remove_temp_files_except(dir, &keep)
+}
+
+/// Delete every `.downloading` file in `dir` whose name is not in `keep`.
+/// Returns the names removed.
+pub fn remove_temp_files_except(dir: &Path, keep: &[String]) -> Vec<String> {
     let mut removed = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return removed };
     for entry in entries.flatten() {
@@ -175,19 +188,36 @@ pub fn plan_for_response(
     }
 }
 
+/// Sends the GET the engine prepared (the URL, and `Range` when continuing)
+/// and returns the response, or the message to fail the download with.
+///
+/// This is how a caller adds credentials: the Hugging Face account sends the
+/// request as the signed-in user and names its own errors for a refusal. A
+/// continued download goes through it as well, so the `Range` request is
+/// authorised like the first one.
+pub type SendRequest = std::sync::Arc<
+    dyn Fn(reqwest::RequestBuilder) -> futures::future::BoxFuture<'static, Result<reqwest::Response, String>>
+        + Send
+        + Sync,
+>;
+
 pub struct DownloadSpec {
     pub url: String,
     pub final_path: PathBuf,
     pub temp_path: PathBuf,
     /// Size from the catalogue. Sizes the free-space check; enforced exactly
-    /// only together with a hash (see [`MODEL_REVISION`]).
+    /// only together with a hash (see [`MODEL_REVISION`]). `None` when the
+    /// catalogue has no size worth trusting: the free-space check then uses
+    /// the length the server announces.
     pub catalogue_size: Option<u64>,
     /// Lowercase hex SHA-256 the finished file must have.
     pub sha256: Option<String>,
     /// The first four bytes the finished file must have ([`GGML_MAGIC`] for
-    /// a Whisper model). `None` for a format without one (the ONNX voice
-    /// models, which are always checked by hash).
+    /// a Whisper model, [`GGUF_MAGIC`] for an LLM). `None` for a format
+    /// without one (the ONNX voice models, which are always checked by hash).
     pub magic: Option<[u8; 4]>,
+    /// How the request is sent. `None` sends it as it is, with `client`.
+    pub send: Option<SendRequest>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,7 +274,11 @@ pub fn verify_file(
     let head_read = file.read_exact(&mut magic).is_ok();
     if let Some(expected) = expect_magic {
         if !head_read || magic != expected {
-            return Err("not a Whisper model file".into());
+            return Err(if expected == GGUF_MAGIC {
+                "not a GGUF model file".into()
+            } else {
+                "not a Whisper model file".into()
+            });
         }
     } else if !head_read {
         return Err("the file is empty".into());
@@ -319,9 +353,12 @@ pub async fn download_with_resume(
         if have > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        let response = wait_for(request.send(), cancel, tuning)
-            .await?
-            .map_err(|e| format!("Download failed: {e}"))?;
+        let response = match &spec.send {
+            Some(send) => wait_for(send(request), cancel, tuning).await??,
+            None => wait_for(request.send(), cancel, tuning)
+                .await?
+                .map_err(|e| format!("Download failed: {e}"))?,
+        };
 
         let content_range = response
             .headers()
@@ -352,6 +389,11 @@ pub async fn download_with_resume(
         let start = if append { have } else { 0 };
         if !append && have > 0 {
             check_free_space(spec.catalogue_size.unwrap_or(total), free_space(dir))?;
+        }
+        if spec.catalogue_size.is_none() && total > 0 {
+            // Nothing sized the check before the request, so this is the
+            // first point where the room needed is known.
+            check_free_space(total.saturating_sub(start), free_space(dir))?;
         }
 
         let file = tokio::fs::OpenOptions::new()
@@ -609,6 +651,7 @@ mod tests {
             catalogue_size: Some(body.len() as u64),
             sha256: with_hash.then(|| sha_hex(body)),
             magic: Some(GGML_MAGIC),
+            send: None,
         }
     }
 
