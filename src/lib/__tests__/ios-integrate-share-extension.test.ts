@@ -9,7 +9,7 @@
  * insists on.
  */
 import { describe, expect, it } from "vitest";
-import { deflateSync, inflateSync } from "node:zlib";
+import { crc32, deflateSync, inflateSync } from "node:zlib";
 import YAML from "yaml";
 import {
   APP_GROUP,
@@ -157,19 +157,39 @@ function chunk(type: string, data: Buffer): Buffer {
   return out;
 }
 
-/** An 8-bit PNG of `width`×`height`; `rows` are already-filtered scanlines. */
-function png(width: number, height: number, colourType: number, rows: number[][]): Buffer {
+/** A PNG of `width`×`height`; `rows` are already-filtered scanlines.
+ *  `extra` chunks go between the header and the pixels, where PLTE and tRNS
+ *  belong. */
+function png(
+  width: number,
+  height: number,
+  colourType: number,
+  rows: number[][],
+  { bitDepth = 8, extra = [] }: { bitDepth?: number; extra?: Buffer[] } = {},
+): Buffer {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
-  header[8] = 8;
+  header[8] = bitDepth;
   header[9] = colourType;
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", header),
+    ...extra,
     chunk("IDAT", deflateSync(Buffer.from(rows.flat()))),
     chunk("IEND", Buffer.alloc(0)),
   ]);
+}
+
+/** The data of every chunk of `type`, in file order. */
+function chunksOf(file: Buffer, type: string): Buffer[] {
+  const found: Buffer[] = [];
+  for (let at = 8; at < file.length; ) {
+    const length = file.readUInt32BE(at);
+    if (file.toString("latin1", at + 4, at + 8) === type) found.push(file.subarray(at + 8, at + 8 + length));
+    at += 12 + length;
+  }
+  return found;
 }
 
 /** Colour type and raw (still filtered) scanline bytes of a PNG. */
@@ -232,8 +252,60 @@ describe("flattenPngAlpha", () => {
     expect(flattenPngAlpha(once)).toBeNull();
   });
 
+  it("flattens a palette image by its palette and leaves the pixels alone", () => {
+    // What a fresh `tauri ios init` writes for its placeholder icons, and so
+    // what CI builds from. Three colours; the first two have an entry in the
+    // transparency table, the third is opaque by omission.
+    const palette = chunk("PLTE", Buffer.from([255, 0, 0, 0, 0, 255, 10, 20, 30]));
+    const transparency = chunk("tRNS", Buffer.from([0, 128]));
+    const rows = [[0, 0, 1, 2]];
+    const flat = flattenPngAlpha(png(3, 1, 3, rows, { extra: [palette, transparency] })) as Buffer;
+
+    expect(chunksOf(flat, "tRNS")).toEqual([]);
+    expect([...chunksOf(flat, "PLTE")[0]]).toEqual([
+      255, 255, 255, // fully transparent red becomes white
+      127, 127, 255, // half blue over white
+      10, 20, 30, // untouched
+    ]);
+    const { colourType, data } = decode(flat);
+    expect(colourType).toBe(3);
+    expect(data).toEqual(rows.flat());
+    expect(flattenPngAlpha(flat)).toBeNull();
+  });
+
+  it("leaves an opaque palette or greyscale image alone, whatever its depth", () => {
+    const palette = chunk("PLTE", Buffer.from([255, 0, 0]));
+    expect(flattenPngAlpha(png(1, 1, 3, [[0, 0]], { extra: [palette] }))).toBeNull();
+    expect(flattenPngAlpha(png(8, 1, 3, [[0, 0]], { bitDepth: 1, extra: [palette] }))).toBeNull();
+    expect(flattenPngAlpha(png(1, 1, 0, [[0, 0, 7]], { bitDepth: 16 }))).toBeNull();
+  });
+
+  it("drops the alpha channel of a grey image", () => {
+    // 2×1, filter Sub: black opaque, then +200 grey and −127 alpha (128).
+    const flat = flattenPngAlpha(png(2, 1, 4, [[1, 0, 255, 200, 129]])) as Buffer;
+    const { colourType, data } = decode(flat);
+    expect(colourType).toBe(0);
+    expect(data).toEqual([0, 0, 227]); // 200 at half alpha over white
+    expect(flattenPngAlpha(flat)).toBeNull();
+  });
+
+  it("writes chunks whose checksums a strict reader accepts", () => {
+    const palette = chunk("PLTE", Buffer.from([255, 0, 0]));
+    const flat = flattenPngAlpha(png(1, 1, 3, [[0, 0]], { extra: [palette, chunk("tRNS", Buffer.from([0]))] })) as Buffer;
+    for (let at = 8; at < flat.length; ) {
+      const length = flat.readUInt32BE(at);
+      expect(crc32(flat.subarray(at + 4, at + 8 + length))).toBe(flat.readUInt32BE(at + 8 + length));
+      at += 12 + length;
+    }
+  });
+
   it("fails loudly on a PNG it cannot decode rather than skipping the icon", () => {
-    expect(() => flattenPngAlpha(png(1, 1, 3, [[0, 0]]))).toThrow(/unsupported PNG/);
+    expect(() => flattenPngAlpha(png(1, 1, 6, [[0, 0, 0, 0, 0, 0, 0, 0, 0]], { bitDepth: 16 }))).toThrow(
+      /unsupported PNG/,
+    );
+    expect(() => flattenPngAlpha(png(1, 1, 3, [[0, 0]], { extra: [chunk("tRNS", Buffer.from([0]))] }))).toThrow(
+      /no PLTE/,
+    );
     expect(() => flattenPngAlpha(Buffer.from("not a png"))).toThrow(/not a PNG/);
   });
 });

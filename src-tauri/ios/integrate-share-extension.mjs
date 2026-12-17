@@ -521,56 +521,91 @@ function pngChunk(type, data) {
   return Buffer.concat([head, data, crc]);
 }
 
+/** Composite one 8-bit sample on white: c·a + 255·(1 − a), rounded. */
+function onWhite(sample, alpha) {
+  return Math.round((sample * alpha + 255 * (255 - alpha)) / 255);
+}
+
 /**
- * Flatten one PNG onto white and drop its alpha channel.
+ * @param {Buffer} png
+ * @returns {{ type: string, data: Buffer }[]}
+ */
+function pngChunks(png) {
+  const chunks = [];
+  for (let at = 8; at < png.length; ) {
+    const length = png.readUInt32BE(at);
+    chunks.push({ type: png.toString("latin1", at + 4, at + 8), data: png.subarray(at + 8, at + 8 + length) });
+    at += 12 + length;
+  }
+  return chunks;
+}
+
+/**
+ * Flatten one PNG onto white and drop its transparency.
  *
- * Returns the new file, `null` when the image has no alpha channel to drop
+ * Returns the new file, `null` when the image has no transparency to drop
  * (already flat — the idempotent case), and throws on a PNG this does not
- * decode. Only what `tauri icon` writes is handled: 8-bit RGBA, not
- * interlaced. Anything else is a loud error rather than a skipped icon,
- * because a skipped icon is an upload App Store Connect rejects.
+ * decode. Anything it cannot handle is a loud error rather than a skipped
+ * icon, because a skipped icon is an upload App Store Connect rejects.
+ *
+ * What is handled is what turns up in `AppIcon.appiconset`:
+ *
+ * - 8-bit RGBA, which is what `tauri icon` writes — and 8-bit grey + alpha;
+ * - palette images, which are what a fresh `tauri ios init` writes for its
+ *   placeholder icons (CI builds from those). Their transparency is a table
+ *   beside the palette, so the palette is flattened and the pixels are left
+ *   exactly as they are;
+ * - anything with no transparency at all, at any depth, which is left alone.
  *
  * @param {Buffer} png
  * @returns {Buffer | null}
  */
 export function flattenPngAlpha(png) {
   if (!png.subarray(0, 8).equals(PNG_SIGNATURE)) throw new Error("not a PNG");
-  let header = null;
-  const idat = [];
-  const kept = []; // ancillary chunks that survive the change of colour type
-  for (let at = 8; at < png.length; ) {
-    const length = png.readUInt32BE(at);
-    const type = png.toString("latin1", at + 4, at + 8);
-    const data = png.subarray(at + 8, at + 8 + length);
-    if (type === "IHDR") header = data;
-    else if (type === "IDAT") idat.push(data);
-    else if (type === "pHYs" || type === "gAMA" || type === "sRGB" || type === "cHRM") {
-      kept.push(pngChunk(type, data));
-    }
-    at += 12 + length;
-  }
+  const chunks = pngChunks(png);
+  const header = chunks.find((c) => c.type === "IHDR")?.data;
   if (!header) throw new Error("PNG has no IHDR");
   const width = header.readUInt32BE(0);
   const height = header.readUInt32BE(4);
   const [bitDepth, colourType, , , interlace] = header.subarray(8);
-  if (colourType === 2) return null; // RGB already
-  if (colourType !== 6 || bitDepth !== 8 || interlace !== 0) {
+  const transparency = chunks.find((c) => c.type === "tRNS")?.data;
+
+  const hasAlphaChannel = colourType === 4 || colourType === 6;
+  if (!hasAlphaChannel && !transparency) return null; // grey, RGB or palette, already opaque
+
+  if (colourType === 3) {
+    const palette = chunks.find((c) => c.type === "PLTE")?.data;
+    if (!palette) throw new Error("palette PNG has no PLTE");
+    const flat = Buffer.from(palette);
+    for (let entry = 0; entry < transparency.length && entry * 3 + 2 < flat.length; entry++) {
+      for (let c = 0; c < 3; c++) flat[entry * 3 + c] = onWhite(flat[entry * 3 + c], transparency[entry]);
+    }
+    return Buffer.concat([
+      PNG_SIGNATURE,
+      ...chunks
+        .filter((c) => c.type !== "tRNS")
+        .map((c) => pngChunk(c.type, c.type === "PLTE" ? flat : c.data)),
+    ]);
+  }
+
+  if (!hasAlphaChannel || bitDepth !== 8 || interlace !== 0) {
     throw new Error(
-      `unsupported PNG (colour type ${colourType}, ${bitDepth}-bit, interlace ${interlace}) — expected 8-bit RGBA`,
+      `unsupported PNG (colour type ${colourType}, ${bitDepth}-bit, interlace ${interlace}) — expected 8-bit RGBA, 8-bit grey with alpha, or a palette`,
     );
   }
 
-  const raw = inflateSync(Buffer.concat(idat));
-  const stride = width * 4;
+  const channels = colourType === 6 ? 4 : 2; // samples per pixel, alpha last
+  const raw = inflateSync(Buffer.concat(chunks.filter((c) => c.type === "IDAT").map((c) => c.data)));
+  const stride = width * channels;
   const pixels = Buffer.alloc(stride * height);
   for (let y = 0; y < height; y++) {
     const filter = raw[y * (stride + 1)];
     const line = y * (stride + 1) + 1;
     const out = y * stride;
     for (let x = 0; x < stride; x++) {
-      const left = x >= 4 ? pixels[out + x - 4] : 0;
+      const left = x >= channels ? pixels[out + x - channels] : 0;
       const up = y > 0 ? pixels[out + x - stride] : 0;
-      const upLeft = x >= 4 && y > 0 ? pixels[out + x - stride - 4] : 0;
+      const upLeft = x >= channels && y > 0 ? pixels[out + x - stride - channels] : 0;
       let predicted = 0;
       if (filter === 1) predicted = left;
       else if (filter === 2) predicted = up;
@@ -586,25 +621,25 @@ export function flattenPngAlpha(png) {
     }
   }
 
-  // Composite on white: c·a + 255·(1 − a), rounded. Unfiltered rows (type 0)
-  // — the file is a few KB larger than it could be and nobody will notice.
-  const flat = Buffer.alloc((width * 3 + 1) * height);
+  // Unfiltered rows (type 0) — the file is a few KB larger than it could be
+  // and nobody will notice.
+  const colours = channels - 1;
+  const flat = Buffer.alloc((width * colours + 1) * height);
   for (let y = 0; y < height; y++) {
-    let to = y * (width * 3 + 1) + 1;
+    let to = y * (width * colours + 1) + 1;
     for (let x = 0; x < width; x++) {
-      const from = y * stride + x * 4;
-      const alpha = pixels[from + 3];
-      for (let c = 0; c < 3; c++) {
-        flat[to++] = Math.round((pixels[from + c] * alpha + 255 * (255 - alpha)) / 255);
-      }
+      const from = y * stride + x * channels;
+      const alpha = pixels[from + colours];
+      for (let c = 0; c < colours; c++) flat[to++] = onWhite(pixels[from + c], alpha);
     }
   }
   const ihdr = Buffer.from(header);
-  ihdr[9] = 2; // colour type: truecolour, no alpha
+  ihdr[9] = colourType === 6 ? 2 : 0; // the same colours, without the alpha channel
   return Buffer.concat([
     PNG_SIGNATURE,
     pngChunk("IHDR", ihdr),
-    ...kept,
+    // Ancillary chunks that survive the change of colour type.
+    ...chunks.filter((c) => ["pHYs", "gAMA", "sRGB", "cHRM"].includes(c.type)).map((c) => pngChunk(c.type, c.data)),
     pngChunk("IDAT", deflateSync(flat, { level: 9 })),
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
