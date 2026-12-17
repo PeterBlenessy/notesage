@@ -377,10 +377,10 @@ All jobs must pass for merge. Perf benchmark results uploaded as CI artifacts (1
 | Job | Name in the checks list | Runs on | When |
 | --- | --- | --- | --- |
 | `<job>` | `<Check> (primary)` | macOS 26 | as before |
-| `<job>-backup` | `<Check> (backup, macOS 15)` | `macos-15` | only when the primary was **cancelled** — never when it failed |
+| `<job>-backup` | `<Check> (backup, macOS 15)` | `macos-15` | only when the primary **never finished** — never when it failed |
 | `<job>-verdict` | `<Check>` | Linux, a few seconds | always |
 
-The verdict carries the name branch protection requires and the release looks for. It passes when the primary passed or was not needed for the change, or when the primary was cancelled and the backup passed. The backup runs the primary's steps through a YAML alias, so the two cannot drift, and builds with the same Xcode major (`scripts/ci-select-xcode.sh` selects Xcode 26 on the macOS 15 image, where the default is 16). To check that the backups still work, run the workflow by hand with **force_backup** ticked: both run, and each verdict then also requires its backup to pass. `src/lib/__tests__/macos-backup-ci.test.ts` pins the structure and runs the verdict and the Xcode selection for real.
+The verdict carries the name branch protection requires and the release looks for. It passes when the primary passed or was not needed for the change, or when the primary never finished and the backup passed. "Never finished" is `needs.<job>.result` being `abandoned` — the undocumented value a job reports when no runner picked it up, even though the API and the checks list call that job "cancelled" — or `cancelled`. The backup runs the primary's steps through a YAML alias, so the two cannot drift, and builds with the same Xcode major (`scripts/ci-select-xcode.sh` selects Xcode 26 on the macOS 15 image, where the default is 16). To check that the backups still work, run the workflow by hand with **force_backup** ticked: both run, and each verdict then also requires its backup to pass. `src/lib/__tests__/macos-backup-ci.test.ts` pins the structure and runs the verdict and the Xcode selection for real.
 
 Known limits: a primary that hits its own time limit is also "cancelled" and gets a backup run it did not need; the real-app tests were pinned away from macOS 15 for a WebKit regression (#334), so their backup may fail where the primary would have passed; and the release, which waits for the whole workflow, is still blocked by a cancelled primary.
 

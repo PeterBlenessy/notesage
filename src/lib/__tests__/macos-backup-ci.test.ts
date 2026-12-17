@@ -4,7 +4,7 @@
 // GitHub repeatedly had no such runner to give: the job was cancelled after
 // fifteen minutes in the queue, and a cancelled required check blocks a merge
 // like a failed one. Each macOS job therefore has a backup on `macos-15` that
-// runs only when the primary was cancelled, and a verdict job that carries
+// runs only when the primary never finished, and a verdict job that carries
 // the name branch protection requires.
 //
 // None of this can be watched working from a laptop, and the first time it
@@ -105,12 +105,17 @@ describe('macOS backup runners (test.yml)', () => {
       expect(backup['timeout-minutes']).toBe(primary['timeout-minutes']);
     });
 
-    it('starts the backup only when the primary was cancelled, never when it failed', () => {
+    it('starts the backup only when the primary never finished, never when it failed', () => {
       expect(needsOf(backup)).toEqual([id]);
       const condition = backup.if ?? '';
-      // Without a status function a job whose dependency was cancelled is
+      // Without a status function a job whose dependency did not succeed is
       // skipped before its condition is even read.
       expect(condition).toContain('!cancelled()');
+      // `abandoned` is what `needs.<job>.result` holds for a job that never
+      // got a runner, though the API calls that job "cancelled". Found on a
+      // real shortage (run 50119342025): a condition that waited only for
+      // `cancelled` skipped the backup on the one occasion it was for.
+      expect(condition).toContain(`needs.${id}.result == 'abandoned'`);
       expect(condition).toContain(`needs.${id}.result == 'cancelled'`);
       expect(condition).not.toContain('failure');
       expect(condition).not.toContain('always()');
@@ -184,7 +189,13 @@ describe('the verdict', () => {
     // changes, primary, backup, forced, passes
     ['success', 'success', 'skipped', 'false', true],
     ['success', 'skipped', 'skipped', 'false', true], // a docs-only change
-    ['success', 'cancelled', 'success', 'false', true], // no runner; the backup stood in
+    ['success', 'abandoned', 'success', 'false', true], // no runner; the backup stood in
+    ['success', 'abandoned', 'failure', 'false', false],
+    ['success', 'abandoned', 'abandoned', 'false', false], // no runner of either kind
+    // What the first real shortage produced: no runner, and no backup run.
+    ['success', 'abandoned', 'skipped', 'false', false],
+    ['success', 'abandoned', 'success', 'true', true],
+    ['success', 'cancelled', 'success', 'false', true], // the primary hit its time limit
     ['success', 'cancelled', 'failure', 'false', false],
     ['success', 'cancelled', 'cancelled', 'false', false], // no runner of either kind
     ['success', 'cancelled', 'skipped', 'false', false], // the whole run was cancelled
@@ -214,9 +225,10 @@ describe('the verdict', () => {
   });
 
   it('says which runner the pass came from', () => {
+    expect(verdict('success', 'abandoned', 'success').output).toMatch(/::notice::.*\(abandoned: .*macOS 15 backup/);
     expect(verdict('success', 'cancelled', 'success').output).toMatch(/::notice::.*macOS 15 backup/);
     expect(verdict('success', 'success', 'skipped').output).toContain('Passed on the primary runner.');
-    expect(verdict('success', 'cancelled', 'failure').output).toMatch(/::error::.*backup did not pass \(failure\)/);
+    expect(verdict('success', 'abandoned', 'failure').output).toMatch(/::error::.*never finished \(abandoned\).*backup did not pass \(failure\)/);
   });
 });
 

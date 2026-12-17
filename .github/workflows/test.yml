@@ -31,17 +31,26 @@ name: Tests
 #   <job>            the job as before, on macOS 26; named "<Check> (primary)"
 #   <job>-backup     the SAME steps (a YAML alias, so the two cannot drift) on
 #                    `macos-15`, an older image with its own, larger pool of
-#                    runners. It starts ONLY when the primary was cancelled,
+#                    runners. It starts ONLY when the primary never finished,
 #                    never when it failed: a red test is a red test, and
 #                    running it again elsewhere would only be a second opinion
-#                    nobody asked for. A primary that hit its own timeout is
-#                    also "cancelled", and gets a backup run it did not need;
-#                    that costs minutes, not correctness.
+#                    nobody asked for.
+#
+#                    "Never finished" is two values of `needs.<job>.result`.
+#                    A job no runner picked up is `abandoned` there, although
+#                    the REST API and the checks list both call the same job
+#                    "cancelled". That word is in no documentation; it was
+#                    read off a real shortage (run 50119342025, 2026-12-17),
+#                    where a first version of this that waited for `cancelled`
+#                    skipped the backup it existed to start. `cancelled` is
+#                    kept beside it: it is what a primary that hit its own
+#                    time limit reports, which then gets a backup run it did
+#                    not need. That costs minutes, not correctness.
 #   <job>-verdict    a few seconds on Linux, carrying the name the job used to
 #                    have ("Rust Backend Tests", ...). THIS is what branch
 #                    protection requires and what the release looks for. It
 #                    passes when the primary passed or was not needed, or when
-#                    the primary was cancelled and the backup passed.
+#                    the primary never finished and the backup passed.
 #
 # The names matter. Branch protection matches required checks by name, so the
 # verdict has to carry the old name and the primary must not: two check runs
@@ -564,7 +573,7 @@ jobs:
     needs: ios-swift-syntax
     # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
     # or when a manual run asks for the backups.
-    if: ${{ !cancelled() && (needs.ios-swift-syntax.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-swift-syntax.result != 'skipped')) }}
+    if: ${{ !cancelled() && (needs.ios-swift-syntax.result == 'abandoned' || needs.ios-swift-syntax.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-swift-syntax.result != 'skipped')) }}
     steps: *ios_swift_syntax_steps
 
   ios-build:
@@ -638,7 +647,7 @@ jobs:
     needs: ios-build
     # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
     # or when a manual run asks for the backups.
-    if: ${{ !cancelled() && (needs.ios-build.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-build.result != 'skipped')) }}
+    if: ${{ !cancelled() && (needs.ios-build.result == 'abandoned' || needs.ios-build.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-build.result != 'skipped')) }}
     timeout-minutes: 45
     steps: *ios_build_steps
 
@@ -746,7 +755,7 @@ jobs:
     needs: rust-tests
     # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
     # or when a manual run asks for the backups.
-    if: ${{ !cancelled() && (needs.rust-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.rust-tests.result != 'skipped')) }}
+    if: ${{ !cancelled() && (needs.rust-tests.result == 'abandoned' || needs.rust-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.rust-tests.result != 'skipped')) }}
     steps: *rust_tests_steps
 
   cargo-audit:
@@ -902,7 +911,7 @@ jobs:
     # primary job was pinned AWAY from, for a WebKit regression (#334), so
     # this backup may fail where the primary would have passed. That costs
     # nothing: without it the check is red anyway, for want of a runner.
-    if: ${{ !cancelled() && (needs.real-e2e-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.real-e2e-tests.result != 'skipped')) }}
+    if: ${{ !cancelled() && (needs.real-e2e-tests.result == 'abandoned' || needs.real-e2e-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.real-e2e-tests.result != 'skipped')) }}
     steps: *real_e2e_tests_steps
 
   # THE CHECKS BRANCH PROTECTION AND THE RELEASE LOOK FOR
@@ -942,11 +951,13 @@ jobs:
             skipped)
               echo "Not needed for this change."
               ;;
-            cancelled)
+            # `abandoned` is what a job that never got a runner reports here
+            # (see MACOS BACKUP RUNNERS at the top of this file).
+            abandoned|cancelled)
               if [ "$BACKUP" = "success" ]; then
-                echo "::notice::The primary job never finished (cancelled: usually no macOS 26 runner was available). Passed on the macOS 15 backup."
+                echo "::notice::The primary job never finished ($PRIMARY: usually no macOS 26 runner was available). Passed on the macOS 15 backup."
               else
-                echo "::error::The primary job was cancelled and its backup did not pass ($BACKUP)."
+                echo "::error::The primary job never finished ($PRIMARY) and its backup did not pass ($BACKUP)."
                 exit 1
               fi
               ;;
