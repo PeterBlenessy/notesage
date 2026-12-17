@@ -141,16 +141,41 @@ Ghost text completions via the Copilot Language Server or local/compatible provi
 
 ## Local AI (Bundled Inference)
 
-Privacy-focused offline AI with zero setup — no API keys, no external software, no accounts required.
+Privacy-focused offline AI with zero setup — no API keys, no external software, no accounts required. (A Hugging Face account is optional; see "Hugging Face account" below.)
 
 **Model management:**
 
 - Curated model catalog (18 models) embedded at compile time (`model-catalog.json`) with per-model capability metadata (`category`, `supports_tool_calling`, `supports_thinking`, `thinking_tags`, `supports_vision`, `multilingual`, `recommended_for`, `draft_model_id`)
 - Models downloaded from Hugging Face in GGUF format to `~/.notesage/models/llm/`
-- Download progress via Tauri events, concurrent downloads with cancel support
+- Download progress via Tauri events, concurrent downloads with cancel support. A download that fails or is cut off by quitting is continued from where it stopped on the next attempt; cancelling it deletes the partial file. There is no limit on how long a download may take, only on how long it may go without receiving anything (30 s). A downloaded `.gguf` file that does not start as a GGUF file is rejected and removed.
 - System RAM detection for model recommendations per tier (8GB, 16GB, 32GB, 64GB)
 - Settings → Local AI tab with model cards, capability badges (Tools, Think, FIM, Vision, Multi), category filter tabs (All, General, Code, Reasoning, Downloaded), sort dropdown (Name, Size, RAM)
 - Custom model support via `~/.notesage/models/llm/custom-models.json`
+
+**Hugging Face account (optional):**
+
+Settings → Local AI shows a "Hugging Face account" card above the model list (only in a build that can sign in; see the end of this section). Signing in there opens Hugging Face in the browser; the user approves, and from then on everything the app asks of Hugging Face is asked as that user: model downloads (LLM, vision projector, speech models), model search and model details. Nothing changes for somebody who never signs in — every model in the catalogue is public and downloads without an account.
+
+What signing in gets the user:
+
+- **Gated models they have been given access to.** Some model repositories require the user to accept terms on the model's page first. Signed in, those download; signed in without access, the failure says so and offers to open the model's page.
+- **Their own request limit instead of a shared one.** Hugging Face limits anonymous requests per IP address, and signed-in requests per account, at a higher level.
+
+What it does not do: read the user's private repositories (the `read-repos` permission is not asked for), or change anything for models hosted elsewhere — the account is only ever used towards `huggingface.co`.
+
+How failures are shown (`src/lib/huggingface.ts`, `showHfProblem` in `src/stores/hf-account-store.ts`):
+
+| Backend code | Shown as | Action offered |
+| --- | --- | --- |
+| `hf:sign-in-required` | "This model needs a Hugging Face account. Sign in, then try again." | "Sign in with Hugging Face"; after a successful sign-in the download starts again by itself |
+| `hf:access-required <url>` | The account has not been given access to this model | "Open model page" |
+| `hf:rate-limited <seconds>` | Hugging Face is limiting requests, with the wait when known; suggests signing in when signed out | — |
+
+If Hugging Face stops accepting the stored sign-in (revoked under Connected Apps, or expired with nothing to renew it), the card says "Sign in again" and requests go out anonymously in the meantime, so public models keep working.
+
+The sign-in is OAuth with PKCE in the system browser; the app never sees the password. The token is kept in the macOS Keychain, never reaches the frontend, and is sent only to `huggingface.co` over HTTPS — not to the CDN that serves the files, and not to any other host a custom model points at. Signing out deletes it from this Mac; it does not revoke it at Hugging Face. Commands, events and error codes: `docs/tauri-commands.md` § "Hugging Face Account".
+
+**Not yet usable in a release build:** sign-in needs the OAuth client ID of a Notesage application registered at Hugging Face (`HF_OAUTH_CLIENT_ID` in `src-tauri/src/commands/hf_account/mod.rs`, or the `NOTESAGE_HF_OAUTH_CLIENT_ID` environment variable). Until one is set, the card is not shown at all, a model that needs an account fails with "This model needs a Hugging Face account, and this version of Notesage cannot sign in to one.", and the flow has never been run against the real Hugging Face.
 
 **Speculative decoding:**
 

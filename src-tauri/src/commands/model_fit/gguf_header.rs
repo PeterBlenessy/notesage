@@ -74,14 +74,16 @@ pub fn capabilities_from_file(path: &str) -> Result<GgufCapabilities, String> {
 }
 
 async fn fetch_header_window(url: &str, window_mb: u64) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::new();
-    let end = window_mb * 1_000_000 - 1;
-    let resp = client
-        .get(url)
-        .header("Range", format!("bytes=0-{}", end))
-        .send()
-        .await
+    let client = crate::commands::hf_account::client_builder()
+        .build()
         .map_err(|e| format!("Range request failed: {}", e))?;
+    let end = window_mb * 1_000_000 - 1;
+    // As the signed-in Hugging Face user when there is one: the header of a
+    // gated model can only be read by someone with access to it.
+    let resp = crate::commands::hf_account::global()
+        .send(client.get(url).header("Range", format!("bytes=0-{}", end)))
+        .await
+        .map_err(|e| e.message("Range request failed"))?;
     let status = resp.status();
     // 206 = partial content (Range honored), 200 = full (Range ignored — still fine).
     if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {

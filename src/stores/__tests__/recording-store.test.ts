@@ -262,6 +262,23 @@ describe('download progress (U30)', () => {
     expect(toast.success).toHaveBeenCalledWith('Model base downloaded');
   });
 
+  it('a download Hugging Face refused for an account reason says what to do, not the code', async () => {
+    setMockInvokeHandler('download_whisper_model', () => {
+      throw new Error('hf:rate-limited 120');
+    });
+    // A build that can sign in, with nobody signed in.
+    setMockInvokeHandler('hf_account_status', () => ({
+      configured: true, signedIn: false, username: null, name: null, needsSignIn: false,
+    }));
+    useRecordingStore.getState().downloadModel('base');
+    await settle();
+
+    const shown = 'Hugging Face is limiting requests. Try again in 2 min. Signing in raises the limit.';
+    await vi.waitFor(() => expect(vi.mocked(toast.error).mock.calls).toHaveLength(1));
+    expect(useRecordingStore.getState().downloadErrors.base).toBe(shown);
+    expect(String(vi.mocked(toast.error).mock.calls[0][0])).toBe(shown);
+  });
+
   it('a cancelled download is not an error', async () => {
     setMockInvokeHandler('download_whisper_model', () => {
       throw new Error('Download cancelled');

@@ -10,6 +10,7 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { Switch } from '@/components/ui/switch';
 import { compareByVerdict } from '@/lib/ai/model-fit';
 import { AddCustomModelDialog } from './AddCustomModelDialog';
+import { HuggingFaceAccount } from './HuggingFaceAccount';
 import { CompletionServerSection } from './CompletionServerSection';
 import { ServerLogDialog } from './ServerLogDialog';
 import { ModelCard } from './ModelCard';
@@ -362,6 +363,9 @@ export function LocalAISettings() {
           </h4>
           <AddCustomModelDialog onAdded={refreshModels} />
         </div>
+
+        {/* Models come from Hugging Face; this is whose account fetches them. */}
+        <HuggingFaceAccount />
 
         {/* Category filter tabs + sort */}
         <div className="flex items-center justify-between gap-2">

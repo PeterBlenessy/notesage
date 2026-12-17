@@ -318,6 +318,7 @@ All state stores use Zustand with the persist middleware for localStorage:
 | `flag-store` | Which Labs flags are switched on (`enabled: FlagId[]`, only enabled ids stored). Deliberately separate from `settings-store` so a corrupted settings blob cannot enable unfinished behaviour; filtered through the flag registry (`src/lib/flags.ts`) on rehydrate | Full |
 | `recordings-store` | The Recordings place: the `<library root>/Recordings` bundle listing with each bundle's manifest/transcript state, for `RecordingsSection` / `RecordingsView` | None (the folder and its manifests are the truth) |
 | `knowledge-store` | The Knowledge screen (docs/features/knowledge.md): the document-column mode flag, the topic list and filter, the open topic's page, and the digest summaries Inbox rows show | None (the records in the library and the database derived from them are the truth) |
+| `hf-account-store` | Who is signed in to Hugging Face for model downloads (docs/features/ai-providers.md §Hugging Face account), whether a sign-in is waiting in the browser, and the toast that turns an account-related download failure into its fix | None (the backend holds the account; the token stays in the Keychain and never reaches the frontend) |
 | `knowledge-digest-store` | The background reading of Inbox items: whether it runs by itself, the documents-per-day limit and today's count; volatile status (reading / limit / no connection / failing), what is waiting, and the retry time after an outage | `autoProcess`, `dailyLimit`, `usage` |
 | `automation-store` | Automation registry — cache of the on-disk YAML automations (the files are authoritative; `useAutomationDiscovery` repopulates on startup) + durable per-automation run history (`runsByAutomation`, capped + TTL-pruned) | Partial (`runsByAutomation` only — definitions re-scanned from disk) |
 | `cmd-bar-summon-store` | Durable "open the command bar" summon intent (prefix / drilldown + nonce), written by the always-mounted `useGlobalShortcuts` dispatcher so a summon survives a command-bar crash/remount | None |
@@ -371,7 +372,6 @@ The jobs:
 
 All jobs must pass for merge. Perf benchmark results uploaded as CI artifacts (14-day retention).
 
-**What runs where, and what is deliberately not on the PR path:**
 **macOS backup runners.** The four jobs that need a Mac (iOS Native Checks, iOS Simulator Build, Rust Backend Tests, Real Tauri E2E Tests) run on the macOS 26 image. When GitHub has no such runner free, a job is cancelled after fifteen minutes in the queue without running a step, and a cancelled required check blocks a merge like a failed one — this happened on six of the ten days from 8 to 17 December 2026. Each of those jobs is therefore three:
 
 | Job | Name in the checks list | Runs on | When |
@@ -384,6 +384,7 @@ The verdict carries the name branch protection requires and the release looks fo
 
 Known limits: a primary that hits its own time limit is also "cancelled" and gets a backup run it did not need; the real-app tests were pinned away from macOS 15 for a WebKit regression (#334), so their backup may fail where the primary would have passed; and the release, which waits for the whole workflow, is still blocked by a cancelled primary.
 
+**What runs where, and what is deliberately not on the PR path:**
 
 | Check | On a PR | Nightly / dispatch |
 | --- | --- | --- |

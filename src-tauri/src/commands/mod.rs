@@ -52,11 +52,21 @@ pub mod audio_decode;
 /// like `transcription`, whose commands are thin wrappers around this).
 #[cfg(desktop)]
 pub mod transcribe;
+/// The mobile build has no transcription, but the download engine that was
+/// written for the Whisper models also carries the local LLM models
+/// (`model_management`), which is compiled on every platform.
+#[cfg(mobile)]
+pub mod transcribe {
+    #[allow(dead_code)]
+    pub mod model_download;
+}
 /// Speaker identification: who spoke when, remembered voices (desktop only;
 /// the mobile build gets the same command names from `transcription_stub`).
 #[cfg(desktop)]
 pub mod speakers;
 pub mod local_inference;
+/// The user's Hugging Face account: sign-in, and sending requests as them.
+pub mod hf_account;
 pub mod model_management;
 pub mod model_providers;
 pub mod model_fit;

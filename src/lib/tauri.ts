@@ -17,6 +17,7 @@ import type { BackendTypographyPresets } from './typography-presets';
 import type { AcpListResult, AcpSessionResult } from './ai/acp-utils';
 import type { AcpMcpServerInput } from './ai/acp-mcp';
 import type { AutomationFile } from './automations/types';
+import type { HfAccountStatus } from './huggingface';
 
 /** What the Inbox row shows for a saved article — the capture's own header. */
 export interface InboxCardMeta {
@@ -1947,6 +1948,25 @@ export const tauriApi = {
   /** Forget everything learned from one source (it becomes a candidate again). */
   async knowledgeForgetSource(id: string): Promise<void> {
     await invoke("knowledge_forget_source", { id });
+  },
+
+  /** Who is signed in to Hugging Face. Never touches the network. */
+  async hfAccountStatus(): Promise<HfAccountStatus> {
+    return await invoke<HfAccountStatus>("hf_account_status");
+  },
+
+  /** Open the browser and wait (up to five minutes) for the user to approve. */
+  async hfSignIn(): Promise<HfAccountStatus> {
+    return await invoke<HfAccountStatus>("hf_sign_in");
+  },
+
+  /** Make a pending `hfSignIn` give up now. */
+  async hfSignInCancel(): Promise<void> {
+    await invoke("hf_sign_in_cancel");
+  },
+
+  async hfSignOut(): Promise<HfAccountStatus> {
+    return await invoke<HfAccountStatus>("hf_sign_out");
   },
 
   /** Backlinks ("Linked from") for `path`, grouped by source document. */

@@ -645,6 +645,61 @@ pub async fn read_gguf_capabilities(
 
 `commands/transcription_stub.rs` is the mobile stand-in for `transcription.rs`: it registers the same recording / Whisper command names on mobile targets, where each one returns an "unavailable" error (those features are desktop-only).
 
+## Hugging Face Account
+
+Located in `src-tauri/src/commands/hf_account/` (`mod.rs` account, storage and commands; `sign_in.rs` the browser flow; `http.rs` the one place that decides whether a request carries the token).
+
+The user signs in to their own Hugging Face account in the system browser (OAuth authorization code + PKCE, redirect to `http://127.0.0.1:<free port>/callback`, scopes `openid profile gated-repos`). Every request the app then makes to Hugging Face is made as that user, which gives access to gated models they have been granted; without an account the same request is made anonymously.
+
+| Command | Signature | Purpose |
+| --- | --- | --- |
+| `hf_account_status` | `() -> HfAccountStatus` | The account as known locally. Never calls the network; reads the keychain on first use, then answers from memory. |
+| `hf_sign_in` | `(app) -> HfAccountStatus` | Opens the browser, waits up to 5 minutes for the redirect, checks `state`, exchanges the code, reads `/oauth/userinfo`, stores the account in the keychain. One at a time. |
+| `hf_sign_in_cancel` | `()` | Makes a pending `hf_sign_in` return `hf:cancelled` and closes its loopback port. No-op when nothing is pending. |
+| `hf_sign_out` | `() -> HfAccountStatus` | Deletes the stored tokens and profile. Local only: the token is not revoked at Hugging Face. |
+
+```rust
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfAccountStatus {
+    pub configured: bool,         // an OAuth client ID is available, so sign-in can be offered
+    pub signed_in: bool,
+    pub username: Option<String>, // `preferred_username`; kept while `needs_sign_in`
+    pub name: Option<String>,     // display name, when Hugging Face gave one
+    pub needs_sign_in: bool,      // was signed in; the token was rejected or expired and could not be refreshed
+}
+```
+
+**Event `hf-account-changed`:** payload `HfAccountStatus`. Emitted after every sign-in and sign-out, and when a token is found rejected or expired in the middle of a download, a search or a metadata fetch.
+
+**Errors from `hf_sign_in`** (bare codes; anything else is a readable sentence that never contains a token or a code):
+
+| Code | Meaning |
+| --- | --- |
+| `hf:not-configured` | No OAuth client ID. |
+| `hf:sign-in-in-progress` | Another `hf_sign_in` is waiting for the browser. |
+| `hf:cancelled` | `hf_sign_in_cancel` was called. |
+| `hf:timeout` | The browser did not come back within 5 minutes. |
+| `hf:denied` | The user declined on the consent screen (`error=access_denied`). |
+
+**Errors from requests to Hugging Face** — `download_local_model`, `download_whisper_model`, `search_huggingface_models`, `fetch_hf_model_details`, `read_gguf_capabilities` (and `get_model_metadata` internally, which falls back to its cache). Other statuses keep each command's own message.
+
+| Code | Meaning |
+| --- | --- |
+| `hf:sign-in-required` | 401 or 403 with no usable account (anonymous, or the token was rejected). |
+| `hf:access-required <url>` | Signed in, and Hugging Face still answered 403 (or a 401 with a token it accepts): the user has not been granted access to this gated repository. `<url>` is the repository page, `https://huggingface.co/<owner>/<repo>`. |
+| `hf:rate-limited <seconds>` | 429. `<seconds>` is `t=` of the `RateLimit` header, else `Retry-After`, else `0`. |
+
+**Client ID:** the constant `HF_OAUTH_CLIENT_ID` in `hf_account/mod.rs` (empty until the app is registered), overridden at run time by a non-empty `NOTESAGE_HF_OAUTH_CLIENT_ID` environment variable. The Hugging Face application must be a public app (no client secret) with the redirect URIs `http://127.0.0.1/callback` and `http://localhost/callback` and the scopes `openid`, `profile`, `gated-repos`.
+
+**Storage:** one keychain entry, `notesage:huggingface:oauth` (JSON: tokens, `username`, `name`, `needs_sign_in`). The token is never returned to the frontend, logged, or put in an error.
+
+**Which requests carry the token:** only `https` requests to the host `huggingface.co` (`hf.co` is rewritten to it). Not subdomains, not other hosts, and not the CDN a `/resolve/` URL redirects to — the `Authorization` header is dropped on a redirect to another host. A custom model on another host and the voice models (GitHub) are fetched without it. An expired token is refreshed first when there is a refresh token. When Hugging Face answers 401 to a request that carried the token, the token is checked against `/oauth/userinfo`: if it is no longer accepted (and cannot be refreshed) the account becomes `needs_sign_in` and the request is repeated anonymously, so public models keep working.
+
+**Local LLM downloads** (`download_local_model`, in `model_providers/llm_download.rs`) use the same resumable engine as the Whisper models (`transcribe/model_download.rs`): the file is written to `<filename>.downloading` and renamed when complete; a partial file is kept after a failure or a quit and continued with an HTTP `Range` request (an explicit cancel deletes it; ones no offered model can continue are removed at startup); there is no limit on the total time, only a 30 s connect timeout and a 30 s stall timeout; the disk is checked against the announced length; and a `.gguf` file must start with the `GGUF` magic number (`Downloaded file failed verification (not a GGUF model file). It was removed; try again.`). The vision projector (`mmproj`) of a model that has one is downloaded the same way; its failure does not fail the model. Progress is still `local-model-download-progress` (`{ model, downloaded, total }`), at most about ten per second, starting at the bytes already on disk for a continued download.
+
+**`add_custom_local_model`** accepts only a parseable `https` URL whose path ends in `.gguf` (any host; a query such as `?download=true` is fine) and otherwise fails with `Enter the https:// download URL of a .gguf file, …`. A Hugging Face `/blob/` page link is stored as the `/resolve/` file link.
+
 ## Credential Operations
 
 Located in `src-tauri/src/commands/credentials.rs`

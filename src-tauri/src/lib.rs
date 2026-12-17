@@ -540,6 +540,11 @@ pub fn run() {
             mcp_oauth_status,
             mcp_oauth_logout,
             mcp_oauth_authorize,
+            // Hugging Face account (model downloads as the signed-in user)
+            hf_account::hf_account_status,
+            hf_account::hf_sign_in,
+            hf_account::hf_sign_in_cancel,
+            hf_account::hf_sign_out,
             // Logging & diagnostics
             log_frontend,
             get_log_path,
@@ -660,6 +665,18 @@ pub fn run() {
             local_inference::kill_orphaned_servers();
             sandbox::cleanup_legacy_profiles();
             log::debug!(target: "notesage::lifecycle", "Cleaned up orphaned agent processes");
+
+            // Partial model downloads are kept so they can be continued;
+            // remove the ones no model on offer can continue.
+            for name in model_management::remove_unresumable_partial_files(
+                app.state::<LocalInferenceState>().models_dir(),
+            ) {
+                log::info!(target: "notesage::local_ai", "Removed stale partial download: {}", name);
+            }
+
+            // Tell the frontend when the Hugging Face account changes (a
+            // sign-in, or a token found rejected in the middle of a download).
+            hf_account::attach(app.handle());
 
             // Set up system tray
             #[cfg(desktop)]

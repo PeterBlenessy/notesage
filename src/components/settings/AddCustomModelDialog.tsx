@@ -36,6 +36,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Download, X, Plus, Link, Loader2, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { t } from '@/lib/i18n';
+import { showHfProblem } from '@/stores/hf-account-store';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(0)} MB`;
@@ -274,7 +275,7 @@ export function AddCustomModelDialog({ onAdded }: { onAdded: () => void }) {
       const results = await tauriApi.searchHuggingfaceModels(q.trim(), 30, author || undefined);
       setSearchResults(results);
     } catch (err) {
-      toast.error(`Search failed: ${err}`);
+      if (!showHfProblem(err)) toast.error(`Search failed: ${err}`);
       setSearchResults([]);
     } finally {
       setSearching(false);

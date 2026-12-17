@@ -7,6 +7,8 @@ import { toast } from 'sonner';
 import { handleRehydrateResult } from "@/lib/persist-rehydrate";
 import { t } from '@/lib/i18n';
 import type { RecordingWarningKind } from '@/lib/tauri';
+import { hfProblemMessage, parseHfProblem } from '@/lib/huggingface';
+import { showHfProblem, useHfAccountStore } from '@/stores/hf-account-store';
 
 export type RecordingSource = 'microphone' | 'system' | 'both';
 
@@ -406,7 +408,16 @@ export const useRecordingStore = create<RecordingStore>()(
             await get().refreshModels();
           } catch (err) {
             const msg = String(err instanceof Error ? err.message : err);
-            if (!msg.toLowerCase().includes('cancelled')) {
+            const problem = parseHfProblem(err);
+            if (problem) {
+              // The settings row shows the sentence, not the backend's code.
+              // The account is read first: this may be the first the app
+              // hears of it this session.
+              await useHfAccountStore.getState().load();
+              const account = useHfAccountStore.getState().status;
+              set({ downloadErrors: { ...get().downloadErrors, [size]: hfProblemMessage(problem, account) } });
+              showHfProblem(err, () => get().downloadModel(size));
+            } else if (!msg.toLowerCase().includes('cancelled')) {
               set({ downloadErrors: { ...get().downloadErrors, [size]: msg } });
               toast.error(t("settings.transcription.downloadFailed", { model: size, error: msg }), {
                 action: {

@@ -178,32 +178,27 @@ async fn fetch_hf_metadata_inner(repo_id: &str) -> Result<HfModelMetadata, Strin
 
     let api_url = format!("https://huggingface.co/api/models/{}", repo_id);
 
-    let client = reqwest::Client::builder()
+    let client = super::hf_account::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
-    let response = client.get(&api_url).send().await;
+    // As the signed-in Hugging Face user when there is one.
+    let response = super::hf_account::global().send(client.get(&api_url)).await;
 
     let response = match response {
         Ok(r) => r,
         Err(e) => {
-            // Network failure: return cached data if available
-            log::warn!(target: "notesage::model_metadata", "HF API request failed: {}", e);
+            // Network failure, or a refusal (sign-in or access needed, rate
+            // limited — an `hf:` code): return cached data if available
+            let message = e.message("HF API request failed");
+            log::warn!(target: "notesage::model_metadata", "{}", message);
             if let Some(cached) = read_cache::<HfModelMetadata>(&cache_path) {
                 return Ok(cached);
             }
-            return Err(format!("HF API request failed: {}", e));
+            return Err(message);
         }
     };
-
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        log::warn!(target: "notesage::model_metadata", "HF API rate limited (429)");
-        if let Some(cached) = read_cache::<HfModelMetadata>(&cache_path) {
-            return Ok(cached);
-        }
-        return Err("HF API rate limited".to_string());
-    }
 
     if !response.status().is_success() {
         log::warn!(target: "notesage::model_metadata", "HF API returned {}", response.status());

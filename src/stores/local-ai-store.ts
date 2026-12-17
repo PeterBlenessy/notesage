@@ -13,6 +13,7 @@ import type {
   GgufCapabilities,
 } from '@/lib/tauri';
 import { handleRehydrateResult } from "@/lib/persist-rehydrate";
+import { showHfProblem } from "@/stores/hf-account-store";
 
 export type ServerStatus = 'stopped' | 'starting' | 'running' | 'error';
 export type BinaryState = 'unknown' | 'available' | 'not_found';
@@ -359,7 +360,9 @@ export const useLocalAIStore = create<LocalAIStore>()(
               await get().refreshModels();
             } catch (err) {
               const msg = String(err);
-              if (!msg.includes('cancelled')) {
+              // An account reason gets its own message and the action that
+              // gets past it; signing in from there starts the download again.
+              if (!msg.includes('cancelled') && !showHfProblem(err, () => get().downloadModel(modelId))) {
                 toast.error(`Download failed: ${err}`);
               }
             } finally {
