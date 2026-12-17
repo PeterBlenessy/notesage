@@ -372,6 +372,18 @@ The jobs:
 All jobs must pass for merge. Perf benchmark results uploaded as CI artifacts (14-day retention).
 
 **What runs where, and what is deliberately not on the PR path:**
+**macOS backup runners.** The four jobs that need a Mac (iOS Native Checks, iOS Simulator Build, Rust Backend Tests, Real Tauri E2E Tests) run on the macOS 26 image. When GitHub has no such runner free, a job is cancelled after fifteen minutes in the queue without running a step, and a cancelled required check blocks a merge like a failed one — this happened on six of the ten days from 8 to 17 December 2026. Each of those jobs is therefore three:
+
+| Job | Name in the checks list | Runs on | When |
+| --- | --- | --- | --- |
+| `<job>` | `<Check> (primary)` | macOS 26 | as before |
+| `<job>-backup` | `<Check> (backup, macOS 15)` | `macos-15` | only when the primary was **cancelled** — never when it failed |
+| `<job>-verdict` | `<Check>` | Linux, a few seconds | always |
+
+The verdict carries the name branch protection requires and the release looks for. It passes when the primary passed or was not needed for the change, or when the primary was cancelled and the backup passed. The backup runs the primary's steps through a YAML alias, so the two cannot drift, and builds with the same Xcode major (`scripts/ci-select-xcode.sh` selects Xcode 26 on the macOS 15 image, where the default is 16). To check that the backups still work, run the workflow by hand with **force_backup** ticked: both run, and each verdict then also requires its backup to pass. `src/lib/__tests__/macos-backup-ci.test.ts` pins the structure and runs the verdict and the Xcode selection for real.
+
+Known limits: a primary that hits its own time limit is also "cancelled" and gets a backup run it did not need; the real-app tests were pinned away from macOS 15 for a WebKit regression (#334), so their backup may fail where the primary would have passed; and the release, which waits for the whole workflow, is still blocked by a cancelled primary.
+
 
 | Check | On a PR | Nightly / dispatch |
 | --- | --- | --- |

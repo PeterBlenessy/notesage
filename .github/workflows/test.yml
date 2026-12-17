@@ -15,12 +15,59 @@ name: Tests
 # and it runs the advisory checks that are too slow to earn a place on every
 # PR push. Real-app performance on `main` keeps its own post-merge workflow
 # (`test-perf-e2e.yml`); it measures something no PR run does.
+#
+# MACOS BACKUP RUNNERS
+#
+# Four jobs here need a Mac, and all four run on the macOS 26 image. In
+# December 2026 GitHub repeatedly had none to give: on six of the ten days
+# from the 8th to the 17th, and never in the eleven days before, a job sat
+# queued for fifteen minutes and was then cancelled ("The job was not
+# acquired by Runner of type hosted even after multiple attempts"), never
+# having run a step. A required check that is cancelled blocks the merge
+# exactly like one that failed.
+#
+# So each macOS job is now three jobs:
+#
+#   <job>            the job as before, on macOS 26; named "<Check> (primary)"
+#   <job>-backup     the SAME steps (a YAML alias, so the two cannot drift) on
+#                    `macos-15`, an older image with its own, larger pool of
+#                    runners. It starts ONLY when the primary was cancelled,
+#                    never when it failed: a red test is a red test, and
+#                    running it again elsewhere would only be a second opinion
+#                    nobody asked for. A primary that hit its own timeout is
+#                    also "cancelled", and gets a backup run it did not need;
+#                    that costs minutes, not correctness.
+#   <job>-verdict    a few seconds on Linux, carrying the name the job used to
+#                    have ("Rust Backend Tests", ...). THIS is what branch
+#                    protection requires and what the release looks for. It
+#                    passes when the primary passed or was not needed, or when
+#                    the primary was cancelled and the backup passed.
+#
+# The names matter. Branch protection matches required checks by name, so the
+# verdict has to carry the old name and the primary must not: two check runs
+# with one name on one commit is an ambiguity not worth depending on.
+#
+# The backups are not a second platform under test. They build with the same
+# Xcode major (`scripts/ci-select-xcode.sh` selects Xcode 26 on macOS 15) and
+# exist only so that a day without macOS 26 runners is not a day without
+# merges. To check that they still work, run this workflow by hand with
+# "force_backup" ticked: primary and backup both run, and each verdict then
+# also requires its backup to pass.
+#
+# What this does NOT fix: the release. It calls this workflow and waits for
+# the whole of it, and a cancelled primary still leaves that call unsuccessful.
+# The release also builds on macOS runners of its own.
 on:
   pull_request:
     branches: [main]
   schedule:
     - cron: '0 3 * * *' # 03:00 UTC — drift catch + the advisory checks
   workflow_dispatch: # Manual trigger from GitHub Actions UI
+    inputs:
+      force_backup:
+        description: 'Also run the macOS 15 backup jobs, to check that the backup path still works'
+        type: boolean
+        default: false
   workflow_call: # Allow release workflow to reuse these jobs
 
 concurrency:
@@ -307,13 +354,18 @@ jobs:
           retention-days: 14
 
   ios-swift-syntax:
-    name: iOS Native Checks
+    name: iOS Native Checks (primary)
     runs-on: macos-latest
     needs: check-changes
     if: needs.check-changes.outputs.code == 'true' || github.event_name != 'pull_request'
 
-    steps:
+    steps: &ios_swift_syntax_steps
       - uses: actions/checkout@v6
+
+      # Does nothing on the primary runner. On the macOS 15 backup, where the
+      # default Xcode is 16, it selects the Xcode 26 installed beside it.
+      - name: Use Xcode 26 where it is not the default
+        run: ./scripts/ci-select-xcode.sh
 
       # The iOS native sources are not part of any build this CI runs, so
       # without this job nothing would ever read them: a typo would surface
@@ -506,8 +558,17 @@ jobs:
           done
           echo "All capture C ABI symbols exported."
 
+  ios-swift-syntax-backup:
+    name: iOS Native Checks (backup, macOS 15)
+    runs-on: macos-15
+    needs: ios-swift-syntax
+    # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
+    # or when a manual run asks for the backups.
+    if: ${{ !cancelled() && (needs.ios-swift-syntax.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-swift-syntax.result != 'skipped')) }}
+    steps: *ios_swift_syntax_steps
+
   ios-build:
-    name: iOS Simulator Build
+    name: iOS Simulator Build (primary)
     # The one check that compiles the app's Rust for an iOS target (#883).
     # `cargo check --target aarch64-apple-ios` cannot stand in: the plugin's
     # build script (swift-rs) fails under plain cargo without running swift
@@ -524,8 +585,13 @@ jobs:
     if: needs.check-changes.outputs.native == 'true' || github.event_name != 'pull_request'
     timeout-minutes: 45
 
-    steps:
+    steps: &ios_build_steps
       - uses: actions/checkout@v6
+
+      # Does nothing on the primary runner. On the macOS 15 backup, where the
+      # default Xcode is 16, it selects the Xcode 26 installed beside it.
+      - name: Use Xcode 26 where it is not the default
+        run: ./scripts/ci-select-xcode.sh
 
       - name: Install pnpm
         uses: pnpm/action-setup@v5
@@ -566,14 +632,29 @@ jobs:
       - name: Build for the simulator
         run: pnpm tauri ios build --target aarch64-sim --debug
 
+  ios-build-backup:
+    name: iOS Simulator Build (backup, macOS 15)
+    runs-on: macos-15
+    needs: ios-build
+    # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
+    # or when a manual run asks for the backups.
+    if: ${{ !cancelled() && (needs.ios-build.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-build.result != 'skipped')) }}
+    timeout-minutes: 45
+    steps: *ios_build_steps
+
   rust-tests:
-    name: Rust Backend Tests
+    name: Rust Backend Tests (primary)
     runs-on: macos-latest
     needs: check-changes
     if: needs.check-changes.outputs.code == 'true' || github.event_name != 'pull_request'
 
-    steps:
+    steps: &rust_tests_steps
       - uses: actions/checkout@v6
+
+      # Does nothing on the primary runner. On the macOS 15 backup, where the
+      # default Xcode is 16, it selects the Xcode 26 installed beside it.
+      - name: Use Xcode 26 where it is not the default
+        run: ./scripts/ci-select-xcode.sh
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -659,6 +740,15 @@ jobs:
           fi
           echo "OK: app reached startup; no reactor panic."
 
+  rust-tests-backup:
+    name: Rust Backend Tests (backup, macOS 15)
+    runs-on: macos-15
+    needs: rust-tests
+    # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
+    # or when a manual run asks for the backups.
+    if: ${{ !cancelled() && (needs.rust-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.rust-tests.result != 'skipped')) }}
+    steps: *rust_tests_steps
+
   cargo-audit:
     name: Rust Dependency Audit
     runs-on: ubuntu-latest
@@ -703,7 +793,7 @@ jobs:
         run: ./scripts/check-audit-ignore-claims.sh
 
   real-e2e-tests:
-    name: Real Tauri E2E Tests
+    name: Real Tauri E2E Tests (primary)
     # Pinned to `macos-26` (not `macos-latest`) to escape the Safari 26.5
     # regression that ships with `macos-15` image 20260520+ and breaks
     # the openFile → ProseMirror render path in WKWebView. macos-26 image
@@ -722,8 +812,13 @@ jobs:
     # Branches → edit the main rule → enable "Allow skipped" for this check.
     if: needs.check-changes.outputs.code == 'true' || github.event_name != 'pull_request'
 
-    steps:
+    steps: &real_e2e_tests_steps
       - uses: actions/checkout@v6
+
+      # Does nothing on the primary runner. On the macOS 15 backup, where the
+      # default Xcode is 16, it selects the Xcode 26 installed beside it.
+      - name: Use Xcode 26 where it is not the default
+        run: ./scripts/ci-select-xcode.sh
 
       - name: Install pnpm
         uses: pnpm/action-setup@v5
@@ -797,3 +892,102 @@ jobs:
             /tmp/notesage-e2e-tauri.log
             /tmp/notesage-e2e-driver.log
           retention-days: 14
+
+  real-e2e-tests-backup:
+    name: Real Tauri E2E Tests (backup, macOS 15)
+    runs-on: macos-15
+    needs: real-e2e-tests
+    # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
+    # or when a manual run asks for the backups. macOS 15 is the image the
+    # primary job was pinned AWAY from, for a WebKit regression (#334), so
+    # this backup may fail where the primary would have passed. That costs
+    # nothing: without it the check is red anyway, for want of a runner.
+    if: ${{ !cancelled() && (needs.real-e2e-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.real-e2e-tests.result != 'skipped')) }}
+    steps: *real_e2e_tests_steps
+
+  # THE CHECKS BRANCH PROTECTION AND THE RELEASE LOOK FOR
+  #
+  # One per macOS job, carrying the name that job used to have. See MACOS
+  # BACKUP RUNNERS at the top of this file for why they exist and what they
+  # decide. `if: always()` is deliberate: a verdict that was skipped would
+  # count as passing, and a cancelled run must not read as a green one.
+
+  ios-swift-syntax-verdict:
+    name: iOS Native Checks
+    runs-on: ubuntu-latest
+    needs: [check-changes, ios-swift-syntax, ios-swift-syntax-backup]
+    if: always()
+    env:
+      CHANGES: ${{ needs.check-changes.result }}
+      PRIMARY: ${{ needs.ios-swift-syntax.result }}
+      BACKUP: ${{ needs.ios-swift-syntax-backup.result }}
+      FORCED: ${{ github.event_name == 'workflow_dispatch' && inputs.force_backup }}
+    steps: &macos_verdict_steps
+      - name: Decide from the primary job, or from its backup
+        run: |
+          set -euo pipefail
+          echo "change detection: $CHANGES, primary: $PRIMARY, backup: $BACKUP, backups asked for: ${FORCED:-false}"
+          if [ "$CHANGES" != "success" ]; then
+            echo "::error::The change detection job did not succeed ($CHANGES), so nothing says this check may be skipped."
+            exit 1
+          fi
+          case "$PRIMARY" in
+            success)
+              if [ "${FORCED:-false}" = "true" ] && [ "$BACKUP" != "success" ]; then
+                echo "::error::The backup job was asked for and did not pass ($BACKUP)."
+                exit 1
+              fi
+              echo "Passed on the primary runner."
+              ;;
+            skipped)
+              echo "Not needed for this change."
+              ;;
+            cancelled)
+              if [ "$BACKUP" = "success" ]; then
+                echo "::notice::The primary job never finished (cancelled: usually no macOS 26 runner was available). Passed on the macOS 15 backup."
+              else
+                echo "::error::The primary job was cancelled and its backup did not pass ($BACKUP)."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::The primary job did not pass ($PRIMARY)."
+              exit 1
+              ;;
+          esac
+
+  ios-build-verdict:
+    name: iOS Simulator Build
+    runs-on: ubuntu-latest
+    needs: [check-changes, ios-build, ios-build-backup]
+    if: always()
+    env:
+      CHANGES: ${{ needs.check-changes.result }}
+      PRIMARY: ${{ needs.ios-build.result }}
+      BACKUP: ${{ needs.ios-build-backup.result }}
+      FORCED: ${{ github.event_name == 'workflow_dispatch' && inputs.force_backup }}
+    steps: *macos_verdict_steps
+
+  rust-tests-verdict:
+    name: Rust Backend Tests
+    runs-on: ubuntu-latest
+    needs: [check-changes, rust-tests, rust-tests-backup]
+    if: always()
+    env:
+      CHANGES: ${{ needs.check-changes.result }}
+      PRIMARY: ${{ needs.rust-tests.result }}
+      BACKUP: ${{ needs.rust-tests-backup.result }}
+      FORCED: ${{ github.event_name == 'workflow_dispatch' && inputs.force_backup }}
+    steps: *macos_verdict_steps
+
+  real-e2e-tests-verdict:
+    name: Real Tauri E2E Tests
+    runs-on: ubuntu-latest
+    needs: [check-changes, real-e2e-tests, real-e2e-tests-backup]
+    if: always()
+    env:
+      CHANGES: ${{ needs.check-changes.result }}
+      PRIMARY: ${{ needs.real-e2e-tests.result }}
+      BACKUP: ${{ needs.real-e2e-tests-backup.result }}
+      FORCED: ${{ github.event_name == 'workflow_dispatch' && inputs.force_backup }}
+    steps: *macos_verdict_steps
