@@ -90,7 +90,14 @@ describe('Inbox (desktop)', () => {
       root,
       project,
     );
-    await exec(() => (window as any).__E2E_INBOX_STORE__.getState().load()); // eslint-disable-line @typescript-eslint/no-explicit-any
+    // Start the load without handing its promise back. The WKWebView on
+    // macOS 15 refuses a promise as a script result ("JavaScript execution
+    // returned a result of an unsupported type") and the hook dies there;
+    // macOS 26 lets it through. The wait below is what observes the load.
+    await exec(() => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      void (window as any).__E2E_INBOX_STORE__.getState().load();
+    });
     await browser.waitUntil(async () => (await inboxState()).dir === inbox, {
       timeout: 10_000,
       timeoutMsg: 'the Inbox did not resolve to the temp library — refusing to run against a real one',
