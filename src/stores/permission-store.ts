@@ -669,6 +669,9 @@ export const usePermissionStore = create<PermissionStore>()(
         }),
 
       isToolAutoAllowed: (toolName) => {
+        // `search_knowledge` is deliberately NOT here although it only reads:
+        // what it finds (claims and quotes from the user's documents) is
+        // sent to the chat's AI provider, so each chat asks first.
         return (
           toolName === 'read_file' ||
           toolName === 'read_skill_content' ||

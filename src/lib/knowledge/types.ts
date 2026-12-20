@@ -23,7 +23,48 @@ export const TOPIC_KINDS: readonly TopicKind[] = [
   "other",
 ];
 
-export type SourceKind = "html" | "markdown" | "text";
+export type SourceKind = "html" | "markdown" | "text" | "pdf";
+
+/** A folder to look for documents in, recursively. */
+export interface ScopeFolder {
+  /** Absolute path. */
+  path: string;
+  /** Only the transcripts of the recordings below it. */
+  onlyTranscripts?: boolean;
+  /** A library rather than an inbox: tooling folders are not entered. */
+  library?: boolean;
+  /** Leave a document alone until it has been unchanged this long. */
+  settleSecs?: number;
+}
+
+/** What counts as a document when looking for candidates. */
+export interface CandidateOptions {
+  /** Read the transcripts of recordings. */
+  transcripts: boolean;
+  /** Read PDFs. */
+  pdfs: boolean;
+  /** Folders (absolute paths) that are never entered. */
+  exclude: string[];
+  /**
+   * The AI connection the documents will be sent to. A project locked to a
+   * different connection is never entered; `null` matches no lock.
+   */
+  connection: string | null;
+}
+
+/**
+ * The model that is going to read what a call returns.
+ *
+ * What is on screen is the user reading their own library: nothing is held
+ * back, and no audience is passed. What is handed to a model leaves for a
+ * provider, and a project locked to one AI connection keeps its documents —
+ * and what was learned from them — from every other. Any call made on a
+ * model's behalf passes the connection it is for.
+ */
+export interface KnowledgeAudience {
+  /** The connection's id. `null` matches no lock: everything locked is withheld. */
+  connection: string | null;
+}
 
 /** A file that could be digested and has not been. */
 export interface KnowledgeCandidate {
@@ -45,6 +86,12 @@ export interface SourceText {
   kind: SourceKind;
   text: string;
   truncated: boolean;
+  /**
+   * The source is a PDF and no text was supplied: `text` is empty. The text
+   * is read in the app window (the engine the viewer shows the file with) and
+   * the question asked again with it.
+   */
+  needsText: boolean;
 }
 
 export interface TopicInput {
@@ -118,12 +165,108 @@ export interface RelatedTopic {
   shared: number;
 }
 
+/** Two claims of a topic that cannot both be true as stated. */
+export interface ContradictionView {
+  a: ClaimView;
+  b: ClaimView;
+  /** The model's reason, in a sentence. Its reading, not a verified fact. */
+  why: string;
+}
+
+/** The stored result of asking where a topic's sources disagree. */
+export interface TopicCheck {
+  checkedAt: string;
+  model: string;
+  /** How many claims the topic had when it was checked. */
+  claims: number;
+  /** The topic's claims are no longer the ones that were checked. */
+  outdated: boolean;
+  contradictions: ContradictionView[];
+}
+
 export interface TopicPage {
   name: string;
   kind: TopicKind;
   claims: ClaimView[];
   sources: SourceRef[];
   related: RelatedTopic[];
+  /** Names that were merged into this topic. */
+  merged: string[];
+  /** Identifies this exact set of claims; handed back with a check of them. */
+  fingerprint: string;
+  check: TopicCheck | null;
+}
+
+/** A pair found by a contradiction check, by position in `TopicPage.claims`. */
+export interface CheckPairInput {
+  a: number;
+  b: number;
+  why: string;
+}
+
+export interface CheckInput {
+  model: string;
+  pairs: CheckPairInput[];
+}
+
+/** Two topics that look like two names for one thing. */
+export interface DuplicatePair {
+  /** The more used of the two. */
+  keep: string;
+  merge: string;
+  reason: "spelling" | "plural" | "word-order" | "acronym";
+}
+
+export interface HealthSource {
+  source: SourceRef;
+  claims: number;
+}
+
+/** A document that was set aside instead of read. */
+export interface SkippedSource {
+  id: string;
+  title: string;
+  reason: string;
+  skippedAt: string;
+  /** Where it was, if something is still there. */
+  path: string | null;
+}
+
+export interface MergedName {
+  name: string;
+  into: string;
+}
+
+export interface TopicDisagreement {
+  topic: string;
+  count: number;
+  checkedAt: string;
+  outdated: boolean;
+}
+
+export interface HealthCounts {
+  sources: number;
+  missing: number;
+  stale: number;
+  withoutClaims: number;
+  skipped: number;
+  unreadable: number;
+  newer: number;
+  notDownloaded: number;
+  rejected: number;
+}
+
+/** What in the knowledge needs looking at. Each list holds at most 200 rows;
+ *  the counts say how many there are. */
+export interface HealthReport {
+  counts: HealthCounts;
+  missing: HealthSource[];
+  stale: HealthSource[];
+  withoutClaims: HealthSource[];
+  skipped: SkippedSource[];
+  duplicates: DuplicatePair[];
+  merges: MergedName[];
+  disagreements: TopicDisagreement[];
 }
 
 export interface SourceClaim {
@@ -165,6 +308,14 @@ export const KNOWLEDGE_ERRORS = {
   /** The app has not told the backend where the library is yet (the first
    *  moments after launch). Nothing was read or written; ask again shortly. */
   notReady: "knowledge:not-ready",
+  /** A rename to a name that is another topic already: merge them instead. */
+  topicExists: "knowledge:topic-exists",
+  /** The topic that was named is not one (any more). */
+  noTopic: "knowledge:no-topic",
+  /** A PDF's digest was submitted without the text it was made from. */
+  noText: "knowledge:no-text",
+  /** The document is in a project locked to another AI connection. */
+  locked: "knowledge:locked",
 } as const;
 
 export function isKnowledgeError(error: unknown, prefix: string): boolean {

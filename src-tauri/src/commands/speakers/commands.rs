@@ -165,7 +165,7 @@ async fn download_models_inner(app: &AppHandle, cancel: &AtomicBool) -> Result<(
             // A cancel is the user saying "not this": nothing is left. Any
             // other failure keeps the partial file for the next attempt.
             if e == DOWNLOAD_CANCELLED {
-                let _ = tokio::fs::remove_file(&spec.temp_path).await;
+                crate::commands::transcribe::model_download::discard_partial(&spec.temp_path).await;
             }
             return Err(e);
         }

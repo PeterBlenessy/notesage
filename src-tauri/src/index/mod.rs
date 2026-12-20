@@ -1,5 +1,5 @@
 pub mod db;
-mod file_scanner;
+pub(crate) mod file_scanner;
 pub(crate) mod fs_access;
 pub(crate) mod html_text;
 pub mod icloud;

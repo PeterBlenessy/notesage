@@ -252,29 +252,21 @@ pub(crate) fn inspect(root: &Path, id: &str, fs: &dyn FileAccess) -> Target {
     }
 }
 
-/// Write `record` under `root`, atomically, and return the file's path.
+/// Write `json` to `dir/file_name`, atomically, and return the file's path.
 ///
-/// The JSON is written to a temporary file beside the target and renamed over
+/// The text is written to a temporary file beside the target and renamed over
 /// it. The temporary name starts with a dot and does not end in `.json`, so a
-/// listing of the directory never takes it for a record.
-pub(crate) fn write_record(root: &Path, record: &SourceRecord) -> Result<PathBuf, String> {
-    if !is_valid_id(&record.id) {
-        return Err(format!("Invalid knowledge source id: {}", record.id));
-    }
-    let dir = records_dir(root);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-
-    let mut json = serde_json::to_string_pretty(record)
-        .map_err(|e| format!("Failed to serialize knowledge record: {}", e))?;
-    json.push('\n');
-
-    let target = record_path(root, &record.id);
+/// listing of the directory never takes it for a record. Every durable file
+/// of the knowledge feature (records, aliases, checks) is written this way.
+pub(crate) fn write_json_atomic(dir: &Path, file_name: &str, json: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    let target = dir.join(file_name);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    let temp = dir.join(format!(".{}.{}-{}.tmp", record.id, std::process::id(), nanos));
+    let stem = file_name.strip_suffix(".json").unwrap_or(file_name);
+    let temp = dir.join(format!(".{}.{}-{}.tmp", stem, std::process::id(), nanos));
 
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
@@ -287,6 +279,18 @@ pub(crate) fn write_record(root: &Path, record: &SourceRecord) -> Result<PathBuf
         return Err(format!("Failed to write {}: {}", target.display(), e));
     }
     Ok(target)
+}
+
+/// Write `record` under `root`, atomically ([`write_json_atomic`]), and
+/// return the file's path.
+pub(crate) fn write_record(root: &Path, record: &SourceRecord) -> Result<PathBuf, String> {
+    if !is_valid_id(&record.id) {
+        return Err(format!("Invalid knowledge source id: {}", record.id));
+    }
+    let mut json = serde_json::to_string_pretty(record)
+        .map_err(|e| format!("Failed to serialize knowledge record: {}", e))?;
+    json.push('\n');
+    write_json_atomic(&records_dir(root), &format!("{}.json", record.id), &json)
 }
 
 /// Delete the record for `id` under `root`. Returns whether a file was

@@ -363,7 +363,10 @@ pub fn remove_unresumable_partial_files(models_dir: &std::path::Path) -> Vec<Str
 /// download is running: it is still writing the file.
 fn remove_partial_download(state: &LocalInferenceState, model_id: &str, filename: &str) {
     if !state.is_downloading(model_id) {
-        let _ = std::fs::remove_file(partial_path(state.models_dir(), filename));
+        let _ = crate::commands::transcribe::model_download::discard_partial_blocking(&partial_path(
+            state.models_dir(),
+            filename,
+        ));
     }
 }
 

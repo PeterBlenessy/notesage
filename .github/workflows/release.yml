@@ -8,13 +8,82 @@ on:
 permissions:
   contents: write
 
+# A RELEASE AND A DAY WITHOUT macOS 26 RUNNERS
+#
+# In December 2026 GitHub repeatedly had no macOS 26 runner to give: a job sat
+# queued for fifteen minutes and was then dropped, never having run a step
+# (`test.yml` has the history). Two things here used to turn that into a
+# release that could not be made:
+#
+# 1. `needs: tests` waits for EVERY job in `test.yml`, and each macOS check
+#    there is three jobs: a primary on macOS 26, a backup on macOS 15 that
+#    starts when the primary never gets a runner, and a verdict. A dropped
+#    primary whose backup passed is a check that PASSED, with a job that did
+#    not succeed, so the `tests` job failed with a green suite. `tests-gate`
+#    now reads the jobs of the run and judges them the way branch protection
+#    does: by the verdicts (`scripts/ci-release-tests-gate.mjs`).
+#
+# 2. The build itself runs on a Mac. `build-tauri-backup` is the same steps
+#    (a YAML alias) on `macos-15`, and starts ONLY when `build-tauri` was
+#    never picked up by a runner. Not when it failed, and not when it was
+#    cancelled part-way: a build that got as far as uploading has touched the
+#    release's assets, and a second build must not be started on top of it.
+#
+# EVERY JOB AFTER `tests` STATES ITS OWN CONDITION. A job without an `if`
+# gets `success()`, and that looks at the whole chain of `needs` behind it,
+# not only the job it names: with `tests` failed, `create-release` would be
+# skipped although the gate it needs succeeded. So each job below says
+# `!cancelled()` and names the results it depends on. Leaving one out does not
+# fail; it silently skips the rest of the release on the one day this matters.
+
 jobs:
   tests:
     name: Run Tests
     uses: ./.github/workflows/test.yml
 
-  create-release:
+  tests-gate:
+    name: Tests Verdict
     needs: tests
+    # `!cancelled()` and not the default: the default skips this job exactly
+    # when it has something to decide, which is when `tests` did not succeed.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Judge the test run by its verdicts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Must be the `name` of the `tests` job above: the jobs of a
+          # reusable workflow are listed as "<caller> / <job>".
+          CALLER: Run Tests
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: |
+          set -euo pipefail
+          echo "The tests job as a whole: $TESTS_RESULT"
+          jobs="$RUNNER_TEMP/jobs.jsonl"
+          # The list can trail the jobs by a few seconds. A job the gate
+          # judges that is not yet "completed" is waited for, never guessed.
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+              --jq '.jobs[] | {name, status, conclusion}' > "$jobs"
+            status=0
+            node scripts/ci-release-tests-gate.mjs --caller "$CALLER" "$jobs" || status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            echo "Not every job has reported yet (attempt $attempt); asking again in 10 seconds."
+            sleep 10
+          done
+          echo "::error::The test jobs never all reported as finished."
+          exit 1
+
+  create-release:
+    needs: tests-gate
+    if: ${{ !cancelled() && needs.tests-gate.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       release_id: ${{ steps.create-release.outputs.result }}
@@ -142,10 +211,17 @@ jobs:
             });
 
   build-tauri:
+    name: Build (primary)
     needs: create-release
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
     runs-on: macos-latest
-    steps:
+    steps: &build_tauri_steps
       - uses: actions/checkout@v6
+
+      # A no-op on the macOS 26 image. On the macOS 15 backup the default
+      # Xcode is 16.4, and the build must use the same major as the primary.
+      - name: Use Xcode 26 where it is not the default
+        run: ./scripts/ci-select-xcode.sh
 
       - name: Install pnpm
         uses: pnpm/action-setup@v5
@@ -656,8 +732,33 @@ jobs:
 
             core.info('latest.json re-uploaded with tag-explicit URLs.');
 
-  publish-release:
+  # The same build on the macOS 15 image, for a day GitHub has no macOS 26
+  # runner to give. See the note at the top of this file.
+  #
+  # It waits for exactly one thing: `abandoned`, which is what
+  # `needs.<job>.result` holds for a job no runner ever picked up (the REST
+  # API calls the same job "cancelled"; the word was read off a real shortage,
+  # `test.yml` has the story). `cancelled` is deliberately NOT accepted here,
+  # unlike in `test.yml`: there it costs a spare test run, here it would start
+  # a second build over the assets of one that was stopped part-way.
+  build-tauri-backup:
+    name: Build (backup, macOS 15)
     needs: [create-release, build-tauri]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && needs.build-tauri.result == 'abandoned' }}
+    runs-on: macos-15
+    steps: *build_tauri_steps
+
+  publish-release:
+    needs: [create-release, build-tauri, build-tauri-backup]
+    # Exactly one build must have succeeded: the primary, or the backup of a
+    # primary that never ran.
+    if: >-
+      ${{
+        !cancelled() && needs.create-release.result == 'success' && (
+          needs.build-tauri.result == 'success' ||
+          (needs.build-tauri.result == 'abandoned' && needs.build-tauri-backup.result == 'success')
+        )
+      }}
     runs-on: ubuntu-latest
 
     steps:
@@ -684,8 +785,10 @@ jobs:
   # `releases/latest/download/latest.json` which GitHub resolves
   # automatically (latest non-prerelease release).
   update-latest-alpha:
-    needs: [create-release, build-tauri, publish-release]
-    if: contains(github.ref_name, '-alpha')
+    needs: [create-release, publish-release]
+    # `publish-release` succeeding says a build succeeded; which one is its
+    # business, not this job's.
+    if: ${{ !cancelled() && contains(github.ref_name, '-alpha') && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-latest
 
     permissions:

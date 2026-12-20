@@ -257,15 +257,25 @@ describe("HtmlViewer — opening a large capture", () => {
     await waitFor(() => expect(container.querySelectorAll("mark").length).toBe(1));
   });
 
-  it("strips external resources from a large capture when the setting is on", async () => {
+  it("strips external resources from a large capture when the setting is on, and leaves its links", async () => {
     useSettingsStore.setState({ htmlViewerBlockExternalResources: true });
-    const { container } = render(viewer(A.html, "/inbox/alpha.html"));
-    await waitFor(() => expect(container.querySelectorAll("img").length).toBe(6));
+    const withRemote = A.html.replace(
+      "<article>",
+      '<article><img id="remote" alt="" src="https://cdn.example.com/pixel.gif">',
+    );
+    const { container } = render(viewer(withRemote, "/inbox/alpha.html"));
+    await waitFor(() => expect(container.querySelectorAll("img").length).toBe(7));
 
-    expect(Array.from(container.querySelectorAll("img")).map((i) => i.getAttribute("src"))).toEqual(A.images);
-    for (const a of Array.from(container.querySelectorAll("a"))) {
-      expect(a.hasAttribute("href")).toBe(false);
-    }
+    // The remote image is blocked; the inlined ones are whole.
+    expect(container.querySelector("#remote")?.hasAttribute("src")).toBe(false);
+    expect(
+      Array.from(container.querySelectorAll("img:not(#remote)")).map((i) => i.getAttribute("src")),
+    ).toEqual(A.images);
+    // A link is not a resource: it loads nothing until the reader follows it,
+    // so it keeps its address (see html-viewer-links.ts).
+    expect(Array.from(container.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(
+      A.images.map((_, i) => `https://example.com/${i}`),
+    );
     expect((costs.sanitize.mock.calls[0][0] as string).length).toBeLessThan(40_000);
     expect(full(costs.parsed)).toBe(1);
   });

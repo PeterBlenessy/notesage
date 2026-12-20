@@ -18,31 +18,17 @@ import { registerZoomController } from "@/hooks/useEditorZoom";
 import { cn } from "@/lib/utils";
 import "@/lib/readablestream-asynciterator-polyfill"; // WebKit lacks ReadableStream async iteration; pdf.js getTextContent needs it
 import * as pdfjsLib from "pdfjs-dist";
-import type { TextItem } from "pdfjs-dist/types/src/display/api";
-
-// Configure pdf.js worker. In embedded builds the app is served from Tauri's
-// custom URI scheme, and WKWebView refuses to spawn a Worker from a
-// custom-scheme URL — pdf.js then silently falls back to its main-thread
-// "fake worker", which freezes the whole UI (spinner included) for the entire
-// parse of a large document. Fetching the bundled worker script and handing
-// pdf.js a blob: URL sidesteps the scheme restriction (`worker-src blob:` is
-// already in the CSP). Falls back to the direct URL where fetch fails (dev
-// server, tests) — those contexts spawn workers from http(s) fine.
-const pdfWorkerUrl = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-let workerBlobReady: Promise<void> | null = null;
-function ensureBlobWorker(): Promise<void> {
-  workerBlobReady ??= fetch(pdfWorkerUrl)
-    .then(async (res) => {
-      if (!res.ok) return;
-      const blob = await res.blob();
-      pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(
-        new Blob([blob], { type: "text/javascript" }),
-      );
-    })
-    .catch(() => {});
-  return workerBlobReady;
-}
+import { ensurePdfWorker } from "@/lib/pdfjs-worker";
+import {
+  extractPageText,
+  findExactRanges,
+  findLooseRanges,
+  findMatches,
+  locateQuoteInPages,
+  type PageText,
+  type PdfQuoteLocation,
+  type PdfSearchMatch,
+} from "@/lib/pdf-page-text";
 
 interface PdfViewerProps {
   filePath: string;
@@ -61,6 +47,15 @@ interface PdfViewerProps {
   mobileFindRef?: React.MutableRefObject<PdfMobileFindHandle | null>;
   /** Live find/page state for the native island's counter + status. */
   onMobileFindState?: (s: PdfMobileFindState) => void;
+  /**
+   * Open at a passage (a claim on a Knowledge page leads here): once the
+   * document is loaded the viewer scrolls to this text and marks it. Pending
+   * until `onJumpToTextConsumed` is called; the owner clears it then, and sets
+   * it again for the next passage — also in a document that is already open.
+   */
+  jumpToText?: string;
+  /** The viewer has taken `jumpToText` (found or not): forget it. */
+  onJumpToTextConsumed?: () => void;
 }
 
 export interface PdfMobileFindHandle {
@@ -86,22 +81,10 @@ type FitMode = "width" | "page" | null;
 
 const PAGE_GAP = 16;
 
-// Per-page extracted text for searching
-interface PageText {
-  pageNum: number;
-  // Concatenated text with spaces between items for reliable searching
-  text: string;
-}
-
-// A search match: which page and which occurrence on that page
-interface PdfSearchMatch {
-  pageNum: number;
-  indexOnPage: number; // 0-based occurrence index within the page
-}
-
 /**
- * Extract searchable text from all pages.
- * Joins text items with spaces to handle PDFs that split words across items.
+ * Extract searchable text from all pages, each with the join the app reads a
+ * PDF with everywhere (`extractPageText` — Knowledge verifies quotes against
+ * the same text, which is why a quote can be found here again).
  */
 async function extractAllPageText(
   pdf: pdfjsLib.PDFDocumentProxy,
@@ -109,47 +92,9 @@ async function extractAllPageText(
   const pages: PageText[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
-    const content = await page.getTextContent();
-    const items = content.items.filter(
-      (item): item is TextItem => "str" in item,
-    );
-    // Join with spaces to handle word boundaries, then collapse whitespace
-    const text = items
-      .map((item) => item.str)
-      .join(" ")
-      .replace(/\s+/g, " ");
-    pages.push({ pageNum: i, text });
+    pages.push({ pageNum: i, text: await extractPageText(page) });
   }
   return pages;
-}
-
-/**
- * Find which pages contain matches for the query.
- * Returns one PdfSearchMatch per occurrence.
- */
-function findMatches(
-  pageTexts: PageText[],
-  query: string,
-): PdfSearchMatch[] {
-  if (!query.trim()) return [];
-
-  const needle = query.toLowerCase();
-  const matches: PdfSearchMatch[] = [];
-
-  for (const page of pageTexts) {
-    const haystack = page.text.toLowerCase();
-    let searchFrom = 0;
-    let indexOnPage = 0;
-
-    while (true) {
-      const idx = haystack.indexOf(needle, searchFrom);
-      if (idx === -1) break;
-      matches.push({ pageNum: page.pageNum, indexOnPage });
-      indexOnPage++;
-      searchFrom = idx + 1;
-    }
-  }
-  return matches;
 }
 
 /**
@@ -173,6 +118,23 @@ async function renderTextLayer(
   return textLayer;
 }
 
+/** Class on the marks of a quoted passage, on top of `pdf-find-highlight`. */
+const QUOTE_MARK_CLASS = "pdf-quote-highlight";
+
+interface HighlightOptions {
+  /**
+   * Match with whitespace ignored (`findLooseRanges`) rather than literally.
+   * A passage of several lines only matches this way: the spans here are
+   * joined with a single space each, the page text collapses runs of them,
+   * and a quote has its own idea of where the spaces are.
+   */
+  loose?: boolean;
+  /** Mark the first occurrence only. */
+  firstOnly?: boolean;
+  /** Extra class for the marks. */
+  className?: string;
+}
+
 /**
  * Walk through a text layer's DOM spans, concatenate their text with spaces
  * (matching the text extraction logic), find all matches in the concatenated
@@ -184,10 +146,9 @@ async function renderTextLayer(
 function highlightTextLayerMatches(
   container: HTMLDivElement,
   query: string,
+  options: HighlightOptions = {},
 ): HTMLElement[] {
   if (!query.trim()) return [];
-
-  const needle = query.toLowerCase();
 
   // Collect text-bearing spans (skip structural wrappers)
   const spans: HTMLSpanElement[] = [];
@@ -222,21 +183,16 @@ function highlightTextLayerMatches(
     fullText += text;
   }
 
-  // Collapse whitespace to match extractAllPageText's .replace(/\s+/g, " ")
-  // But we need to maintain the charMap mapping, so instead search the raw text
-  // (single-word queries won't be affected by whitespace differences)
-  const lowerText = fullText.toLowerCase();
-
-  // Find all match positions in the concatenated text
-  type MatchRange = { start: number; end: number };
-  const matchRanges: MatchRange[] = [];
-  let searchFrom = 0;
-  while (true) {
-    const idx = lowerText.indexOf(needle, searchFrom);
-    if (idx === -1) break;
-    matchRanges.push({ start: idx, end: idx + needle.length });
-    searchFrom = idx + 1;
-  }
+  // Find all match positions in the concatenated text. The page text the
+  // match count comes from has its whitespace collapsed; this text keeps the
+  // charMap mapping instead, so a literal search is done on the raw text
+  // (single-word queries won't be affected by whitespace differences). A
+  // loose search has no such gap: with whitespace out of the comparison this
+  // text and the page text are the same string.
+  let matchRanges = options.loose
+    ? findLooseRanges(fullText, query)
+    : findExactRanges(fullText, query);
+  if (options.firstOnly) matchRanges = matchRanges.slice(0, 1);
   if (matchRanges.length === 0) return [];
 
   // For each span, collect segments that need to be wrapped in <mark>
@@ -278,7 +234,9 @@ function highlightTextLayerMatches(
         frag.appendChild(document.createTextNode(text.slice(lastEnd, seg.startOffset)));
       }
       const mark = document.createElement("mark");
-      mark.className = "pdf-find-highlight";
+      mark.className = options.className
+        ? `pdf-find-highlight ${options.className}`
+        : "pdf-find-highlight";
       mark.textContent = text.slice(seg.startOffset, seg.endOffset);
       frag.appendChild(mark);
 
@@ -327,6 +285,8 @@ export function PdfViewer({
   nativeFind = false,
   mobileFindRef,
   onMobileFindState,
+  jumpToText,
+  onJumpToTextConsumed,
 }: PdfViewerProps) {
   const viewerRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -352,7 +312,12 @@ export function PdfViewer({
   const [findBarOpen, setFindBarOpen] = useState(false);
   const [searchMatches, setSearchMatches] = useState<PdfSearchMatch[]>([]);
   const [searchCurrentIndex, setSearchCurrentIndex] = useState(-1);
-  const pageTextsRef = useRef<PageText[] | null>(null);
+  // Page texts are extracted once per document, on the first search or the
+  // first passage to jump to, and shared by both.
+  const pageTextsTaskRef = useRef<{
+    pdf: pdfjsLib.PDFDocumentProxy;
+    promise: Promise<PageText[]>;
+  } | null>(null);
   const lastSearchQueryRef = useRef("");
   // All <mark> elements across all pages, for navigating between matches
   const highlightMarksRef = useRef<HTMLElement[]>([]);
@@ -360,6 +325,33 @@ export function PdfViewer({
   const searchMatchesRef = useRef<PdfSearchMatch[]>([]);
   // Pending navigation: execute after a specific page finishes rendering
   const pendingNavRef = useRef<{ pageNum: number; execute: () => void } | null>(null);
+
+  // Jump to a passage (`jumpToText`). The marked passage shares the find's
+  // <mark> pipeline but not its state: no query, no match count, no find bar.
+  // It and a find never show together — whichever came last owns the marks.
+  const quoteHighlightRef = useRef<PdfQuoteLocation | null>(null);
+  // Mirrors "a passage is marked", for the Escape listener.
+  const [quoteActive, setQuoteActive] = useState(false);
+  // Bumped whenever a jump in flight must not land any more: a newer jump,
+  // the user's own search, the document changing.
+  const quoteRequestRef = useRef(0);
+  // The document that is loaded AND laid out (placeholder sizes known), with
+  // the path it was loaded for — `pdf` alone is, for one commit after
+  // `filePath` changes, still the previous document.
+  const [laidOut, setLaidOut] = useState<{
+    doc: pdfjsLib.PDFDocumentProxy;
+    filePath: string;
+  } | null>(null);
+  const jumpToTextRef = useRef(jumpToText);
+  const onJumpConsumedRef = useRef(onJumpToTextConsumed);
+  useEffect(() => {
+    jumpToTextRef.current = jumpToText;
+    onJumpConsumedRef.current = onJumpToTextConsumed;
+  });
+  const findBarOpenRef = useRef(false);
+  useEffect(() => {
+    findBarOpenRef.current = findBarOpen;
+  }, [findBarOpen]);
 
   const zoom = ZOOM_STEPS[zoomIndex];
 
@@ -374,7 +366,7 @@ export function PdfViewer({
     let cancelled = false;
     let loadTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
     const startLoad = async () => {
-    await ensureBlobWorker();
+    await ensurePdfWorker(pdfjsLib);
     if (cancelled) return;
     loadTask = pdfjsLib.getDocument({
       data: data.slice(),
@@ -398,13 +390,16 @@ export function PdfViewer({
         canvasRefs.current.clear();
         textLayerRefs.current.clear();
         textLayerScales.current.clear();
-        pageTextsRef.current = null;
+        pageTextsTaskRef.current = null;
         // Get base page dimensions for placeholder sizing
         try {
           const page1 = await doc.getPage(1);
           const vp = page1.getViewport({ scale: 1 });
           if (!cancelled) setPageBaseDims({ width: vp.width, height: vp.height });
         } catch { /* ignore */ }
+        // Same batch as the dimensions: a jump to a passage waits for this,
+        // so that it scrolls among pages that already have their sizes.
+        if (!cancelled) setLaidOut({ doc, filePath });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -415,6 +410,12 @@ export function PdfViewer({
 
     return () => {
       cancelled = true;
+      // A marked passage, and a jump still waiting for the page texts, belong
+      // to the document that is going away.
+      quoteRequestRef.current++;
+      quoteHighlightRef.current = null;
+      setQuoteActive(false);
+      setLaidOut(null);
       // `destroy()` lives on the loading task: it terminates the dedicated
       // pdf.js worker this load spawned and releases the parsed document, its
       // page/font caches and the copied buffer. Without it every mount and
@@ -511,9 +512,10 @@ export function PdfViewer({
           await renderTextLayer(page, viewport, textLayerDiv);
           textLayerScales.current.set(pageNum, scale);
 
-          // If a search is active, re-apply highlights and rebuild the marks array
-          if (lastSearchQueryRef.current) {
-            highlightTextLayerMatches(textLayerDiv, lastSearchQueryRef.current);
+          // If a search is active or a passage is marked, re-apply highlights
+          // and rebuild the marks array
+          if (lastSearchQueryRef.current || quoteHighlightRef.current) {
+            highlightTextLayer(pageNum, textLayerDiv);
             rebuildHighlightMarks();
 
             // Execute pending navigation if waiting for this specific page
@@ -638,6 +640,10 @@ export function PdfViewer({
     if (!pdf || !pageBaseDims || restoredRef.current) return;
     restoredRef.current = true;
 
+    // Opened at a passage: that is where to go, not where reading stopped.
+    // (If the passage turns out not to be there, the document stays at the top.)
+    if (jumpToTextRef.current) return;
+
     const bookmark = usePdfStore.getState().getBookmark(filePath);
     if (bookmark && bookmark.page > 1) {
       setCurrentPage(bookmark.page);
@@ -757,19 +763,64 @@ export function PdfViewer({
     highlightMarksRef.current = allMarks;
   }
 
-  // Apply search highlights to all rendered text layers and collect all <mark> elements
-  function applySearchHighlights(query: string) {
+  // Mark one page's text layer with whatever is current: the passage a jump
+  // found (on its page only, first occurrence only), or else the find query.
+  function highlightTextLayer(pageNum: number, div: HTMLDivElement) {
+    const quote = quoteHighlightRef.current;
+    if (quote) {
+      if (quote.pageNum === pageNum) {
+        highlightTextLayerMatches(div, quote.probe, {
+          loose: true,
+          firstOnly: true,
+          className: QUOTE_MARK_CLASS,
+        });
+      }
+      return;
+    }
+    const query = lastSearchQueryRef.current;
+    if (query.trim()) {
+      highlightTextLayerMatches(div, query);
+    }
+  }
+
+  // Apply the current highlights (see `highlightTextLayer`) to all rendered
+  // text layers and collect all <mark> elements
+  function applyHighlights() {
     const sortedPages = [...textLayerRefs.current.entries()].sort(
       ([a], [b]) => a - b,
     );
-    for (const [, div] of sortedPages) {
+    for (const [pageNum, div] of sortedPages) {
       clearTextLayerHighlights(div);
-      if (query.trim()) {
-        highlightTextLayerMatches(div, query);
-      }
+      highlightTextLayer(pageNum, div);
     }
     rebuildHighlightMarks();
   }
+
+  // Page texts of `doc`, extracted once and shared by find and jump-to-passage.
+  // A failed extraction is not kept, so the next search tries again.
+  const loadPageTexts = useCallback((doc: pdfjsLib.PDFDocumentProxy) => {
+    const cached = pageTextsTaskRef.current;
+    if (cached && cached.pdf === doc) return cached.promise;
+    const promise = extractAllPageText(doc);
+    pageTextsTaskRef.current = { pdf: doc, promise };
+    promise.catch(() => {
+      if (pageTextsTaskRef.current?.promise === promise) pageTextsTaskRef.current = null;
+    });
+    return promise;
+  }, []);
+
+  // Drop the marked passage (and a jump still on its way to one).
+  const clearQuoteHighlight = useCallback(() => {
+    quoteRequestRef.current++;
+    const quote = quoteHighlightRef.current;
+    if (!quote) return;
+    quoteHighlightRef.current = null;
+    setQuoteActive(false);
+    pendingNavRef.current = null;
+    const div = textLayerRefs.current.get(quote.pageNum);
+    if (div) clearTextLayerHighlights(div);
+    rebuildHighlightMarks();
+  }, []);
 
   // Navigate to a specific DOM mark — scrolls within the scroll container only
   const scrollToMark = useCallback(
@@ -842,28 +893,42 @@ export function PdfViewer({
       lastSearchQueryRef.current = query;
 
       if (!query.trim() || !pdf) {
-        // Clear all highlights
-        for (const [, div] of textLayerRefs.current) {
-          clearTextLayerHighlights(div);
+        // An empty query is the find UI settling (the mobile island reports
+        // "" as it mounts), not the user searching: a marked passage stays.
+        if (!quoteHighlightRef.current) {
+          // Clear all highlights
+          for (const [, div] of textLayerRefs.current) {
+            clearTextLayerHighlights(div);
+          }
+          highlightMarksRef.current = [];
         }
-        highlightMarksRef.current = [];
         setSearchMatches([]);
         setSearchCurrentIndex(-1);
         return;
       }
 
+      // The user's own search takes the marks over from a passage.
+      clearQuoteHighlight();
+
       // Lazy-extract text on first search
-      if (!pageTextsRef.current) {
-        pageTextsRef.current = await extractAllPageText(pdf);
+      let pageTexts: PageText[];
+      try {
+        pageTexts = await loadPageTexts(pdf);
+      } catch {
+        // The document was closed under the search, or has no readable text.
+        return;
       }
+      // A newer query, or a jump to a passage, started while the text was
+      // being read: this one is stale.
+      if (lastSearchQueryRef.current !== query || quoteHighlightRef.current) return;
 
       // Find all matches across all pages (text-based, accurate count)
-      const matches = findMatches(pageTextsRef.current, query);
+      const matches = findMatches(pageTexts, query);
       setSearchMatches(matches);
       searchMatchesRef.current = matches;
 
       // Apply highlights to rendered text layers
-      applySearchHighlights(query);
+      applyHighlights();
 
       if (matches.length > 0) {
         setSearchCurrentIndex(0);
@@ -873,7 +938,7 @@ export function PdfViewer({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pdf, navigateToSearchMatch],
+    [pdf, navigateToSearchMatch, loadPageTexts, clearQuoteHighlight],
   );
 
   const handleSearchNext = useCallback(() => {
@@ -896,6 +961,10 @@ export function PdfViewer({
     setFindBarOpen(false);
     lastSearchQueryRef.current = "";
     pendingNavRef.current = null;
+    // Escape / close clears a marked passage along with the find's own marks.
+    quoteRequestRef.current++;
+    quoteHighlightRef.current = null;
+    setQuoteActive(false);
     for (const [, div] of textLayerRefs.current) {
       clearTextLayerHighlights(div);
     }
@@ -963,6 +1032,97 @@ export function PdfViewer({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchCurrentIndex, displayMatchCount, currentPage, totalPages]);
+
+  // Jump to a passage: find it in the page texts, scroll to its page and mark
+  // it. The quote was verified against text read with this viewer's own page
+  // join (`readPdfText`), so it is looked up in that text — whitespace aside,
+  // which a quote, the page text and the text layer each put differently.
+  const showQuote = useCallback(
+    async (doc: pdfjsLib.PDFDocumentProxy, quote: string) => {
+      // The passage marked before is not the one asked for now — also when
+      // this one turns out not to be in the file.
+      clearQuoteHighlight();
+      const request = ++quoteRequestRef.current;
+      let pageTexts: PageText[];
+      try {
+        pageTexts = await loadPageTexts(doc);
+      } catch {
+        return; // closed while its text was being read
+      }
+      if (request !== quoteRequestRef.current) return;
+
+      const found = locateQuoteInPages(pageTexts, quote);
+      // Not there (the file changed since it was read): the document is open,
+      // and that is all.
+      if (!found) return;
+
+      // The passage takes the marks over from a find in progress. The find
+      // bar closes rather than stay open over marks that are not its matches.
+      if (findBarOpenRef.current) {
+        // Focus first, as closing by hand does: no ancestor scrolls when the bar unmounts.
+        viewerRef.current?.focus({ preventScroll: true });
+        setFindBarOpen(false);
+      }
+      setMobileQuery("");
+      lastSearchQueryRef.current = "";
+      setSearchMatches([]);
+      searchMatchesRef.current = [];
+      setSearchCurrentIndex(-1);
+      pendingNavRef.current = null;
+
+      quoteHighlightRef.current = found;
+      setQuoteActive(true);
+      applyHighlights();
+      // Scrolls to the mark if the page's text layer is rendered; otherwise to
+      // the page, and to the mark once `renderPage` has drawn it.
+      navigateToSearchMatch(0, [{ pageNum: found.pageNum, indexOnPage: 0 }]);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [loadPageTexts, navigateToSearchMatch, clearQuoteHighlight],
+  );
+
+  // Take a pending passage as soon as this document is loaded and laid out —
+  // it can arrive with the document (still loading: this runs again when it
+  // is ready) or later, for a document that is already open.
+  const laidOutDoc =
+    laidOut && laidOut.filePath === filePath && laidOut.doc === pdf ? laidOut.doc : null;
+  useEffect(() => {
+    if (!jumpToText) return;
+    if (error) {
+      // Nothing to jump in. Do not leave it pending for whatever opens next.
+      onJumpConsumedRef.current?.();
+      return;
+    }
+    if (!laidOutDoc) return;
+    onJumpConsumedRef.current?.();
+    // The editor's form of the request can carry an occurrence index after a
+    // NUL ("text\0N", for tags). A PDF has none; the text is what counts.
+    showQuote(laidOutDoc, jumpToText.split("\0", 1)[0]).catch((err) => {
+      // Not finding the passage is silent; failing to look is worth a trace.
+      console.error("Failed to jump to the passage:", err);
+    });
+  }, [jumpToText, laidOutDoc, error, showQuote]);
+
+  // Escape clears the marked passage, as it clears a find. Only while one is
+  // marked, and not when the key was typed into something outside the viewer
+  // (a dialog, a field) — that Escape is theirs.
+  useEffect(() => {
+    if (!quoteActive) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target;
+      if (
+        target instanceof Element &&
+        target !== document.body &&
+        !viewerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      clearQuoteHighlight();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [quoteActive, clearQuoteHighlight]);
 
   // Compute placeholder dimensions for unrendered pages so scroll positions are correct
   // even before canvases render (critical for deterministic search navigation)

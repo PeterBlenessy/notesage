@@ -3,6 +3,7 @@ import {
   isKnowledgeError,
   KNOWLEDGE_ERRORS,
   type DigestInput,
+  type KnowledgeAudience,
   type KnowledgeCandidate,
   type SavedDigest,
   type SourceText,
@@ -24,24 +25,50 @@ export const MIN_SOURCE_CHARS = 400;
 /** An answer that cannot be read is asked for once more, then given up on. */
 export const MAX_UNREADABLE_ATTEMPTS = 2;
 
-/** Why a source will not be offered again. Stored on its record. */
-export type SkipReason = "unsupported" | "too-short" | "no-content" | "unreadable-answer";
+/** A PDF that cannot be opened is tried once more (the reader may simply not
+ *  have been ready), then set aside. */
+export const MAX_PDF_ATTEMPTS = 2;
+
+/**
+ * Why a source will not be offered again. Stored on its record.
+ *
+ * - `no-text`: a PDF with no text in it — a scan, pictures of pages.
+ * - `unreadable-document`: a PDF that could not be opened (damaged, or
+ *   protected by a password).
+ */
+export type SkipReason =
+  | "unsupported"
+  | "too-short"
+  | "no-content"
+  | "unreadable-answer"
+  | "no-text"
+  | "unreadable-document";
+
+export const SKIP_REASONS: readonly SkipReason[] = [
+  "unsupported",
+  "too-short",
+  "no-content",
+  "unreadable-answer",
+  "no-text",
+  "unreadable-document",
+];
 
 export type DigestOutcome =
   /** Stored. `kept` claims had their quote found in the source. */
   | { status: "saved"; kept: number; dropped: number }
   /** Recorded as not worth digesting; never offered again. */
   | { status: "skipped"; reason: SkipReason }
-  /** Not now — the file is in iCloud only, or changed mid-way. No record. */
-  | { status: "deferred"; reason: "not-downloaded" | "changed" }
+  /** Not now — the file is in iCloud only, or changed mid-way, or its project
+   *  was locked to another AI connection after it was listed. No record. */
+  | { status: "deferred"; reason: "not-downloaded" | "changed" | "locked" }
   /** The model call failed or answered nonsense. Counts against the provider. */
   | { status: "failed"; error: string };
 
 /** The backend calls a digest needs — `tauriApi` satisfies it. */
 export interface DigestApi {
-  knowledgeSourceText(path: string): Promise<SourceText>;
-  knowledgeTopicNames(limit: number): Promise<string[]>;
-  knowledgeSaveDigest(path: string, id: string, digest: DigestInput): Promise<SavedDigest>;
+  knowledgeSourceText(path: string, audience: KnowledgeAudience, text?: string): Promise<SourceText>;
+  knowledgeTopicNames(limit: number, audience: KnowledgeAudience): Promise<string[]>;
+  knowledgeSaveDigest(path: string, id: string, digest: DigestInput, text?: string): Promise<SavedDigest>;
   knowledgeMarkSkipped(path: string, id: string, reason: string): Promise<void>;
 }
 
@@ -51,8 +78,23 @@ export interface DigestDeps {
   complete: (prompt: string) => Promise<string>;
   /** What produced the digest, stored on the record. */
   modelLabel: string;
+  /**
+   * Who `complete` sends the prompt to. The backend is told with every
+   * question whose answer goes into the prompt, and leaves out what that
+   * connection may not have: a document in a project locked to another
+   * connection (refused, even when it was listed a moment ago and locked
+   * since), and the names of topics only such documents speak of.
+   */
+  audience: KnowledgeAudience;
+  /**
+   * The text of a PDF. The backend does not read PDFs: the app window does,
+   * with the engine the viewer shows them with, so that a quote verified
+   * against this text is one the viewer can find. Without it PDFs wait.
+   */
+  readPdfText?: (path: string) => Promise<string>;
   /** Unreadable answers so far, per source id. The caller owns the map so the
-   *  count survives from one pass to the next. */
+   *  count survives from one pass to the next. PDFs that would not open are
+   *  counted in it too, under `pdf:<id>`. */
   unreadable: Map<string, number>;
   /** Called just before the model is asked — the point a call is spent. */
   onModelCall?: () => void;
@@ -92,8 +134,11 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
 
   let source: SourceText;
   try {
-    source = await api.knowledgeSourceText(candidate.path);
+    source = await api.knowledgeSourceText(candidate.path, deps.audience);
   } catch (error) {
+    // Not this connection's to read. Nothing is recorded: the lock may go,
+    // and another connection may be routed to tomorrow.
+    if (isKnowledgeError(error, KNOWLEDGE_ERRORS.locked)) return { status: "deferred", reason: "locked" };
     if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notDownloaded)) return { status: "deferred", reason: "not-downloaded" };
     if (isKnowledgeError(error, KNOWLEDGE_ERRORS.unsupported)) return skip(candidate.id, "unsupported");
     // Unreadable for a reason of its own (permissions, a vanished file): not
@@ -101,11 +146,41 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
     return { status: "deferred", reason: "changed" };
   }
 
-  if (source.text.trim().length < MIN_SOURCE_CHARS) return skip(source.id, "too-short");
+  /** The PDF's text as it was read here; handed back with the digest so the
+   *  backend verifies quotes against the very text the model saw. */
+  let pdfText: string | undefined;
+  if (source.needsText) {
+    if (!deps.readPdfText) return { status: "deferred", reason: "changed" };
+    const key = `pdf:${source.id}`;
+    try {
+      pdfText = await deps.readPdfText(candidate.path);
+    } catch {
+      const attempts = (deps.unreadable.get(key) ?? 0) + 1;
+      deps.unreadable.set(key, attempts);
+      if (attempts >= MAX_PDF_ATTEMPTS) return skip(source.id, "unreadable-document");
+      return { status: "deferred", reason: "changed" };
+    }
+    deps.unreadable.delete(key);
+    if (pdfText.trim().length < MIN_SOURCE_CHARS) return skip(source.id, "no-text");
+    const id = source.id;
+    try {
+      // Asked again with the text: what comes back is that text as the
+      // backend will verify against (tidied, cut to the length limit).
+      source = await api.knowledgeSourceText(candidate.path, deps.audience, pdfText);
+    } catch (error) {
+      if (isKnowledgeError(error, KNOWLEDGE_ERRORS.locked)) return { status: "deferred", reason: "locked" };
+      if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notDownloaded)) return { status: "deferred", reason: "not-downloaded" };
+      return { status: "deferred", reason: "changed" };
+    }
+    // The file was replaced between the two questions.
+    if (source.id !== id || source.needsText) return { status: "deferred", reason: "changed" };
+  }
+
+  if (source.text.trim().length < MIN_SOURCE_CHARS) return skip(source.id, pdfText === undefined ? "too-short" : "no-text");
 
   let knownTopics: string[] = [];
   try {
-    knownTopics = await api.knowledgeTopicNames(MAX_KNOWN_TOPICS);
+    knownTopics = await api.knowledgeTopicNames(MAX_KNOWN_TOPICS, deps.audience);
   } catch {
     // Expected only when the store is unavailable; the save below will say so.
   }
@@ -131,7 +206,12 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
   if (isEmptyDigest(parsed)) return skip(source.id, "no-content");
 
   try {
-    const saved = await api.knowledgeSaveDigest(candidate.path, source.id, { ...parsed, model: deps.modelLabel });
+    const saved = await api.knowledgeSaveDigest(
+      candidate.path,
+      source.id,
+      { ...parsed, model: deps.modelLabel },
+      pdfText,
+    );
     return { status: "saved", kept: saved.kept, dropped: saved.dropped };
   } catch (error) {
     const deferred = deferral(error);

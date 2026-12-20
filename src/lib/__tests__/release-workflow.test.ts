@@ -116,10 +116,21 @@ describe('release.yml — orphan-draft regression lock (#203)', () => {
   });
 
   describe('tauri-action step does not carry tagName when releaseId is provided', () => {
-    const tauriSteps = collectTauriActionSteps(wf);
+    // The backup build repeats the primary's steps by alias; see below.
+    const tauriSteps = collectTauriActionSteps(wf).filter((s) => s.job !== 'build-tauri-backup');
 
     it('there is exactly one tauri-action step', () => {
       expect(tauriSteps).toHaveLength(1);
+    });
+
+    it('the backup build runs that same step, not a second one of its own', () => {
+      // `build-tauri-backup` is `build-tauri`'s steps by YAML alias, so a
+      // parser sees the step in both jobs. It is one step in the file, and
+      // only one of the two jobs ever runs.
+      const everywhere = collectTauriActionSteps(wf);
+      expect(everywhere.map((s) => s.job).sort()).toEqual(['build-tauri', 'build-tauri-backup']);
+      expect(everywhere[0].step).toEqual(everywhere[1].step);
+      expect(wf.jobs['build-tauri-backup'].steps).toEqual(wf.jobs['build-tauri'].steps);
     });
 
     it('the tauri-action step provides releaseId', () => {

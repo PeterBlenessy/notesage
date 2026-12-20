@@ -16,7 +16,7 @@ const TEXT_EXTENSIONS: &[&str] = &[
 ];
 
 /// Directories that contain metadata, config, or non-user-content — never index.
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     "node_modules", "target", "dist", "build",
     // Skill & agent directories (contain SKILL.md, agent .md, not user notes)
     "bundled-skills", "bundled-agents", "skills", "agents",

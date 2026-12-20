@@ -17,6 +17,8 @@ import { listen } from '@tauri-apps/api/event';
 import { useRoutingStore } from '@/stores/routing-store';
 import { useActivityStore } from '@/stores/activity-store';
 import { usePermissionStore } from '@/stores/permission-store';
+import { isKnowledgeAskTool } from '@/lib/knowledge/ask-label';
+import { knowledgeAskTier } from '@/lib/knowledge/ask-permission';
 import { useSettingsStore } from '@/stores/settings-store';
 import type { Connection } from '@/lib/ai/connections';
 import { tauriApi } from '@/lib/tauri';
@@ -79,6 +81,9 @@ function isToolPreApproved(name: string, connectionId: string, projectRoot: stri
     return usePermissionStore.getState()
       .isToolAllowed(mcpPermissionKey(target), connectionId, target.projectRoot) !== 'none';
   }
+  // Searching Knowledge is approved per connection, exactly: a yes said to
+  // another provider's chat is not a yes for this task's.
+  if (isKnowledgeAskTool(name)) return knowledgeAskTier(connectionId) !== 'none';
   return usePermissionStore.getState().isToolAllowed(name, connectionId, projectRoot) !== 'none';
 }
 

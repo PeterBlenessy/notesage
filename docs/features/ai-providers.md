@@ -173,7 +173,7 @@ How failures are shown (`src/lib/huggingface.ts`, `showHfProblem` in `src/stores
 
 If Hugging Face stops accepting the stored sign-in (revoked under Connected Apps, or expired with nothing to renew it), the card says "Sign in again" and requests go out anonymously in the meantime, so public models keep working.
 
-The sign-in is OAuth with PKCE in the system browser; the app never sees the password. The token is kept in the macOS Keychain, never reaches the frontend, and is sent only to `huggingface.co` over HTTPS — not to the CDN that serves the files, and not to any other host a custom model points at. Signing out deletes it from this Mac; it does not revoke it at Hugging Face. Commands, events and error codes: `docs/tauri-commands.md` § "Hugging Face Account".
+The sign-in is OAuth with PKCE in the system browser; the app never sees the password. The page the browser lands on afterwards says what happened: "Authentication complete", or "Sign-in was not completed" when the user pressed Cancel at Hugging Face or the answer was one the app refuses. The token is kept in the macOS Keychain, never reaches the frontend (the keychain commands the app window can call refuse its entry — `docs/tauri-commands.md` § "Backend-only entries"), and is sent only to `huggingface.co` over HTTPS — not to the CDN that serves the files, and not to any other host a custom model points at. Signing out deletes it from this Mac; it does not revoke it at Hugging Face. Commands, events and error codes: `docs/tauri-commands.md` § "Hugging Face Account".
 
 **Not yet usable in a release build:** sign-in needs the OAuth client ID of a Notesage application registered at Hugging Face (`HF_OAUTH_CLIENT_ID` in `src-tauri/src/commands/hf_account/mod.rs`, or the `NOTESAGE_HF_OAUTH_CLIENT_ID` environment variable). Until one is set, the card is not shown at all, a model that needs an account fails with "This model needs a Hugging Face account, and this version of Notesage cannot sign in to one.", and the flow has never been run against the real Hugging Face.
 
@@ -275,7 +275,7 @@ Use cases: skill scripts that need typed output, intent classification before to
 
 Client-side tool calling for all direct API providers (Anthropic, OpenAI, Ollama, local bundled). Models can autonomously call tools and receive results in a multi-turn execution loop.
 
-**Built-in tools (6):**
+**Built-in tools (10):** `BUILT_IN_TOOLS` in `src/stores/skill-store.ts`.
 
 | Tool | Description | Permission |
 | --- | --- | --- |
@@ -283,12 +283,26 @@ Client-side tool calling for all direct API providers (Anthropic, OpenAI, Ollama
 | `read_skill_content` | Load full SKILL.md body and file listing | Auto-allowed |
 | `read_file` | Read a file from the filesystem | Auto-allowed |
 | `list_directory` | List files and folders in a directory | Auto-allowed |
-| `execute_skill_script` | Run a skill script (bash, python, node) | Requires approval |
+| `list_comments` | List the comments on a document, with status, anchor text and replies | Auto-allowed |
+| `execute_skill_script` | Run a skill script (bash, python, node) | Requires approval, pinned to the script's content |
 | `write_file` | Create or overwrite a file | Requires approval |
+| `add_comments` | Add inline comments to a document, each anchored to a passage | Requires approval |
+| `resolve_comments` | Mark comments as resolved | Requires approval |
+| `generate_pptx` | Generate a PowerPoint presentation from the active document or from markdown | Requires approval |
+
+"Auto-allowed" is `isToolAutoAllowed` in `src/stores/permission-store.ts`; with Settings → "Require confirmation for every tool call" on, these ask as well.
+
+**Offered only with a Labs flag:**
+
+| Tool | Flag | Description | Permission |
+| --- | --- | --- | --- |
+| `search_knowledge` | `knowledge` | Look up claims, with their verbatim quotes and sources, in the user's Knowledge. Arguments: `query`, optional `topic` (exact topic name), optional `limit` (8, at most 20). | Requires approval — it only reads, but what it finds is sent to the chat's AI provider. Never auto-allowed. |
+
+`search_knowledge` is not part of `BUILT_IN_TOOLS`; `getToolDefinitions` adds it after the built-ins while the flag is on, and the executor refuses it while the flag is off. It is not in `ESSENTIAL_TOOLS` (`src/lib/ai/tool-budget.ts`), so a model with a small tool cap may not get it, but it is kept ahead of skill and MCP tools. Every search is made as nobody, whichever connection the chat is on, so nothing read in a project locked to an AI connection enters a conversation (which could later be continued on another connection). See `docs/features/knowledge.md` § "Asking it from a chat".
 
 **Skill-to-tool glue layer:**
 
-Script-bearing skills are automatically converted to first-class tool definitions via the `extract_skill_tools` Tauri command, so even small local models can discover and call skills without multi-step meta-reasoning. The extraction pipeline tries three sources in priority order: explicit `tools:` frontmatter in SKILL.md, `Usage:` comment parsing from script headers, or a fallback generic `{ args: string[] }` schema. Tool names follow the `skill__{skill}__{script}` convention (or `skill__{skill}` for single-script skills). Knowledge-only skills (no scripts) remain as system prompt injections. Skill tools are filtered by the active agent's `allowed-tools` frontmatter. Skills that become tools are excluded from the system prompt text injection to avoid duplicate exposure.
+Script-bearing skills are automatically converted to first-class tool definitions via the `extract_skill_tools` Tauri command, so even small local models can discover and call skills without multi-step meta-reasoning. The extraction pipeline tries three sources in priority order: explicit `tools:` frontmatter in SKILL.md, `Usage:` comment parsing from script headers, or a fallback generic `{ args: string[] }` schema. Tool names follow the `skill__{skill}__{script}` convention (or `skill__{skill}` for single-script skills). Knowledge-only skills (no scripts) remain as system prompt injections. Skill tools are filtered by the active agent's `allowed-tools` frontmatter. Skills that become tools are excluded from the system prompt text injection to avoid duplicate exposure. One bundled skill is never converted and never listed for direct-API chats: `ask-knowledge`, whose script is the ACP agents' way to ask the Knowledge — these chats have `search_knowledge` instead, which asks the user first and remembers the answer per connection.
 
 **Execution loop:**
 

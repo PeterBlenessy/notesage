@@ -518,6 +518,18 @@ pub async fn extract_bundled_skills() -> Result<BundledSkillsResult, String> {
             content: include_str!("../../../bundled-skills/search-research/scripts/search.mjs"),
             executable: true,
         },
+        // ask-knowledge (offered only while the `knowledge` Labs flag is on:
+        // the frontend hides it otherwise, see `isSkillHiddenByFlag`)
+        BundledFile {
+            relative_path: "ask-knowledge/SKILL.md",
+            content: include_str!("../../../bundled-skills/ask-knowledge/SKILL.md"),
+            executable: false,
+        },
+        BundledFile {
+            relative_path: "ask-knowledge/scripts/search.mjs",
+            content: include_str!("../../../bundled-skills/ask-knowledge/scripts/search.mjs"),
+            executable: true,
+        },
         // synthesize-sources
         BundledFile {
             relative_path: "synthesize-sources/SKILL.md",

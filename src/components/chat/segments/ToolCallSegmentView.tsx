@@ -8,6 +8,7 @@ import {
   FolderSearch,
   Wrench,
   BookOpen,
+  Lightbulb,
   Loader2,
   Check,
   X,
@@ -53,6 +54,9 @@ function getToolIcon(kind: string) {
       return <Terminal size={ICON_SIZE} strokeWidth={ICON_STROKE} />;
     case 'read_skill_content':
       return <BookOpen size={ICON_SIZE} strokeWidth={ICON_STROKE} />;
+    // The Knowledge row's own icon (`KnowledgeSection`).
+    case 'search_knowledge':
+      return <Lightbulb size={ICON_SIZE} strokeWidth={ICON_STROKE} />;
     default:
       return <Wrench size={ICON_SIZE} strokeWidth={ICON_STROKE} />;
   }

@@ -513,7 +513,14 @@ pub fn run() {
             knowledge::knowledge_for_source,
             knowledge::knowledge_for_sources,
             knowledge::knowledge_search,
+            knowledge::knowledge_topic_withheld,
             knowledge::knowledge_forget_source,
+            knowledge::knowledge_merge_topics,
+            knowledge::knowledge_unmerge_topic,
+            knowledge::knowledge_rename_topic,
+            knowledge::knowledge_save_topic_check,
+            knowledge::knowledge_clear_topic_check,
+            knowledge::knowledge_health,
             discover_skills,
             extract_skill_tools,
             read_skill_content,
@@ -668,10 +675,31 @@ pub fn run() {
 
             // Partial model downloads are kept so they can be continued;
             // remove the ones no model on offer can continue.
-            for name in model_management::remove_unresumable_partial_files(
-                app.state::<LocalInferenceState>().models_dir(),
-            ) {
-                log::info!(target: "notesage::local_ai", "Removed stale partial download: {}", name);
+            //
+            // On its own thread, not here: it lists the models directory and
+            // reads the model catalogue, and nothing at launch waits for the
+            // answer. Run inline it was a cost on every launch that no
+            // startup profile had ever measured; this way there is none to
+            // measure, and the line below still says what it took.
+            let models_dir = app.state::<LocalInferenceState>().models_dir().to_path_buf();
+            let sweep = std::thread::Builder::new()
+                .name("partial-download-sweep".into())
+                .spawn(move || {
+                    let started = std::time::Instant::now();
+                    let removed = model_management::remove_unresumable_partial_files(&models_dir);
+                    for name in &removed {
+                        log::info!(target: "notesage::local_ai", "Removed stale partial download: {}", name);
+                    }
+                    log::info!(
+                        target: "notesage::local_ai",
+                        "[perf:startup] partial-download sweep: removed={} ms={:.1}",
+                        removed.len(),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                });
+            if let Err(e) = sweep {
+                // Housekeeping only: stale partial files wait for the next launch.
+                log::warn!(target: "notesage::local_ai", "Could not start the partial-download sweep: {}", e);
             }
 
             // Tell the frontend when the Hugging Face account changes (a

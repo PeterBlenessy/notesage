@@ -10,10 +10,76 @@ fn make_entry(service: &str) -> Result<Entry, String> {
     })
 }
 
+/// Keychain entries that belong to the backend alone.
+///
+/// The Hugging Face sign-in is the one so far. Its access token must never
+/// reach the webview, and the three commands below take any service name
+/// the webview cares to send, so without this list `get_credential` would
+/// hand it over to whoever asked by name. The same goes for the lookup the
+/// AI commands do with a connection id that also comes from the webview: a
+/// connection called `huggingface:oauth` would have had the stored sign-in
+/// sent as its API key to whatever address that connection names.
+///
+/// The MCP sign-in tokens (`notesage:mcp:<server>:oauth`) are NOT here, on
+/// purpose: the settings screen moves them itself when a server is renamed
+/// (`moveCredential` in `mcp-credentials.ts`), so the webview already
+/// handles them and a refusal would break that.
+const BACKEND_ONLY: &[&str] = &["notesage:huggingface:oauth"];
+
+/// Whether `service` names an entry only the backend may read or change.
+/// Compared without regard to case or surrounding space: a keychain is free
+/// to treat `Notesage:HuggingFace:OAuth` as the same entry, and a guard that
+/// is stricter than the store it guards is no guard.
+fn is_backend_only(service: &str) -> bool {
+    let service = service.trim();
+    BACKEND_ONLY.iter().any(|reserved| reserved.eq_ignore_ascii_case(service))
+}
+
+/// The refusal for a command asked to touch a backend-only entry. The name
+/// is not repeated: the caller knows what it sent.
+fn refuse_backend_only(service: &str) -> Result<(), String> {
+    if is_backend_only(service) {
+        log::warn!(target: "notesage::credentials", "Refused a request from the app window for a backend-only keychain entry");
+        return Err("This keychain entry is managed by Notesage and cannot be read or changed here.".to_string());
+    }
+    Ok(())
+}
+
 /// Internal helper — used by AI commands to resolve a key from the keychain.
+///
+/// `connection_id` comes from the webview, so a backend-only entry is
+/// reported as absent here: nothing that asks by connection id has any
+/// business with one (see [`BACKEND_ONLY`]).
 pub fn get_credential_internal(connection_id: &str) -> Result<Option<String>, String> {
     let service = format!("{SERVICE_PREFIX}:{connection_id}");
-    let entry = make_entry(&service)?;
+    if is_backend_only(&service) {
+        log::warn!(target: "notesage::credentials", "A connection id named a backend-only keychain entry; treated as having no credential");
+        return Ok(None);
+    }
+    read_entry(&service, connection_id)
+}
+
+/// Read a backend-only entry. For the backend code that owns it and no one
+/// else: nothing a command receives may be passed here as `service`.
+pub(crate) fn backend_credential(service: &str) -> Result<Option<String>, String> {
+    debug_assert!(is_backend_only(service), "{service} is not a backend-only entry");
+    read_entry(service, service)
+}
+
+/// Store a backend-only entry. See [`backend_credential`].
+pub(crate) fn store_backend_credential(service: &str, secret: &str) -> Result<(), String> {
+    debug_assert!(is_backend_only(service), "{service} is not a backend-only entry");
+    write_entry(service, secret)
+}
+
+/// Delete a backend-only entry. See [`backend_credential`].
+pub(crate) fn delete_backend_credential(service: &str) -> Result<(), String> {
+    debug_assert!(is_backend_only(service), "{service} is not a backend-only entry");
+    remove_entry(service)
+}
+
+fn read_entry(service: &str, connection_id: &str) -> Result<Option<String>, String> {
+    let entry = make_entry(service)?;
     match entry.get_password() {
         Ok(password) => {
             log::debug!(target: "notesage::credentials", "Retrieved credential from keychain for connection={connection_id}");
@@ -30,20 +96,42 @@ pub fn get_credential_internal(connection_id: &str) -> Result<Option<String>, St
     }
 }
 
-/// Store a credential in the OS keychain.
-#[tauri::command]
-pub async fn store_credential(service: String, key: String) -> Result<(), String> {
+fn write_entry(service: &str, secret: &str) -> Result<(), String> {
     log::info!(target: "notesage::credentials", "Storing credential in keychain: service={service}");
-    let entry = make_entry(&service)?;
-    entry.set_password(&key).map_err(|e| {
+    let entry = make_entry(service)?;
+    entry.set_password(secret).map_err(|e| {
         log::error!(target: "notesage::credentials", "Failed to store credential: service={service}, error={e}");
         format!("Failed to store credential: {e}")
     })
 }
 
+fn remove_entry(service: &str) -> Result<(), String> {
+    log::info!(target: "notesage::credentials", "Deleting credential from keychain: service={service}");
+    let entry = make_entry(service)?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => {
+            log::debug!(target: "notesage::credentials", "Credential already absent: service={service}");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!(target: "notesage::credentials", "Failed to delete credential: service={service}, error={e}");
+            Err(format!("Failed to delete credential: {e}"))
+        }
+    }
+}
+
+/// Store a credential in the OS keychain.
+#[tauri::command]
+pub async fn store_credential(service: String, key: String) -> Result<(), String> {
+    refuse_backend_only(&service)?;
+    write_entry(&service, &key)
+}
+
 /// Retrieve a credential from the OS keychain.
 #[tauri::command]
 pub async fn get_credential(service: String) -> Result<Option<String>, String> {
+    refuse_backend_only(&service)?;
     let entry = make_entry(&service)?;
     match entry.get_password() {
         Ok(key) => {
@@ -64,19 +152,8 @@ pub async fn get_credential(service: String) -> Result<Option<String>, String> {
 /// Delete a credential from the OS keychain.
 #[tauri::command]
 pub async fn delete_credential(service: String) -> Result<(), String> {
-    log::info!(target: "notesage::credentials", "Deleting credential from keychain: service={service}");
-    let entry = make_entry(&service)?;
-    match entry.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => {
-            log::debug!(target: "notesage::credentials", "Credential already absent: service={service}");
-            Ok(())
-        }
-        Err(e) => {
-            log::error!(target: "notesage::credentials", "Failed to delete credential: service={service}, error={e}");
-            Err(format!("Failed to delete credential: {e}"))
-        }
-    }
+    refuse_backend_only(&service)?;
+    remove_entry(&service)
 }
 
 /// Where the migration writes secrets. The OS keychain in the app; an
@@ -139,6 +216,12 @@ fn migrate_credentials_into(store: &dyn SecretStore, connections_json: &str) -> 
             if let Some(key) = credentials.get("key").and_then(|v| v.as_str()) {
                 if !key.is_empty() {
                     let service = format!("{SERVICE_PREFIX}:{id}");
+                    if is_backend_only(&service) {
+                        // The JSON is the webview's: an id chosen to land on
+                        // a backend-only entry would overwrite it.
+                        log::warn!(target: "notesage::credentials", "Skipped a connection whose id names a backend-only keychain entry");
+                        continue;
+                    }
                     store.set(&service, key)
                         .map_err(|e| {
                             log::error!(target: "notesage::credentials", "Failed to migrate api_key credential for connection={id}: {e}");
@@ -202,6 +285,68 @@ mod tests {
 
     fn persisted(connections: serde_json::Value) -> String {
         serde_json::json!({ "state": { "connections": connections }, "version": 3 }).to_string()
+    }
+
+    // --- backend-only entries ---------------------------------------------
+    //
+    // None of these reach a keychain: every refusal happens before one is
+    // opened, which is the point of them.
+
+    const HF_SIGN_IN: &str = "notesage:huggingface:oauth";
+
+    #[test]
+    fn the_hugging_face_sign_in_is_backend_only_however_it_is_spelled() {
+        for name in [HF_SIGN_IN, "Notesage:HuggingFace:OAuth", "NOTESAGE:HUGGINGFACE:OAUTH", "  notesage:huggingface:oauth\n"] {
+            assert!(is_backend_only(name), "{name:?}");
+        }
+        // Entries the settings screen reads, writes and moves itself.
+        for name in [
+            "notesage:conn-a",
+            "notesage:conn-a:env:API_KEY",
+            "notesage:mcp:global:linear:oauth",
+            "notesage:mcp:global:linear:Authorization",
+            "notesage:huggingface",
+            "notesage:huggingface:oauth:env:X",
+            "huggingface:oauth",
+            "",
+        ] {
+            assert!(!is_backend_only(name), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_window_cannot_read_change_or_delete_the_sign_in() {
+        for name in [HF_SIGN_IN, "Notesage:Huggingface:Oauth"] {
+            let read = get_credential(name.to_string()).await;
+            let stored = store_credential(name.to_string(), "replacement".to_string()).await;
+            let deleted = delete_credential(name.to_string()).await;
+            for (what, error) in [("read", read.map(|_| ()).unwrap_err()), ("store", stored.unwrap_err()), ("delete", deleted.unwrap_err())] {
+                assert!(error.contains("managed by Notesage"), "{what}: {error}");
+                assert!(!error.to_lowercase().contains("huggingface"), "{what} must not repeat the name: {error}");
+            }
+        }
+    }
+
+    /// A connection whose id is `huggingface:oauth` resolves to the sign-in's
+    /// entry. Used as that connection's API key, the stored sign-in would be
+    /// sent to whatever address the connection names.
+    #[test]
+    fn a_connection_id_cannot_borrow_the_sign_in_as_its_api_key() {
+        assert_eq!(get_credential_internal("huggingface:oauth"), Ok(None));
+        assert_eq!(get_credential_internal("HuggingFace:OAuth"), Ok(None));
+    }
+
+    #[test]
+    fn the_migration_does_not_write_over_the_sign_in() {
+        let store = MemoryStore::default();
+        let json = persisted(serde_json::json!([
+            { "id": "huggingface:oauth", "credentials": { "type": "api_key", "key": "planted" } },
+            { "id": "conn-a", "credentials": { "type": "api_key", "key": "sk-aaa" } },
+        ]));
+        assert_eq!(migrate_credentials_into(&store, &json), Ok(1));
+        let saved = store.saved.borrow();
+        assert_eq!(saved.get("notesage:conn-a").map(String::as_str), Some("sk-aaa"));
+        assert!(!saved.contains_key(HF_SIGN_IN), "the planted value must not reach the entry");
     }
 
     #[test]

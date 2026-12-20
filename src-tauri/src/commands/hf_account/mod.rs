@@ -55,8 +55,10 @@ const SCOPES: &str = "openid profile gated-repos";
 /// Event emitted with an [`HfAccountStatus`] whenever the status changes.
 pub const ACCOUNT_CHANGED_EVENT: &str = "hf-account-changed";
 
-/// Keychain entry (`notesage:huggingface:oauth`) holding the account as JSON.
-const KEYCHAIN_ID: &str = "huggingface:oauth";
+/// Keychain entry holding the account as JSON. It is on the credentials
+/// module's backend-only list: the commands the app window can call refuse
+/// it, and only the `*_backend_credential` functions reach it.
+const KEYCHAIN_SERVICE: &str = "notesage:huggingface:oauth";
 
 /// A token this close to its expiry is renewed before it is used.
 const EXPIRY_SKEW_SECS: u64 = 60;
@@ -129,7 +131,7 @@ impl Secrets {
             // Off the async workers: reading the keychain can wait on a
             // macOS permission prompt.
             Self::Keychain => tokio::task::spawn_blocking(|| {
-                super::credentials::get_credential_internal(KEYCHAIN_ID)
+                super::credentials::backend_credential(KEYCHAIN_SERVICE)
             })
             .await
             .map_err(|e| format!("Keychain task failed: {e}"))?,
@@ -140,9 +142,11 @@ impl Secrets {
 
     async fn set(&self, json: String) -> Result<(), String> {
         match self {
-            Self::Keychain => {
-                super::credentials::store_credential(format!("notesage:{KEYCHAIN_ID}"), json).await
-            }
+            Self::Keychain => tokio::task::spawn_blocking(move || {
+                super::credentials::store_backend_credential(KEYCHAIN_SERVICE, &json)
+            })
+            .await
+            .map_err(|e| format!("Keychain task failed: {e}"))?,
             #[cfg(test)]
             Self::Memory(memory) => memory.set(json),
         }
@@ -150,9 +154,11 @@ impl Secrets {
 
     async fn delete(&self) -> Result<(), String> {
         match self {
-            Self::Keychain => {
-                super::credentials::delete_credential(format!("notesage:{KEYCHAIN_ID}")).await
-            }
+            Self::Keychain => tokio::task::spawn_blocking(|| {
+                super::credentials::delete_backend_credential(KEYCHAIN_SERVICE)
+            })
+            .await
+            .map_err(|e| format!("Keychain task failed: {e}"))?,
             #[cfg(test)]
             Self::Memory(memory) => memory.delete(),
         }

@@ -13,12 +13,21 @@ vi.mock("@/lib/knowledge/complete", async (original) => ({
     completeOnce(prompt, connection, options),
 }));
 
+const readPdfText = vi.fn<(path: string) => Promise<string>>();
+vi.mock("@/lib/knowledge/pdf-text", () => ({
+  readPdfText: (path: string) => readPdfText(path),
+}));
+
 import {
   DEFAULT_DAILY_LIMIT,
+  DEFAULT_SCOPE,
+  digestScope,
   localDay,
   MAX_DAILY_LIMIT,
   NOT_READY_RETRY_MS,
+  NOTE_SETTLE_SECS,
   resetKnowledgeDigestForTests,
+  TRANSCRIPT_SETTLE_SECS,
   useKnowledgeDigestStore,
 } from "@/stores/knowledge-digest-store";
 import { useFlagStore } from "@/stores/flag-store";
@@ -51,7 +60,7 @@ function backend(count: number) {
   setMockInvokeHandler("knowledge_topic_names", () => []);
   setMockInvokeHandler("knowledge_source_text", (args) => {
     const found = waiting.find((c) => c.path === args?.path) ?? candidate(0);
-    return { id: found.id, path: found.path, title: found.title, url: null, kind: "html", text: TEXT, truncated: false };
+    return { id: found.id, path: found.path, title: found.title, url: null, kind: "html", text: TEXT, truncated: false, needsText: false };
   });
   setMockInvokeHandler("knowledge_save_digest", (args) => {
     saved.push(String(args?.id));
@@ -82,7 +91,9 @@ describe("knowledge-digest-store", () => {
     useKnowledgeDigestStore.setState({
       autoProcess: true, dailyLimit: DEFAULT_DAILY_LIMIT, usage: { day: localDay(), count: 0 },
       status: "idle", current: null, pending: 0, savedThisSession: 0, lastError: null, retryAt: 0,
+      gaveUp: 0, ...DEFAULT_SCOPE,
     });
+    readPdfText.mockReset();
     useFlagStore.setState({ enabled: ["knowledge"] });
     useInboxStore.setState({ dir: DIR });
     route(connection);
@@ -237,5 +248,160 @@ describe("knowledge-digest-store", () => {
     expect(useKnowledgeDigestStore.getState().dailyLimit).toBe(MAX_DAILY_LIMIT);
     store.setDailyLimit(12.6);
     expect(useKnowledgeDigestStore.getState().dailyLimit).toBe(13);
+  });
+
+  describe("what is read", () => {
+    it("is the Inbox alone until the user widens it, and names the connection the text is for", async () => {
+      backend(1);
+      const asked: Array<Record<string, unknown> | undefined> = [];
+      setMockInvokeHandler("knowledge_candidates", (args) => {
+        asked.push(args);
+        return [];
+      });
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(asked.length).toBeGreaterThan(0);
+      for (const args of asked) {
+        expect(args?.folders).toEqual([{ path: DIR }]);
+        expect(args?.options).toEqual({ transcripts: false, pdfs: true, exclude: [], connection: "c1" });
+      }
+    });
+
+    it("names the connection again with every document it reads and with the topic names it offers", async () => {
+      const { waiting } = backend(2);
+      const audiences: unknown[] = [];
+      setMockInvokeHandler("knowledge_topic_names", (args) => {
+        audiences.push(args?.audience);
+        return [];
+      });
+      setMockInvokeHandler("knowledge_source_text", (args) => {
+        audiences.push(args?.audience);
+        const found = waiting.find((c) => c.path === args?.path) ?? candidate(0);
+        return { id: found.id, path: found.path, title: found.title, url: null, kind: "html", text: TEXT, truncated: false, needsText: false };
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      // Two documents: the text and the topic names of each.
+      expect(audiences).toHaveLength(4);
+      for (const audience of audiences) expect(audience).toEqual({ connection: "c1" });
+    });
+
+    it("leaves a document that was locked after it was listed, without a word to any model", async () => {
+      const { waiting, saved } = backend(2);
+      setMockInvokeHandler("knowledge_source_text", (args) => {
+        if (args?.path === waiting[0]?.path && waiting[0]?.id === "hash-1") throw new Error("knowledge:locked");
+        const found = waiting.find((c) => c.path === args?.path) ?? candidate(0);
+        return { id: found.id, path: found.path, title: found.title, url: null, kind: "html", text: TEXT, truncated: false, needsText: false };
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(saved).toEqual(["hash-2"]);
+      expect(completeOnce).toHaveBeenCalledTimes(1);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+      expect(useKnowledgeDigestStore.getState().lastError).toBeNull();
+    });
+
+    it("adds the recordings and the library around the Inbox when switched on", () => {
+      const everything = digestScope(DIR, { includeTranscripts: true, includeLibrary: true, includePdfs: false }, "c1");
+      expect(everything.folders).toEqual([
+        { path: DIR },
+        { path: "/lib/Recordings", onlyTranscripts: true, settleSecs: TRANSCRIPT_SETTLE_SECS },
+        { path: "/lib", library: true, settleSecs: NOTE_SETTLE_SECS },
+      ]);
+      expect(everything.options).toEqual({ transcripts: true, pdfs: false, exclude: [], connection: "c1" });
+
+      // Transcripts alone: the recordings folder, and nothing else of the library.
+      const transcripts = digestScope(DIR, { ...DEFAULT_SCOPE, includeTranscripts: true }, null);
+      expect(transcripts.folders.map((folder) => folder.path)).toEqual([DIR, "/lib/Recordings"]);
+      expect(transcripts.options.connection).toBeNull();
+
+      // A folder that is not an Inbox has no library to widen to.
+      const odd = digestScope("/somewhere/else", { includeTranscripts: true, includeLibrary: true, includePdfs: true }, "c1");
+      expect(odd.folders).toEqual([{ path: "/somewhere/else" }]);
+    });
+
+    it("counts what is waiting in the scope that is switched on, as soon as it changes", async () => {
+      const asked: unknown[] = [];
+      setMockInvokeHandler("knowledge_candidates", (args) => {
+        asked.push(args?.folders);
+        return [candidate(1), candidate(2)];
+      });
+      useKnowledgeDigestStore.getState().setScope({ includeLibrary: true });
+      await vi.waitFor(() => expect(useKnowledgeDigestStore.getState().pending).toBe(2));
+      expect(asked[0]).toEqual([{ path: DIR }, { path: "/lib", library: true, settleSecs: NOTE_SETTLE_SECS }]);
+      expect(useKnowledgeDigestStore.getState().includeLibrary).toBe(true);
+    });
+
+    it("reads a PDF's text in the app and hands it back with the digest", async () => {
+      const pdf: KnowledgeCandidate = { path: `${DIR}/paper.pdf`, title: "paper", kind: "pdf", id: "hash-pdf", size: 9, modifiedMs: 1 };
+      let waiting = [pdf];
+      const saved: Array<Record<string, unknown> | undefined> = [];
+      setMockInvokeHandler("knowledge_candidates", () => waiting);
+      setMockInvokeHandler("knowledge_topic_names", () => []);
+      setMockInvokeHandler("knowledge_source_text", (args) => ({
+        id: pdf.id, path: pdf.path, title: "paper", url: null, kind: "pdf",
+        text: typeof args?.text === "string" ? args.text : "", truncated: false, needsText: typeof args?.text !== "string",
+      }));
+      setMockInvokeHandler("knowledge_save_digest", (args) => {
+        saved.push(args);
+        waiting = [];
+        return { id: pdf.id, kept: 1, dropped: 0 };
+      });
+      readPdfText.mockResolvedValue(TEXT);
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(readPdfText).toHaveBeenCalledWith(pdf.path);
+      expect(saved).toHaveLength(1);
+      expect(saved[0]?.text).toBe(TEXT);
+      expect(completeOnce.mock.calls[0][0]).toContain(QUOTE);
+    });
+  });
+
+  describe("a document one connection cannot read", () => {
+    /** Three runs: the first has nothing to compare the failure with; the
+     *  next two are failures while the connection answers for others. */
+    async function failDocOne() {
+      completeOnce.mockImplementation(async (prompt) => {
+        if (prompt.includes("Doc 1")) throw new Error("context length exceeded");
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run();
+      await useKnowledgeDigestStore.getState().run();
+      await useKnowledgeDigestStore.getState().run();
+    }
+
+    it("is left alone after failing while others succeed, and the screen is told", async () => {
+      const { saved, waiting } = backend(3);
+      await failDocOne();
+
+      expect(saved).toEqual(["hash-2", "hash-3"]);
+      expect(waiting.map((c) => c.id)).toEqual(["hash-1"]);
+      const state = useKnowledgeDigestStore.getState();
+      expect(state.gaveUp).toBe(1);
+      // Not an outage: nothing to back off from.
+      expect(state.status).toBe("idle");
+
+      // And it really is left alone: no further call is spent on it.
+      const calls = completeOnce.mock.calls.length;
+      await useKnowledgeDigestStore.getState().run({ manual: true });
+      expect(completeOnce.mock.calls.length).toBe(calls);
+    });
+
+    it("gets another chance when the model changes", async () => {
+      const { saved } = backend(3);
+      await failDocOne();
+      expect(useKnowledgeDigestStore.getState().gaveUp).toBe(1);
+
+      completeOnce.mockReset();
+      completeOnce.mockResolvedValue(ANSWER);
+      route(connection, "a-bigger-model");
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(saved).toContain("hash-1");
+      expect(useKnowledgeDigestStore.getState().gaveUp).toBe(0);
+    });
   });
 });

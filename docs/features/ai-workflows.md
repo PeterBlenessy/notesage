@@ -114,6 +114,7 @@ Extensible AI capability system based on open standards.
 - Agent instruction files: `.notesage/agents.md` (project/global) injected into AI context
 - Script execution runtime: Tauri command for running skill scripts (bash, python, node)
 - Built-in meta-skills: `create-skill` and `create-agent` ship with the app
+- `ask-knowledge` (bundled, Labs flag `knowledge`): lets an ACP agent look claims up in the user's Knowledge by running `scripts/search.mjs`, which reads `~/.notesage/knowledge.db` read-only and leaves out every claim from a project locked to an AI connection. Hidden — Settings, the `/` picker, the agent's prompt — while the flag is off, and never turned into a `skill__…` tool: chats where the app runs the tool loop get the `search_knowledge` tool instead, which asks for permission like `write_file` does. See `docs/features/knowledge.md` § "Asking it from a chat"
 - Auto-rescan: filesystem watcher triggers skill/agent re-discovery; manual rescan button
 - Permission model: per-execution, per-session, or always-allow for script execution
 

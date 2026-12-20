@@ -15,6 +15,13 @@ import { getDocumentId } from '@/lib/frontmatter';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { resolveMcpTool } from '@/lib/mcp/chat-tools';
 import { callMcpTool } from '@/lib/mcp/tool-call';
+import { tauriApi } from '@/lib/tauri';
+import { isFlagEnabled } from '@/stores/flag-store';
+import { ASK_TOOL_NAME, searchKnowledgeForChat } from '@/lib/knowledge/ask';
+import { KNOWLEDGE_ERRORS, isKnowledgeError } from '@/lib/knowledge/types';
+
+/** Who a chat is, to Knowledge: nobody a project lock names. */
+const CHAT_AUDIENCE = { connection: null } as const;
 
 export interface ToolCallScope {
   projectRoots: string[];
@@ -418,6 +425,36 @@ export async function executeToolCall(
         content = result.stdout;
         if (result.stderr) content += `\nSTDERR: ${result.stderr}`;
         if (result.exit_code !== 0) content += `\nExit code: ${result.exit_code}`;
+        break;
+      }
+
+      // The one way a chat reaches the user's Knowledge. The caller has
+      // already put it on a permission card (it is never auto-allowed); the
+      // flag is checked again here because a stored "always" outlives the
+      // feature being switched off.
+      case ASK_TOOL_NAME: {
+        if (!isFlagEnabled('knowledge')) {
+          throw new Error(
+            'Knowledge is turned off, so nothing was searched. The user can turn it on in Settings → Labs.',
+          );
+        }
+        const query = typeof args.query === 'string' ? args.query.trim() : '';
+        const topic = typeof args.topic === 'string' ? args.topic.trim() : '';
+        if (!query && !topic) throw new Error('Missing required argument: query');
+        try {
+          // Asked as nobody, whichever connection this turn is sent to:
+          // nothing read in a project that is locked to an AI connection
+          // enters a conversation. A conversation outlives its turn. The
+          // result stays in its history, and the history is sent again in
+          // full with every later message, to whichever connection the
+          // conversation is on by then.
+          content = await searchKnowledgeForChat(tauriApi, { query, topic, limit: args.limit }, CHAT_AUDIENCE);
+        } catch (error) {
+          if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) {
+            throw new Error('The knowledge base is still starting. Try again in a moment.');
+          }
+          throw error;
+        }
         break;
       }
 

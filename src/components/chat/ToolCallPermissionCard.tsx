@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
-import { Wrench } from 'lucide-react';
+import { Lightbulb, Wrench } from 'lucide-react';
 import type { PendingToolPermission } from '@/stores/tool-permission-store';
 import { useIsRequestForeground } from '@/hooks/useSessionManager';
 import { resolveDirectPermission, type ApprovalTier } from '@/lib/ai/permission-resolve';
 import { TieredApprovalButtons } from '@/components/chat/TieredApprovalButtons';
 import { formatToolArgsPreview } from '@/lib/ai/tool-args';
+import { describeKnowledgeAsk, isKnowledgeAskTool } from '@/lib/knowledge/ask-label';
 import { t } from '@/lib/i18n';
 import { useLocale } from '@/lib/useLocale';
 
@@ -38,9 +39,17 @@ export function ToolCallPermissionCard({ request, onResolved }: ToolCallPermissi
   // An MCP tool is named by its server and its own name, not by the
   // model-facing `mcp__…` identifier: the user is deciding whether a
   // third-party server may act.
+  // A search of the user's knowledge is put in words rather than as a tool
+  // name and its arguments: what is asked, and where the answer goes.
+  const knowledgeAsk = !request.mcp && isKnowledgeAskTool(request.name)
+    ? describeKnowledgeAsk(request.arguments)
+    : null;
   const displayName = request.mcp
     ? `${request.mcp.serverName}: ${request.mcp.toolName}`
-    : request.name;
+    : knowledgeAsk
+      ? t('knowledge.ask.permission')
+      : request.name;
+  const Icon = knowledgeAsk ? Lightbulb : Wrench;
 
   const TIER_LABEL: Record<ApprovalTier, string> = {
     allow: `Allowed "${displayName}" once`,
@@ -84,20 +93,30 @@ export function ToolCallPermissionCard({ request, onResolved }: ToolCallPermissi
   if (resolved) {
     return (
       <div className="rounded-lg border border-border bg-card/50 px-3 py-2 flex items-center gap-2.5">
-        <Wrench className="h-4 w-4 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+        <Icon className="h-4 w-4 shrink-0 text-muted-foreground" strokeWidth={1.5} />
         <p className="text-[11px] text-muted-foreground">{resolved}</p>
       </div>
     );
   }
 
-  const formattedArgs = formatToolArgsPreview(request.arguments);
+  // The title already says what is searched for; the raw arguments add nothing.
+  const formattedArgs = knowledgeAsk ? null : formatToolArgsPreview(request.arguments);
 
   return (
     <div className="rounded-lg border border-border bg-card px-3 py-2.5">
       <div className="flex items-start gap-2.5">
-        <Wrench className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+        <Icon className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
         <div className="flex-1 min-w-0">
-          {request.mcp ? (
+          {knowledgeAsk ? (
+            <>
+              <p className="text-xs font-medium text-foreground break-words" data-testid="knowledge-ask-title">
+                {knowledgeAsk.title}
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground" data-testid="knowledge-ask-note">
+                {knowledgeAsk.note}
+              </p>
+            </>
+          ) : request.mcp ? (
             <>
               <p className="text-xs font-medium text-foreground" data-testid="mcp-tool-name">
                 {t('chat.mcpToolCall', { tool: request.mcp.toolName })}

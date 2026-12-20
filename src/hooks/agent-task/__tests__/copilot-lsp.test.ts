@@ -154,6 +154,9 @@ describe('Copilot LSP agent task', () => {
       projectRoots: ['/proj'],
       homeDir: '/Users/test',
     });
+    // Nothing else travels with the call: a knowledge search is made as
+    // nobody, not as the task's connection.
+    expect(vi.mocked(executeToolCall).mock.calls[0][4]).toBeUndefined();
     expect(callsTo('copilot_lsp_tool_result')[0].args.result).toMatchObject({ status: 'success' });
   });
 

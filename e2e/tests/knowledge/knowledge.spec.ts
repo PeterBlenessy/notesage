@@ -263,6 +263,11 @@ async function openApp(page: Page, options: AppOptions): Promise<void> {
             ),
             sources: sources.map(ref),
             related: [...others].map(([other, shared]) => ({ name: other, kind: summaryOf(other).kind, shared })),
+            // What the backend always sends: no name merged into this topic,
+            // an identity for this set of claims, and no stored check.
+            merged: [],
+            fingerprint: `fp-${name}-${sources.length}`,
+            check: null,
           };
         },
         knowledge_for_sources: (a) => {

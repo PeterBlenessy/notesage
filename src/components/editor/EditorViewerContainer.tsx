@@ -3,6 +3,7 @@ import { PlainTextViewer } from "./viewers/PlainTextViewer";
 import { SidebarStatusBar } from "./StatusBar";
 import { toast } from "sonner";
 import { isHtmlViewerFile } from "@/lib/codemirror-languages";
+import { useEditorStore } from "@/stores/editor-store";
 
 // Lazy-load heavy viewers — their libraries (pdfjs-dist, docx-preview, foliate-js)
 // are only fetched when the user actually opens that file type.
@@ -43,13 +44,31 @@ export function EditorViewerContainer({ activeTab, focusMode, onOpenFile, onShor
     setHtmlSourceMode(false);
   }, [activeTab.id]);
 
+  // A document opened "at a text" carries it as `scrollToText` until a viewer
+  // has taken it. The HTML viewer reads the store itself; the PDF viewer is
+  // also the mobile Reader's, where there is no editor store, so it gets the
+  // pending text and the way to clear it as props.
+  const jumpToText = useEditorStore(
+    (s) => s.openDocuments.find((d) => d.id === activeTab.id)?.scrollToText,
+  );
+  const consumeJumpToText = useCallback(() => {
+    useEditorStore.getState().setScrollToText(activeTab.id, undefined);
+  }, [activeTab.id]);
+
   let viewer: React.ReactNode = null;
   switch (activeTab.fileType) {
     case "image":
       viewer = <ImageViewer filePath={activeTab.filePath} />;
       break;
     case "pdf":
-      viewer = <PdfViewer filePath={activeTab.filePath} fileName={activeTab.fileName} />;
+      viewer = (
+        <PdfViewer
+          filePath={activeTab.filePath}
+          fileName={activeTab.fileName}
+          jumpToText={jumpToText}
+          onJumpToTextConsumed={consumeJumpToText}
+        />
+      );
       break;
     case "docx":
       viewer = (

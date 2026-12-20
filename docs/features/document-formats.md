@@ -147,7 +147,7 @@ Renders `.html` and `.htm` files inline with a DOMPurify-sanitised div (default)
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| **Block external resources** | Off | When on, strips remote `http://` / `https://` URLs from `src`, `href`, and `srcset` attributes. Applied consistently on all render paths (sanitised-div, allowScripts iframe, unsafe-preview iframe) via a shared `stripExternalResources()` utility. |
+| **Block external resources** | Off | When on, strips remote `http://` / `https://` URLs from `src`, `href`, and `srcset` attributes. Applied consistently on all render paths (sanitised-div, allowScripts iframe, unsafe-preview iframe) via a shared `stripExternalResources()` utility. The one `href` it leaves is a link's (`<a>`, `<area>`): see [Links](#links-in-an-html-document). |
 | **Allow scripts (unsafe)** | Off | When on, renders in a `sandbox="allow-scripts"` iframe (no `allow-same-origin`). Inline and same-directory scripts execute. Forms and event handlers are included. |
 
 **Render paths (in priority order):**
@@ -160,11 +160,92 @@ Renders `.html` and `.htm` files inline with a DOMPurify-sanitised div (default)
 - Find-in-document (Cmd+F) available in rendered mode
 - Zoom controls (Cmd+= / Cmd+- / Cmd+0) in rendered mode
 
+### Links in an HTML document
+
+A saved web page is untrusted and is drawn inside the app's own webview, so a
+click on one of its links is never left to the webview — that would replace
+the app with the link's target. Every click on a link is taken over
+(`src/lib/html-viewer-links.ts`) and becomes one of three things:
+
+| Link | What a click does |
+| --- | --- |
+| `http:`, `https:`, `mailto:` (and `//host/…`, read as `https:`) | Opens in the system browser / mail app (`openUrl`). |
+| `#fragment` | Scrolls the viewer to the element with that `id`, or the `<a name>`. No such element: nothing. `#top` with no element of that name is the top; a bare `#` does nothing. |
+| A relative path (`other-note.md`, `./img/x.png`, `../Notes/x.html`) | Resolved against the folder the HTML file is in. If a file is there and the app has a viewer for its type, it opens as the open document, the same way a click in the sidebar opens it (`notesage:open-file`). Otherwise nothing: no toast, a debug log line. |
+| Anything else: `javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `tel:`, app schemes, a path from the root (`/about`, `~/x`) | Nothing. |
+
+- **A link is not a resource.** With *Block external resources* on, a link
+  keeps its `href`: nothing is fetched until the reader follows it, and then
+  it is the browser that fetches. Everything a page loads by itself (`img`,
+  `link`, `script`, `iframe`, `source`, `srcset`, CSS `url()`, a link's own
+  `ping`, …) is blocked exactly as before.
+- **Which clicks follow.** A plain click, Enter on a focused link, a middle
+  click and a ⌘/Ctrl-click follow the link. A ⇧-click (extending a selection)
+  and an ⌥-click (a download, to WebKit) are cancelled without following.
+  Selecting text is untouched. The webview's own context menu is withheld on
+  a link, because its "Open Link" is the same navigation by another route —
+  so there is no "Copy Link" there yet.
+- **Forms** in the sanitised view do not submit; a submit is a navigation too.
+- **Sandboxed-frame paths** (scripts enabled, unsafe preview). A click there
+  would navigate the *frame*: to a web page, or — for a relative link — to an
+  `htmlpreview://` address that does not exist, leaving it blank. The script
+  already injected for find (`html-find-frame.ts`) cancels the click and posts
+  the `href` to the host, which treats it exactly as above. The sandbox is
+  unchanged (`allow-scripts` only). Left to the framed document: its own
+  `#fragment` links, `javascript:` links, and any click its own script already
+  handled. The message is untrusted — the document's scripts can send it
+  without a click — so the host follows at most one link per half second from
+  a frame, and nothing a click in the sanitised view could not reach.
+- **Known limits.** A relative link is resolved against the file's folder,
+  not against a `<base href>` or the address the page was saved from, so a
+  site-relative link in a capture does nothing. DOMPurify drops an `id` that
+  shadows a DOM property (`title`, `links`, `body`, …), so `#title` finds
+  nothing in the sanitised view. A linked file's own `#fragment` is not
+  carried over when it opens.
+
 ## PDF Viewer
 
 - Powered by pdfjs-dist
 - Text layer search with `highlightTextLayerMatches` utility
 - In-document search (Cmd+F)
+
+### Opening at a quote
+
+A document opened "at a text" (`openFile(..., scrollToText)` — a claim on a
+Knowledge page does this) opens the PDF at that passage: the viewer scrolls to
+its page and marks it. `EditorViewerContainer` reads the pending text from the
+editor store and passes it down as `jumpToText` / `onJumpToTextConsumed` (the
+viewer is also the mobile Reader's, where there is no editor store); the
+viewer takes it once the document is loaded and its pages have their sizes, so
+it works for a PDF that is still loading and for another quote in a document
+that is already open.
+
+- **Same text as Knowledge read.** The page texts come from `extractPageText`
+  (`src/lib/pdf-page-text.ts`), the join find has always used and the one
+  `readPdfText` hands the backend — a quote is looked up in the text it was
+  verified against.
+- **Whitespace does not count.** A quote, the page text and the text layer
+  each space a passage differently (a line break, two spaces, none at a line
+  end, `exam- ple`), so both sides are compared with whitespace removed and
+  case and typographic quotes/dashes folded (`findLooseRanges`), and the match
+  is mapped back to the spans. Find itself is unchanged: literal apart from
+  case.
+- **Fallbacks, then silence.** `quoteCandidates`: the whole quote, its first
+  line (a quote running over a page break — each page is searched on its
+  own), `quoteProbe(quote)`, the first six words. If none is there the
+  document is simply open at the top. The first occurrence wins, as in the
+  backend's verifier.
+- **No find bar.** The passage uses find's `<mark>` pipeline
+  (`mark.pdf-find-highlight.pdf-quote-highlight`, yellow) but not its state:
+  no query, no match count. It is cleared by Escape, by the user's own search,
+  by the next quote and with the document; a find in progress is closed when a
+  quote arrives. It survives the pages being redrawn at another zoom.
+- A jump replaces restoring the reading position for that open.
+- Not covered: the part of a quote that continues on the next page is not
+  marked (the first page's part is).
+
+The pdf.js worker setup (blob: URL workaround for WKWebView) lives in
+`src/lib/pdfjs-worker.ts`, shared by the viewer and `readPdfText`.
 
 ## PPTX Export
 
@@ -346,6 +427,9 @@ View PowerPoint presentations directly in Notesage with high-fidelity slide rend
 | `src-tauri/templates/` | Typst template presets |
 | `src/components/editor/viewers/EpubViewer.tsx` | EPUB reader |
 | `src/components/editor/viewers/PdfViewer.tsx` | PDF viewer |
+| `src/lib/pdf-page-text.ts` | PDF page text (the join find and Knowledge share), literal and whitespace-tolerant matching, quote lookup |
+| `src/lib/pdfjs-worker.ts` | pdf.js worker setup shared by everything that opens a PDF |
+| `src/lib/knowledge/pdf-text.ts` | `readPdfText` — a PDF's text for Knowledge, read with the viewer's engine |
 | `src/components/editor/viewers/DocxViewer.tsx` | DOCX viewer |
 | `src/components/editor/viewers/PptxViewer.tsx` | PPTX slide viewer (orchestrator) |
 | `src/components/editor/viewers/PptxSlideRenderer.tsx` | Slide element renderers (text, image, shape, table, group) |

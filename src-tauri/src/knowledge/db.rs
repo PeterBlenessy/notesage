@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::aliases::{self, AliasError, MAX_ALIAS_HOPS};
 use super::records::{
     self, clean_topic_name, coerce_topic_kind, topic_key, ClaimRecord, RecordError, SourceRecord,
     TopicEntry,
@@ -26,7 +27,7 @@ use crate::index::fs_access::FileAccess;
 /// Bump when a table or column changes. The database is derived, so there are
 /// no migrations: on a mismatch every table is dropped and the next reconcile
 /// rebuilds them from the records.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// A record file that was read and is a digest: its rows are in `sources`.
 const STATE_SOURCE: &str = "source";
@@ -34,7 +35,7 @@ const STATE_SOURCE: &str = "source";
 const STATE_SKIPPED: &str = "skipped";
 /// A record file that was read in full and is not a record. Remembered with
 /// its mtime so it is not read (and warned about) again until it changes.
-const STATE_REJECTED: &str = "rejected";
+pub(crate) const STATE_REJECTED: &str = "rejected";
 /// A record written by a newer build. Never overwritten by this one.
 pub(crate) const STATE_NEWER: &str = "newer";
 /// A record that is in the library but whose content iCloud has not
@@ -128,6 +129,8 @@ pub(crate) struct TopicPageRows {
     pub claims: Vec<ClaimRow>,
     pub sources: Vec<SourceRow>,
     pub related: Vec<RelatedTopic>,
+    /// Names that were merged into this topic.
+    pub merged: Vec<String>,
 }
 
 /// One source's digest, source unresolved.
@@ -191,13 +194,16 @@ pub(crate) struct SyncOutcome {
     pub read: usize,
     /// Records that are not downloaded and have never been read on this Mac:
     /// their sources count as done, but what they say is unknown until iCloud
-    /// delivers them.
+    /// delivers them. Alias files that are not downloaded are listed too.
     pub not_downloaded: Vec<PathBuf>,
+    /// The set of topic merges changed (an alias file arrived, changed or
+    /// went away), so which topic a claim is under may have changed.
+    pub aliases_changed: bool,
 }
 
 impl SyncOutcome {
     pub(crate) fn changed(&self) -> bool {
-        self.added + self.updated + self.removed > 0
+        self.aliases_changed || self.added + self.updated + self.removed > 0
     }
 }
 
@@ -263,6 +269,7 @@ fn remove_source_rows(conn: &Connection, id: &str) -> Result<(), String> {
     )?;
     // Claims, claim_topics and source_topics go with it (ON DELETE CASCADE).
     sql(conn.execute("DELETE FROM sources WHERE id = ?1", [id]), "delete source")?;
+    sql(conn.execute("DELETE FROM skipped WHERE id = ?1", [id]), "delete skip note")?;
     Ok(())
 }
 
@@ -285,18 +292,72 @@ pub(crate) fn remove_orphan_topics(conn: &Connection) -> Result<usize, String> {
     )
 }
 
-/// The topic with this name, created if it does not exist. A topic's identity
-/// is its name without regard to case or spacing; the spelling it was first
-/// seen with is kept. So is its kind, with one exception: `other` is what a
-/// topic gets when nothing said what it is (a claim naming it, an unknown
-/// kind), so the first specific kind replaces it. Without that, which kind a
-/// topic has would depend on the order its sources were read in.
-fn topic_id(conn: &Connection, name: &str, kind: &str) -> Result<Option<i64>, String> {
-    let name = clean_topic_name(name);
-    if name.is_empty() {
-        return Ok(None);
+/// Where the alias with `key` points: the key and the display name of the
+/// topic it was merged into.
+fn alias_target(conn: &Connection, key: &str) -> Result<Option<(String, String)>, String> {
+    sql(
+        // A row whose two keys are the same is a spelling, not a merge.
+        conn.prepare_cached("SELECT into_key, into_name FROM topic_aliases WHERE key = ?1 AND into_key != key")
+            .and_then(|mut stmt| stmt.query_row([key], |row| Ok((row.get(0)?, row.get(1)?))).optional()),
+        "read topic alias",
+    )
+}
+
+/// The spelling the user chose for the topic with `key`, when they chose one
+/// (a rename that changes nothing but case or spacing).
+fn spelling(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    sql(
+        conn.prepare_cached("SELECT into_name FROM topic_aliases WHERE key = ?1 AND into_key = key")
+            .and_then(|mut stmt| stmt.query_row([key], |row| row.get(0)).optional()),
+        "read topic spelling",
+    )
+}
+
+/// The topic `name` stands for once merges are followed: its key and the name
+/// it is shown under. A name nothing was merged away from is its own topic,
+/// in the spelling given.
+///
+/// Merges chain (A into B, B into C) and are followed up to
+/// [`MAX_ALIAS_HOPS`]. Two devices can each merge one name into the other,
+/// and iCloud delivers both files: such a ring has no end to follow to, so
+/// every name in it resolves to the one whose key sorts first. That is the
+/// same answer whichever name the walk started from.
+///
+/// The topic it ends at is named the way the user spelled it, when they
+/// renamed it ([`spelling`]).
+pub(crate) fn canonical_topic(conn: &Connection, name: &str) -> Result<(String, String), String> {
+    let (key, name) = merge_target(conn, name)?;
+    match spelling(conn, &key)? {
+        Some(chosen) => Ok((key, chosen)),
+        None => Ok((key, name)),
     }
+}
+
+/// [`canonical_topic`] before the user's spelling is applied.
+fn merge_target(conn: &Connection, name: &str) -> Result<(String, String), String> {
+    let name = clean_topic_name(name);
     let key = topic_key(&name);
+    let mut walked: Vec<(String, String)> = vec![(key, name)];
+    for _ in 0..MAX_ALIAS_HOPS {
+        let Some(last) = walked.last() else { break };
+        let Some((next_key, next_name)) = alias_target(conn, &last.0)? else { break };
+        if let Some(start) = walked.iter().position(|(key, _)| *key == next_key) {
+            let ring = &walked[start..];
+            let first = ring.iter().min_by(|a, b| a.0.cmp(&b.0)).cloned();
+            return Ok(first.unwrap_or_else(|| walked[0].clone()));
+        }
+        walked.push((next_key, next_name));
+    }
+    Ok(walked.pop().unwrap_or_default())
+}
+
+/// The row of the topic with exactly this key, created if it does not exist.
+/// The spelling it was first seen with is kept. So is its kind, with one
+/// exception: `other` is what a topic gets when nothing said what it is (a
+/// claim naming it, an unknown kind), so the first specific kind replaces it.
+/// Without that, which kind a topic has would depend on the order its sources
+/// were read in.
+fn topic_row(conn: &Connection, key: &str, name: &str, kind: &str) -> Result<i64, String> {
     sql(
         conn.execute(
             "INSERT INTO topics (key, name, kind) VALUES (?1, ?2, ?3)
@@ -306,11 +367,242 @@ fn topic_id(conn: &Connection, name: &str, kind: &str) -> Result<Option<i64>, St
         ),
         "insert topic",
     )?;
-    let id = sql(
-        conn.query_row("SELECT id FROM topics WHERE key = ?1", [&key], |row| row.get(0)),
+    sql(
+        conn.query_row("SELECT id FROM topics WHERE key = ?1", [key], |row| row.get(0)),
         "read topic id",
+    )
+}
+
+/// The topic `name` stands for, created if it does not exist. A topic's
+/// identity is its name without regard to case or spacing, after the merges
+/// the user made ([`canonical_topic`]) are followed.
+fn topic_id(conn: &Connection, name: &str, kind: &str) -> Result<Option<i64>, String> {
+    if clean_topic_name(name).is_empty() {
+        return Ok(None);
+    }
+    let (key, name) = canonical_topic(conn, name)?;
+    Ok(Some(topic_row(conn, &key, &name, kind)?))
+}
+
+/// The spelling the topic with `key` is stored under, when there is one.
+pub(crate) fn topic_name(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    sql(
+        conn.query_row("SELECT name FROM topics WHERE key = ?1", [key], |row| row.get(0))
+            .optional(),
+        "read topic name",
+    )
+}
+
+// ---- Merges ----
+
+/// Move what is filed under a topic that has been merged away to the topic it
+/// is part of now, and drop the merged one. Returns how many topics that was.
+///
+/// This is what makes a merge take effect at once, and for records that
+/// cannot be read again right now (not downloaded). Undoing a merge is the
+/// other direction and cannot be done from the rows: it takes reading the
+/// records again, which [`sync_aliases`] arranges.
+fn apply_aliases(conn: &Connection) -> Result<usize, String> {
+    let merged: Vec<(i64, String, String, String)> = {
+        let mut stmt = sql(
+            conn.prepare(
+                "SELECT t.id, t.key, t.name, t.kind FROM topics t
+                 WHERE t.key IN (SELECT key FROM topic_aliases WHERE into_key != key) ORDER BY t.id",
+            ),
+            "prepare",
+        )?;
+        let rows = sql(
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))),
+            "query merged topics",
+        )?;
+        sql(rows.collect(), "read merged topics")?
+    };
+    let mut moved = 0;
+    for (id, key, name, kind) in merged {
+        let (target_key, target_name) = canonical_topic(conn, &name)?;
+        if target_key == key {
+            continue; // The end of a ring: this is the name the others resolve to.
+        }
+        let target = topic_row(conn, &target_key, &target_name, &kind)?;
+        sql(
+            conn.execute(
+                "INSERT OR IGNORE INTO claim_topics (claim_id, topic_id)
+                 SELECT claim_id, ?2 FROM claim_topics WHERE topic_id = ?1",
+                params![id, target],
+            ),
+            "move claims to the merged topic",
+        )?;
+        sql(
+            conn.execute(
+                "INSERT OR IGNORE INTO source_topics (source_id, topic_id)
+                 SELECT source_id, ?2 FROM source_topics WHERE topic_id = ?1",
+                params![id, target],
+            ),
+            "move sources to the merged topic",
+        )?;
+        // Its links go with it (ON DELETE CASCADE).
+        sql(conn.execute("DELETE FROM topics WHERE id = ?1", [id]), "delete merged topic")?;
+        moved += 1;
+    }
+    // A topic the user renamed is shown the way they spelled it.
+    sql(
+        conn.execute(
+            "UPDATE topics SET name = (
+                SELECT a.into_name FROM topic_aliases a WHERE a.key = topics.key AND a.into_key = a.key
+             )
+             WHERE key IN (SELECT key FROM topic_aliases WHERE into_key = key)",
+            [],
+        ),
+        "apply topic spellings",
     )?;
-    Ok(Some(id))
+    Ok(moved)
+}
+
+/// What [`sync_aliases`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AliasSync {
+    /// The set of merges in the database changed.
+    pub changed: bool,
+    /// Alias files that are not downloaded and have never been read here.
+    pub not_downloaded: Vec<PathBuf>,
+}
+
+/// Bring the merges the database knows in line with the alias files under
+/// `roots`, the way [`sync_records`] does for records: one `stat` per file
+/// when nothing changed, and never a read of a file that is not downloaded.
+///
+/// - A new alias is taken in and applied to the rows at once.
+/// - An alias that is gone, or now says something else, is an undone merge.
+///   The rows cannot be taken apart again, so every digest is marked to be
+///   read again; the record pass that follows does that. A record that is
+///   not downloaded then keeps its topics as they were until it arrives.
+/// - An alias that is not downloaded keeps the merge it had here; one that
+///   was never read here is asked for and applied when it arrives.
+/// - A file that is not an alias, or was written by a newer build, is no
+///   merge.
+pub(crate) fn sync_aliases(conn: &Connection, roots: &[PathBuf], fs: &dyn FileAccess) -> Result<AliasSync, String> {
+    let known: HashMap<String, (String, i64)> = {
+        let mut stmt = sql(conn.prepare("SELECT id, root, file_mtime FROM topic_aliases"), "prepare")?;
+        let rows = sql(
+            stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))),
+            "query topic aliases",
+        )?;
+        sql(rows.collect(), "read topic aliases")?
+    };
+
+    let listing = aliases::list(roots, fs);
+    let mut outcome = AliasSync::default();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut taken: Vec<(&aliases::ListedAlias, aliases::AliasRecord)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for item in &listing.files {
+        seen.insert(item.id.as_str());
+        let row = known.get(&item.id);
+        if item.dataless {
+            if row.is_none() {
+                outcome.not_downloaded.push(item.file.clone());
+            }
+            continue;
+        }
+        if row.is_some_and(|(root, mtime)| *root == item.root && *mtime == item.mtime_ns) {
+            continue;
+        }
+        match aliases::read_alias(&item.file, fs) {
+            Ok(alias) => taken.push((item, alias)),
+            // Says nothing about the alias: what is known of it stays.
+            Err(AliasError::Unreadable(error)) => {
+                log::debug!(target: "notesage::knowledge",
+                    "Topic alias {} could not be read: {}", item.file.display(), error);
+            }
+            Err(error) => {
+                if row.is_some() {
+                    log::warn!(target: "notesage::knowledge",
+                        "Topic alias {} is no longer one: {}", item.file.display(), error);
+                    dropped.push(item.id.clone());
+                } else {
+                    log::debug!(target: "notesage::knowledge",
+                        "Ignoring {}: {}", item.file.display(), error);
+                }
+            }
+        }
+    }
+    for (id, (root, _)) in &known {
+        if !seen.contains(id.as_str()) && !listing.unlisted_roots.contains(root) {
+            dropped.push(id.clone());
+        }
+    }
+    if taken.is_empty() && dropped.is_empty() {
+        return Ok(outcome);
+    }
+
+    in_transaction(conn, || {
+        let mut undone = !dropped.is_empty();
+        for id in &dropped {
+            sql(conn.execute("DELETE FROM topic_aliases WHERE id = ?1", [id]), "delete topic alias")?;
+        }
+        for (item, alias) in &taken {
+            let key = topic_key(&alias.name);
+            let into_key = topic_key(&alias.into);
+            let before: Option<String> = sql(
+                conn.query_row("SELECT into_key FROM topic_aliases WHERE id = ?1", [&item.id], |row| row.get(0))
+                    .optional(),
+                "read topic alias",
+            )?;
+            // The same merge under a new modification time changes nothing.
+            if before.as_ref().is_some_and(|before| *before != into_key) {
+                undone = true;
+            }
+            sql(
+                conn.execute(
+                    "INSERT INTO topic_aliases (id, root, file_mtime, key, name, into_key, into_name, merged_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        root = excluded.root,
+                        file_mtime = excluded.file_mtime,
+                        key = excluded.key,
+                        name = excluded.name,
+                        into_key = excluded.into_key,
+                        into_name = excluded.into_name,
+                        merged_at = excluded.merged_at",
+                    params![item.id, item.root, item.mtime_ns, key, alias.name, into_key, alias.into, alias.merged_at],
+                ),
+                "upsert topic alias",
+            )?;
+        }
+        if undone {
+            sql(
+                conn.execute(
+                    "UPDATE records SET record_mtime = ?1 WHERE state = ?2",
+                    params![UNREAD_MTIME, STATE_SOURCE],
+                ),
+                "mark records to be read again",
+            )?;
+        }
+        apply_aliases(conn)?;
+        remove_orphan_topics(conn)?;
+        Ok(())
+    })?;
+    log::info!(target: "notesage::knowledge",
+        "Topic merges reconciled: {} read, {} gone", taken.len(), dropped.len());
+    outcome.changed = true;
+    Ok(outcome)
+}
+
+/// The names merged into the topic with `key`, directly or through another
+/// merged name, in alphabetical order.
+pub(crate) fn merged_names(conn: &Connection, key: &str) -> Result<Vec<String>, String> {
+    let all: Vec<String> = {
+        let mut stmt = sql(conn.prepare("SELECT name FROM topic_aliases ORDER BY key"), "prepare")?;
+        let rows = sql(stmt.query_map([], |row| row.get::<_, String>(0)), "query topic aliases")?;
+        sql(rows.collect(), "read topic aliases")?
+    };
+    let mut names = Vec::new();
+    for name in all {
+        if topic_key(&name) != key && canonical_topic(conn, &name)?.0 == key {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 fn set_record_state(
@@ -361,8 +653,16 @@ pub(crate) fn upsert_record(
     let record = &records::clamped(record);
     remove_source_rows(conn, &record.id)?;
 
-    if record.skipped.is_some() {
-        return set_record_state(conn, &record.id, root, &record.path, mtime, STATE_SKIPPED);
+    if let Some(reason) = &record.skipped {
+        set_record_state(conn, &record.id, root, &record.path, mtime, STATE_SKIPPED)?;
+        sql(
+            conn.execute(
+                "INSERT OR REPLACE INTO skipped (id, title, reason, skipped_at) VALUES (?1, ?2, ?3, ?4)",
+                params![record.id, record.title, reason, record.digested_at],
+            ),
+            "insert skip note",
+        )?;
+        return Ok(());
     }
     set_record_state(conn, &record.id, root, &record.path, mtime, STATE_SOURCE)?;
 
@@ -538,6 +838,10 @@ pub(crate) fn sync_records_with(
     roots: &[PathBuf],
     fs: &dyn FileAccess,
 ) -> Result<SyncOutcome, String> {
+    // The merges first: an undone one marks every digest to be read again,
+    // which the listing below then finds changed.
+    let alias_sync = sync_aliases(conn, roots, fs)?;
+
     struct Known {
         root: String,
         mtime: i64,
@@ -655,7 +959,9 @@ pub(crate) fn sync_records_with(
             .iter()
             .filter(|item| known.get(&item.id).is_none_or(|row| row.state == STATE_NOT_DOWNLOADED))
             .map(|item| item.file.clone())
+            .chain(alias_sync.not_downloaded)
             .collect(),
+        aliases_changed: alias_sync.changed,
         ..SyncOutcome::default()
     };
     if pending.is_empty() && gone.is_empty() && unknown_evicted.is_empty() {
@@ -720,7 +1026,7 @@ pub(crate) fn sync_records_with(
         Ok(())
     })?;
 
-    if outcome.changed() {
+    if outcome.added + outcome.updated + outcome.removed > 0 {
         log::info!(target: "notesage::knowledge",
             "Knowledge records reconciled: {} added, {} updated, {} removed ({} read)",
             outcome.added, outcome.updated, outcome.removed, outcome.read);
@@ -818,6 +1124,33 @@ pub(crate) fn topic_names(conn: &Connection, limit: u32) -> Result<Vec<String>, 
     Ok(topics(conn, None, limit)?.into_iter().map(|t| t.name).collect())
 }
 
+/// [`topic_names`], without the topics that only the sources in `withheld`
+/// speak of.
+pub(crate) fn topic_names_without(
+    conn: &Connection,
+    limit: u32,
+    withheld: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut stmt = sql(
+        conn.prepare("SELECT t.name, st.source_id FROM source_topics st JOIN topics t ON t.id = st.topic_id"),
+        "prepare",
+    )?;
+    let rows = sql(
+        stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))),
+        "query topic sources",
+    )?;
+    let mut open: HashSet<String> = HashSet::new();
+    for row in rows {
+        let (name, source_id) = sql(row, "read topic sources")?;
+        if !withheld.contains(&source_id) {
+            open.insert(name);
+        }
+    }
+    // Every topic, so that the limit counts the ones that are left.
+    let names = topic_names(conn, u32::MAX)?;
+    Ok(names.into_iter().filter(|name| open.contains(name)).take(limit as usize).collect())
+}
+
 fn claim_topic_names(conn: &Connection, claim_id: i64) -> Result<Vec<String>, String> {
     let mut stmt = sql(
         conn.prepare_cached(
@@ -837,18 +1170,21 @@ const RELATED_TOPICS: u32 = 20;
 /// source's digest lists them), its sources (newest first) and the topics it
 /// shares sources with (most shared first). `None` when there is no such
 /// topic. The name is matched like a topic's identity: without regard to case
-/// or spacing.
+/// or spacing, and after merges are followed.
 pub(crate) fn topic_page(conn: &Connection, name: &str) -> Result<Option<TopicPageRows>, String> {
+    // A name that was merged away opens the topic it is part of.
+    let (key, _) = canonical_topic(conn, name)?;
     let found: Option<(i64, String, String)> = sql(
         conn.query_row(
             "SELECT id, name, kind FROM topics WHERE key = ?1",
-            [topic_key(name)],
+            [&key],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional(),
         "read topic",
     )?;
     let Some((topic, name, kind)) = found else { return Ok(None) };
+    let merged = merged_names(conn, &key)?;
 
     let mut claims: Vec<ClaimRow> = Vec::new();
     {
@@ -923,7 +1259,7 @@ pub(crate) fn topic_page(conn: &Connection, name: &str) -> Result<Option<TopicPa
         sql(rows.collect(), "read related topics")?
     };
 
-    Ok(Some(TopicPageRows { name, kind, claims, sources, related }))
+    Ok(Some(TopicPageRows { name, kind, claims, sources, related, merged }))
 }
 
 /// The digested source with this id.
@@ -1020,15 +1356,52 @@ pub(crate) fn source_brief(conn: &Connection, source: &SourceRow) -> Result<Sour
     })
 }
 
+/// An FTS5 query that matches a claim containing any of the words of
+/// `input`. Words are what is left when everything that is not a letter or a
+/// digit is taken as a separator, so nothing of the input reaches FTS5 as
+/// syntax. One-character words are left out, as are repeats. Empty when no
+/// word is left.
+fn any_word_query(input: &str) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    for word in input.split(|c: char| !c.is_alphanumeric()) {
+        if word.chars().count() < 2 || !seen.insert(word.to_lowercase()) {
+            continue;
+        }
+        parts.push(format!("\"{}\"", word));
+        if parts.len() == MAX_ANY_WORDS {
+            break;
+        }
+    }
+    parts.join(" OR ")
+}
+
+/// A question asked in a sentence has many words; past this many the rest
+/// add cost and no precision.
+const MAX_ANY_WORDS: usize = 24;
+
 /// Full-text search over claims (their text, their quote and their source's
-/// title), best match first. The query is built by the index's
-/// `build_fts_query`: every word must match, the last one as a prefix. An
-/// empty query, or one FTS5 cannot make sense of, finds nothing.
-pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<ClaimRow>, String> {
+/// title), best match first.
+///
+/// Normally the query is built by the index's `build_fts_query`: every word
+/// must match, the last one as a prefix, which is what a search box wants.
+/// With `match_any` a claim matches when it has any of the words, and the
+/// ranking puts those with more (and rarer) of them first: that is for a
+/// question asked in a sentence, where demanding every word finds nothing.
+///
+/// An empty query, or one FTS5 cannot make sense of, finds nothing.
+pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool) -> Result<Vec<ClaimRow>, String> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let fts_query = crate::index::queries::build_fts_query(query);
+    let fts_query = if match_any {
+        any_word_query(query)
+    } else {
+        crate::index::queries::build_fts_query(query)
+    };
+    if fts_query.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut stmt = sql(
         conn.prepare(&format!(
@@ -1074,8 +1447,155 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<C
     Ok(hits)
 }
 
+// ---- Remembered file hashes ----
+
+/// A file's content hash and the stat it was computed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileHash {
+    pub path: String,
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub id: String,
+    pub title: Option<String>,
+}
+
+/// More remembered hashes than this and the table is emptied: it is a cache,
+/// and nothing removes the rows of files that are gone.
+const MAX_FILE_HASHES: i64 = 20_000;
+
+/// The remembered hashes, at most `limit`.
+pub(crate) fn file_hashes(conn: &Connection, limit: usize) -> Result<Vec<FileHash>, String> {
+    let count: i64 = sql(conn.query_row("SELECT COUNT(*) FROM file_hashes", [], |row| row.get(0)), "count")?;
+    if count > MAX_FILE_HASHES {
+        sql(conn.execute("DELETE FROM file_hashes", []), "empty file hashes")?;
+        return Ok(Vec::new());
+    }
+    let mut stmt = sql(conn.prepare("SELECT path, mtime, size, id, title FROM file_hashes LIMIT ?1"), "prepare")?;
+    let rows = sql(
+        stmt.query_map([limit as i64], |row| {
+            Ok(FileHash {
+                path: row.get(0)?,
+                mtime_ns: row.get(1)?,
+                size: row.get(2)?,
+                id: row.get(3)?,
+                title: row.get(4)?,
+            })
+        }),
+        "query file hashes",
+    )?;
+    sql(rows.collect(), "read file hashes")
+}
+
+/// Remember a file's hash. A title that is known is not replaced by none.
+pub(crate) fn put_file_hash(conn: &Connection, hash: &FileHash) -> Result<(), String> {
+    sql(
+        conn.execute(
+            "INSERT INTO file_hashes (path, mtime, size, id, title) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET
+                title = CASE
+                    WHEN excluded.title IS NULL AND file_hashes.id = excluded.id THEN file_hashes.title
+                    ELSE excluded.title
+                END,
+                mtime = excluded.mtime,
+                size = excluded.size,
+                id = excluded.id",
+            params![hash.path, hash.mtime_ns, hash.size, hash.id, hash.title],
+        ),
+        "remember file hash",
+    )?;
+    Ok(())
+}
+
+// ---- Health ----
+
+/// Every digested source with how many claims it has, newest first.
+pub(crate) fn all_sources(conn: &Connection) -> Result<Vec<(SourceRow, u32)>, String> {
+    let mut stmt = sql(
+        conn.prepare(&format!(
+            "SELECT {SOURCE_COLUMNS}, (SELECT COUNT(*) FROM claims c WHERE c.source_id = s.id)
+             FROM sources s ORDER BY s.digested_at DESC, s.id ASC"
+        )),
+        "prepare",
+    )?;
+    let rows = sql(
+        stmt.query_map([], |row| Ok((source_from_row(row, 0)?, row.get::<_, u32>(10)?))),
+        "query sources",
+    )?;
+    sql(rows.collect(), "read sources")
+}
+
+/// A source that was set aside instead of digested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkippedRow {
+    pub id: String,
+    /// Where its document was when it was set aside; `None` when the record
+    /// has no path this build follows.
+    pub abs_path: Option<String>,
+    pub title: String,
+    pub reason: String,
+    pub skipped_at: String,
+}
+
+/// The sources that were set aside, newest first.
+pub(crate) fn skipped_sources(conn: &Connection) -> Result<Vec<SkippedRow>, String> {
+    let mut stmt = sql(
+        conn.prepare(
+            "SELECT r.id, r.abs_path, COALESCE(k.title, ''), COALESCE(k.reason, ''), COALESCE(k.skipped_at, '')
+             FROM records r LEFT JOIN skipped k ON k.id = r.id
+             WHERE r.state = ?1
+             ORDER BY COALESCE(k.skipped_at, '') DESC, r.id ASC",
+        ),
+        "prepare",
+    )?;
+    let rows = sql(
+        stmt.query_map([STATE_SKIPPED], |row| {
+            Ok(SkippedRow {
+                id: row.get(0)?,
+                abs_path: Some(row.get::<_, String>(1)?).filter(|path| !path.is_empty()),
+                title: row.get(2)?,
+                reason: row.get(3)?,
+                skipped_at: row.get(4)?,
+            })
+        }),
+        "query skipped sources",
+    )?;
+    sql(rows.collect(), "read skipped sources")
+}
+
+/// How many record files are in each state (`source`, `skipped`, `rejected`,
+/// `newer`, `not-downloaded`, `unreadable`).
+pub(crate) fn record_states(conn: &Connection) -> Result<HashMap<String, u32>, String> {
+    let mut stmt = sql(conn.prepare("SELECT state, COUNT(*) FROM records GROUP BY state"), "prepare")?;
+    let rows = sql(
+        stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))),
+        "query record states",
+    )?;
+    sql(rows.collect(), "read record states")
+}
+
+/// Every merge the database knows: the merged name and the topic it is part
+/// of now (after following further merges), by merged name.
+pub(crate) fn merges(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let names: Vec<String> = {
+        let mut stmt = sql(conn.prepare("SELECT name FROM topic_aliases ORDER BY key"), "prepare")?;
+        let rows = sql(stmt.query_map([], |row| row.get::<_, String>(0)), "query topic aliases")?;
+        sql(rows.collect(), "read topic aliases")?
+    };
+    let mut merges = Vec::new();
+    for name in names {
+        let (key, into) = canonical_topic(conn, &name)?;
+        if key != topic_key(&name) {
+            merges.push((name, into));
+        }
+    }
+    Ok(merges)
+}
+
 const DROP_SQL: &str = "
+DROP TABLE IF EXISTS file_hashes;
 DROP TABLE IF EXISTS claims_fts;
+DROP TABLE IF EXISTS topic_aliases;
+DROP TABLE IF EXISTS skipped;
 DROP TABLE IF EXISTS claim_topics;
 DROP TABLE IF EXISTS source_topics;
 DROP TABLE IF EXISTS claims;
@@ -1085,6 +1605,17 @@ DROP TABLE IF EXISTS records;
 ";
 
 const SCHEMA_SQL: &str = "
+-- Content hashes of files the index does not keep one for (PDFs, files it
+-- has not reached), with the stat they were computed at, so a file is read
+-- for its hash once per version and not once per launch.
+CREATE TABLE IF NOT EXISTS file_hashes (
+    path TEXT PRIMARY KEY,
+    mtime INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    title TEXT
+);
+
 -- One row per record file that has been looked at: what the reconcile
 -- compares against (root + modification time) and what makes a source 'done'.
 -- state: source (a digest, its rows are in `sources`), skipped (a 'do not
@@ -1155,6 +1686,31 @@ CREATE TABLE source_topics (
     PRIMARY KEY (source_id, topic_id)
 ) WITHOUT ROWID;
 CREATE INDEX idx_source_topics_topic ON source_topics(topic_id);
+
+-- Why a skipped source was skipped, for the health check. One row per record
+-- whose state is 'skipped'; where its document was is in `records`.
+CREATE TABLE skipped (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    skipped_at TEXT NOT NULL DEFAULT ''
+);
+
+-- The merges the user made: the topic with `key` is part of the one with
+-- `into_key`. One row per alias file (aliases.rs); id is the file's name,
+-- root and file_mtime are what the reconcile compares. Followed
+-- transitively when a topic is resolved.
+CREATE TABLE topic_aliases (
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    file_mtime INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    into_key TEXT NOT NULL,
+    into_name TEXT NOT NULL,
+    merged_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_topic_aliases_key ON topic_aliases(key);
 
 -- Full text over the claims, keyed by claims.id. Not contentless: it keeps
 -- its own copy of the three columns, so it can be joined and deleted from
@@ -1512,7 +2068,7 @@ pub(crate) mod tests {
         b.title = "Policy notes on housing".to_string();
         put(&conn, &b);
 
-        let hits = search(&conn, "policy", 10).unwrap();
+        let hits = search(&conn, "policy", 10, false).unwrap();
         assert_eq!(hits.len(), 2);
         // Matched in the claim text: ahead of the claim matched by its source's title.
         assert_eq!(hits[0].text, "The policy rate was left unchanged.");
@@ -1521,26 +2077,26 @@ pub(crate) mod tests {
         assert_eq!(hits[1].text, "Housing starts fell.");
 
         // By quote, with a non-ASCII word; by prefix of the last word; stemmed.
-        assert_eq!(search(&conn, "långsamt", 10).unwrap()[0].text, "Inflation is falling slowly.");
-        assert_eq!(search(&conn, "unchang", 10).unwrap().len(), 1);
-        assert_eq!(search(&conn, "rates", 10).unwrap().len(), 1);
+        assert_eq!(search(&conn, "långsamt", 10, false).unwrap()[0].text, "Inflation is falling slowly.");
+        assert_eq!(search(&conn, "unchang", 10, false).unwrap().len(), 1);
+        assert_eq!(search(&conn, "rates", 10, false).unwrap().len(), 1);
         // Every word must match.
-        assert_eq!(search(&conn, "policy unchanged", 10).unwrap().len(), 1);
-        assert!(search(&conn, "policy zebra", 10).unwrap().is_empty());
+        assert_eq!(search(&conn, "policy unchanged", 10, false).unwrap().len(), 1);
+        assert!(search(&conn, "policy zebra", 10, false).unwrap().is_empty());
         // By title: every claim of that source.
-        assert_eq!(search(&conn, "monetary", 10).unwrap().len(), 2);
-        assert_eq!(search(&conn, "monetary", 1).unwrap().len(), 1);
+        assert_eq!(search(&conn, "monetary", 10, false).unwrap().len(), 2);
+        assert_eq!(search(&conn, "monetary", 1, false).unwrap().len(), 1);
     }
 
     #[test]
     fn an_empty_or_unusable_query_finds_nothing() {
         let (_dir, conn) = open_temp();
         put(&conn, &record_with(&id_of(1), "a.md", "2026-01-01T00:00:00Z", &[], &[("A claim about something.", &[])]));
-        assert!(search(&conn, "", 10).unwrap().is_empty());
-        assert!(search(&conn, "   \n\t", 10).unwrap().is_empty());
+        assert!(search(&conn, "", 10, false).unwrap().is_empty());
+        assert!(search(&conn, "   \n\t", 10, false).unwrap().is_empty());
         for odd in ["\"", "*", "()", "AND", "a\"b", "-", "NEAR(", "claim OR"] {
             // Must not be an error, whatever it finds.
-            search(&conn, odd, 10).unwrap_or_else(|e| panic!("{:?}: {}", odd, e));
+            search(&conn, odd, 10, false).unwrap_or_else(|e| panic!("{:?}: {}", odd, e));
         }
     }
 
@@ -1560,7 +2116,7 @@ pub(crate) mod tests {
         assert_eq!(topic_names(&conn, 10).unwrap(), vec!["Shared"]);
         assert_eq!(count(&conn, "claims_fts"), 1);
         assert_eq!(count(&conn, "records"), 1);
-        assert!(search(&conn, "claim a", 10).unwrap().iter().all(|h| h.text != "claim a"));
+        assert!(search(&conn, "claim a", 10, false).unwrap().iter().all(|h| h.text != "claim a"));
         assert!(!known_ids(&conn).unwrap().contains(&id_of(1)));
     }
 
@@ -1697,7 +2253,7 @@ pub(crate) mod tests {
         assert_eq!(topic_names(&conn, 10).unwrap(), vec!["New Topic"]);
         assert!(source_by_id(&conn, &id_of(2)).unwrap().is_none());
         assert!(!known_ids(&conn).unwrap().contains(&id_of(2)));
-        assert_eq!(search(&conn, "claim", 10).unwrap().len(), 2);
+        assert_eq!(search(&conn, "claim", 10, false).unwrap().len(), 2);
         assert_eq!(sync_records(&conn, &roots).unwrap(), SyncOutcome::default());
     }
 
@@ -1971,5 +2527,111 @@ pub(crate) mod tests {
         assert_eq!(overview(&conn).unwrap(), KnowledgeOverview { sources: 1, topics: 1, claims: 1 });
         // The skip marker came back too.
         assert_eq!(known_ids(&conn).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_merge_that_is_not_downloaded_is_never_read_and_applies_when_it_arrives() {
+        let (_db, conn) = open_temp();
+        let lib = tempfile::tempdir().unwrap();
+        let roots = vec![lib.path().to_path_buf()];
+        write(lib.path(), &record_with(&id_of(1), "a.md", "2026-01-01T00:00:00Z", &[("The Riksbank", "organization")], &[("claim a", &["The Riksbank"])]));
+        write(lib.path(), &record_with(&id_of(2), "b.md", "2026-01-02T00:00:00Z", &[("Riksbanken", "organization")], &[("claim b", &["Riksbanken"])]));
+        let alias = aliases::write_alias(
+            lib.path(),
+            &aliases::AliasRecord {
+                version: aliases::ALIAS_VERSION,
+                name: "The Riksbank".to_string(),
+                into: "Riksbanken".to_string(),
+                merged_at: "2026-12-19T10:00:00Z".to_string(),
+            },
+        )
+        .unwrap();
+        // The fake panics if an evicted file is read: that would download it.
+        let fs = FakeFs::default();
+        fs.evict(&alias);
+
+        // Made on another Mac and not here yet: asked for, and no merge so far.
+        let outcome = sync_records_with(&conn, &roots, &fs).unwrap();
+        assert_eq!(outcome.not_downloaded, vec![alias.clone()]);
+        assert!(!outcome.aliases_changed);
+        assert_eq!(overview(&conn).unwrap().topics, 2);
+        assert_eq!(canonical_topic(&conn, "the riksbank").unwrap().1, "the riksbank");
+        assert_eq!(sync_records_with(&conn, &roots, &fs).unwrap().not_downloaded.len(), 1);
+
+        // It arrives: applied to the rows without reading a record again.
+        fs.deliver(&alias);
+        let outcome = sync_records_with(&conn, &roots, &fs).unwrap();
+        assert!(outcome.aliases_changed && outcome.changed());
+        assert_eq!((outcome.read, outcome.not_downloaded.len()), (0, 0));
+        assert_eq!(overview(&conn).unwrap().topics, 1);
+        let page = topic_page(&conn, "The Riksbank").unwrap().unwrap();
+        assert_eq!((page.name.as_str(), page.claims.len(), page.sources.len()), ("Riksbanken", 2, 2));
+        assert_eq!(page.merged, vec!["The Riksbank"]);
+        assert_eq!(merges(&conn).unwrap(), vec![("The Riksbank".to_string(), "Riksbanken".to_string())]);
+        assert_eq!(sync_records_with(&conn, &roots, &fs).unwrap(), SyncOutcome::default());
+
+        // Evicted after it was read: the merge it made here stands, and it
+        // is not something this Mac is waiting for.
+        fs.evict(&alias);
+        assert_eq!(sync_records_with(&conn, &roots, &fs).unwrap(), SyncOutcome::default());
+        assert_eq!(overview(&conn).unwrap().topics, 1);
+
+        // Gone: undone, by reading the digests again.
+        fs.deliver(&alias);
+        std::fs::remove_file(&alias).unwrap();
+        let outcome = sync_records_with(&conn, &roots, &fs).unwrap();
+        assert!(outcome.aliases_changed);
+        assert_eq!(outcome.read, 2);
+        assert_eq!(overview(&conn).unwrap().topics, 2);
+        assert!(merges(&conn).unwrap().is_empty());
+        assert_eq!(sync_records_with(&conn, &roots, &fs).unwrap(), SyncOutcome::default());
+    }
+
+    #[test]
+    fn a_merge_is_undone_for_the_records_that_can_be_read_and_later_for_the_rest() {
+        let (_db, conn) = open_temp();
+        let lib = tempfile::tempdir().unwrap();
+        let roots = vec![lib.path().to_path_buf()];
+        let a = write(lib.path(), &record_with(&id_of(1), "a.md", "2026-01-01T00:00:00Z", &[("The Riksbank", "organization")], &[("claim a", &["The Riksbank"])]));
+        write(lib.path(), &record_with(&id_of(2), "b.md", "2026-01-02T00:00:00Z", &[("Riksbanken", "organization")], &[("claim b", &["Riksbanken"])]));
+        let alias = aliases::write_alias(
+            lib.path(),
+            &aliases::AliasRecord {
+                version: aliases::ALIAS_VERSION,
+                name: "The Riksbank".to_string(),
+                into: "Riksbanken".to_string(),
+                merged_at: String::new(),
+            },
+        )
+        .unwrap();
+        let fs = FakeFs::default();
+        sync_records_with(&conn, &roots, &fs).unwrap();
+        assert_eq!(overview(&conn).unwrap().topics, 1);
+
+        // The merge is taken away while one of the records is not on this Mac.
+        fs.evict(&a);
+        std::fs::remove_file(&alias).unwrap();
+        let outcome = sync_records_with(&conn, &roots, &fs).unwrap();
+        assert!(outcome.aliases_changed);
+        // Its source keeps the topic it had; nothing of it is lost or read.
+        assert_eq!(overview(&conn).unwrap(), KnowledgeOverview { sources: 2, topics: 1, claims: 2 });
+        assert_eq!(topic_page(&conn, "Riksbanken").unwrap().unwrap().claims.len(), 2);
+
+        // It arrives: read again, and filed under its own name.
+        fs.deliver(&a);
+        sync_records_with(&conn, &roots, &fs).unwrap();
+        assert_eq!(overview(&conn).unwrap().topics, 2);
+        assert_eq!(topic_page(&conn, "The Riksbank").unwrap().unwrap().claims.len(), 1);
+        assert_eq!(topic_page(&conn, "Riksbanken").unwrap().unwrap().claims.len(), 1);
+    }
+
+    #[test]
+    fn any_word_queries_are_built_from_words_only() {
+        assert_eq!(any_word_query("What did the Fed do?"), "\"What\" OR \"did\" OR \"the\" OR \"Fed\" OR \"do\"");
+        assert_eq!(any_word_query("rate RATE Rate"), "\"rate\"");
+        assert_eq!(any_word_query("a \" ) * - I"), "");
+        assert_eq!(any_word_query("räntan-höjning"), "\"räntan\" OR \"höjning\"");
+        let many: String = (0..100).map(|i| format!("word{} ", i)).collect();
+        assert_eq!(any_word_query(&many).matches(" OR ").count(), MAX_ANY_WORDS - 1);
     }
 }

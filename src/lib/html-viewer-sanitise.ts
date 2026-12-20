@@ -20,10 +20,23 @@ export const HTML_VIEWER_PURIFY_CONFIG = {
   FORBID_TAGS: ["script", "iframe", "object", "embed"],
 } as const;
 
+/**
+ * Elements whose `href` is a link the reader follows on purpose, not a
+ * resource the page loads by itself. Their `href` survives "block external
+ * resources": nothing is fetched until the reader clicks, and a click never
+ * navigates the webview — the viewer hands it to the system browser instead
+ * (see `html-viewer-links.ts`). Every other `href` (`<link>`, `<base>`, SVG
+ * `<image>` / `<use>`, …) is a load, and is still removed.
+ */
+const FOLLOWED_LINK_TAGS: ReadonlySet<string> = new Set(["a", "area"]);
+
 // Strip attributes containing external (http/https) URLs from a raw HTML string.
 // Applied before content reaches any render path when blockExternal is ON,
 // so the guarantee holds for the sanitised-div, allowScripts iframe, and
 // unsafe-preview iframe paths equally.
+//
+// The one exception is the `href` of a link (`<a>`, `<area>`): see
+// FOLLOWED_LINK_TAGS.
 export function stripExternalResources(html: string): string {
   // Preserve DOCTYPE — DOMParser strips it from outerHTML serialisation.
   const doctypeMatch = html.match(/^(\s*<!DOCTYPE[^>]*>)/i);
@@ -39,6 +52,7 @@ export function stripExternalResources(html: string): string {
     if (val && externalPattern.test(val)) el.removeAttribute("src");
   }
   for (const el of Array.from(doc.querySelectorAll("[href]"))) {
+    if (FOLLOWED_LINK_TAGS.has(el.localName)) continue;
     const val = el.getAttribute("href");
     if (val && externalPattern.test(val)) el.removeAttribute("href");
   }

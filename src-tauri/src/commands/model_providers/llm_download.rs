@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::commands::hf_account::{self, HfAccount};
 use crate::commands::model_management::CatalogEntry;
 use crate::commands::transcribe::model_download::{
-    download_with_resume, remove_temp_files_except, DownloadSpec, Tuning, CANCELLED, GGUF_MAGIC,
+    discard_partial, download_with_resume, remove_temp_files_except, DownloadSpec, Tuning, CANCELLED, GGUF_MAGIC,
 };
 
 /// Where the download of `filename` is kept until it is complete. A failed
@@ -72,7 +72,7 @@ async fn download_file(
             // failure keeps the partial file, and the next attempt continues
             // from it.
             if e == CANCELLED {
-                let _ = tokio::fs::remove_file(&spec.temp_path).await;
+                discard_partial(&spec.temp_path).await;
             }
             Err(e)
         }
@@ -134,6 +134,7 @@ pub fn remove_unresumable_partial_files(models_dir: &Path, filenames: &[String])
 mod tests {
     use super::*;
     use crate::commands::hf_account::test_support::{account_for, serve, MockRequest, MockResponse, MockServer};
+    use crate::commands::transcribe::model_download::validator_path;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -311,10 +312,14 @@ mod tests {
         let entry = catalog_entry(&server, false);
         let partial = partial_path(dir.path(), &entry.filename);
         std::fs::write(&partial, &body[..40_000]).unwrap();
+        // The record of which version those bytes are.
+        let record = validator_path(&partial);
+        std::fs::write(&record, "etag \"v1\"").unwrap();
 
         let (result, _) = run(dir.path(), &entry, &account, &AtomicBool::new(false)).await;
         assert_eq!(result.unwrap_err(), "Download failed with status: 503");
         assert_eq!(std::fs::metadata(&partial).unwrap().len(), 40_000);
+        assert!(record.exists(), "a kept partial file keeps the record of its version");
 
         // A server that accepts the connection and never answers, so the
         // download is still waiting when the cancel arrives.
@@ -335,6 +340,74 @@ mod tests {
         assert_eq!(result.unwrap_err(), "Download cancelled");
         assert!(started.elapsed() < Duration::from_secs(4), "cancel waited for the server");
         assert!(!partial.exists(), "a cancelled download leaves nothing behind");
+        assert!(!record.exists(), "nor the record of the version it held");
+    }
+
+    /// The repository's file was replaced between two attempts (a re-upload
+    /// of the same quantisation is routine). Nothing pins a GGUF by hash, so
+    /// before versions were recorded the new file's tail went after the old
+    /// file's head, and the result still began with "GGUF".
+    #[tokio::test]
+    async fn a_model_replaced_on_the_hub_is_fetched_again_not_spliced_onto_the_old_one() {
+        let old = gguf(400_000);
+        let new: Vec<u8> = {
+            let mut body: Vec<u8> = old.iter().map(|b| b ^ 0x5a).collect();
+            body[..4].copy_from_slice(&GGUF_MAGIC);
+            body
+        };
+        let serving = new.clone();
+        let server = serve(move |request| {
+            if request.header("authorization") != Some("Bearer good") {
+                return MockResponse::status(401);
+            }
+            // As a CDN does: a conditional range for another version of the
+            // file is answered with the whole of this one.
+            let stale = request.header("if-range").is_some_and(|tag| tag != "\"new\"");
+            let response = if stale { MockResponse::bytes(200, serving.clone()) } else { ranged(request, &serving) };
+            response.header("ETag", "\"new\"")
+        });
+        let account = account_for(&server, Some("good"));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = catalog_entry(&server, false);
+        let partial = partial_path(dir.path(), &entry.filename);
+        std::fs::write(&partial, &old[..150_000]).unwrap();
+        std::fs::write(validator_path(&partial), "etag \"old\"").unwrap();
+
+        let (result, seen) = run(dir.path(), &entry, &account, &AtomicBool::new(false)).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(std::fs::read(dir.path().join(&entry.filename)).unwrap(), new);
+        assert_eq!(seen.first(), Some(&(0, 400_000)), "the download starts again from nothing");
+        assert!(!partial.exists() && !validator_path(&partial).exists());
+
+        // The condition travels with the token, on the one request made.
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("range"), Some("bytes=150000-"));
+        assert_eq!(requests[0].header("if-range"), Some("\"old\""));
+        assert_eq!(requests[0].header("authorization"), Some("Bearer good"));
+    }
+
+    /// The same file, continued: the record is what makes the request
+    /// conditional, and an unchanged file is not downloaded twice.
+    #[tokio::test]
+    async fn an_unchanged_model_is_continued_under_the_condition_that_it_is_unchanged() {
+        let body = gguf(400_000);
+        let serving = body.clone();
+        let server = serve(move |request| ranged(request, &serving).header("ETag", "\"v1\""));
+        let account = account_for(&server, Some("good"));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = catalog_entry(&server, false);
+        let partial = partial_path(dir.path(), &entry.filename);
+        std::fs::write(&partial, &body[..150_000]).unwrap();
+        std::fs::write(validator_path(&partial), "etag \"v1\"").unwrap();
+
+        let (result, seen) = run(dir.path(), &entry, &account, &AtomicBool::new(false)).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(std::fs::read(dir.path().join(&entry.filename)).unwrap(), body);
+        assert_eq!(seen.first(), Some(&(150_000, 400_000)));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "only the missing part is fetched");
+        assert_eq!(requests[0].header("if-range"), Some("\"v1\""));
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ import { DIGEST_SETTLE_MS, useKnowledgeDigest } from "@/hooks/useKnowledgeDigest
 import { useFlagStore } from "@/stores/flag-store";
 import { useInboxStore, type InboxItem } from "@/stores/inbox-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
-import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
+import { useKnowledgeDigestStore, WIDE_SCOPE_POLL_MS } from "@/stores/knowledge-digest-store";
 
 function item(name: string): InboxItem {
   return { path: `/lib/Inbox/${name}`, name, kind: "html", modified: 1 } as unknown as InboxItem;
@@ -30,7 +30,13 @@ describe("useKnowledgeDigest", () => {
     record("knowledge_topics", []);
     record("knowledge_for_sources", {});
     run = vi.fn(async () => {});
-    useKnowledgeDigestStore.setState({ run, retryAt: 0, status: "idle" });
+    useKnowledgeDigestStore.setState({
+      run,
+      retryAt: 0,
+      status: "idle",
+      includeTranscripts: false,
+      includeLibrary: false,
+    });
     useFlagStore.setState({ enabled: [] });
     useInboxStore.setState({ dir: "/lib/Inbox", items: [item("a.html")] });
     useKnowledgeStore.setState({ briefs: {}, ready: false });
@@ -184,5 +190,71 @@ describe("useKnowledgeDigest", () => {
     });
     expect(run).not.toHaveBeenCalled();
     expect(getListenerCount("knowledge-changed")).toBe(0);
+  });
+
+  it("does not look again on a quiet Inbox while only the Inbox is read", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS + 10);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WIDE_SCOPE_POLL_MS * 3);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["recordings", { includeTranscripts: true }],
+    ["the whole library", { includeLibrary: true }],
+  ])("keeps looking every so often while %s are read too", async (_what, scope) => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS + 10);
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+
+    // Switching it on looks once soon after, without waiting a whole period.
+    await act(async () => {
+      useKnowledgeDigestStore.setState(scope);
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS + 10);
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WIDE_SCOPE_POLL_MS);
+    });
+    expect(run).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WIDE_SCOPE_POLL_MS);
+    });
+    expect(run).toHaveBeenCalledTimes(4);
+
+    // Switched back to the Inbox alone: the clock stops.
+    await act(async () => {
+      useKnowledgeDigestStore.setState({ includeTranscripts: false, includeLibrary: false });
+      await vi.advanceTimersByTimeAsync(WIDE_SCOPE_POLL_MS * 2);
+    });
+    expect(run).toHaveBeenCalledTimes(4);
+  });
+
+  it("stops the periodic look when the flag is turned off", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    useKnowledgeDigestStore.setState({ includeLibrary: true });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS + 10);
+    });
+    const before = run.mock.calls.length;
+    expect(before).toBeGreaterThan(0);
+
+    await act(async () => {
+      useFlagStore.setState({ enabled: [] });
+      await vi.advanceTimersByTimeAsync(WIDE_SCOPE_POLL_MS * 2);
+    });
+    expect(run).toHaveBeenCalledTimes(before);
   });
 });

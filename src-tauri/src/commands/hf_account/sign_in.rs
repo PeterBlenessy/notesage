@@ -74,12 +74,16 @@ const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// connection, unanswered until the sign-in timed out. One that carries
 /// neither a code nor an error (the preconnect, a request for the favicon)
 /// is answered and ignored.
-async fn redirect(listener: &TcpListener) -> Result<CallbackParams, String> {
-    redirect_within(listener, CONNECTION_TIMEOUT).await
+///
+/// `state` is the one this sign-in sent out. Here it only chooses the page
+/// the browser is shown; the caller is the one that refuses a wrong one.
+async fn redirect(listener: &TcpListener, state: &str) -> Result<CallbackParams, String> {
+    redirect_within(listener, state, CONNECTION_TIMEOUT).await
 }
 
 async fn redirect_within(
     listener: &TcpListener,
+    state: &str,
     per_connection: std::time::Duration,
 ) -> Result<CallbackParams, String> {
     let mut reading = FuturesUnordered::new();
@@ -88,7 +92,7 @@ async fn redirect_within(
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|e| format!("Callback accept failed: {e}"))?;
                 reading.push(async move {
-                    tokio::time::timeout(per_connection, read_callback(stream)).await
+                    tokio::time::timeout(per_connection, read_callback(stream, state)).await
                 });
             }
             Some(read) = reading.next(), if !reading.is_empty() => {
@@ -182,7 +186,7 @@ impl HfAccount {
         )?;
         open_browser(&authorize_url)?;
 
-        let params = match tokio::time::timeout(self.callback_timeout, redirect(&listener)).await {
+        let params = match tokio::time::timeout(self.callback_timeout, redirect(&listener, &state)).await {
             Ok(params) => params?,
             Err(_) => return Err(TIMEOUT.to_string()),
         };
@@ -462,7 +466,7 @@ mod tests {
         // Longer than the test may take: the silent connection must be
         // overtaken, not waited out.
         let waiting = tokio::spawn(async move {
-            redirect_within(&listener, Duration::from_secs(60)).await
+            redirect_within(&listener, "s", Duration::from_secs(60)).await
         });
 
         let silent = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -490,7 +494,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let waiting = tokio::spawn(async move {
-            redirect_within(&listener, Duration::from_millis(50)).await
+            redirect_within(&listener, "s", Duration::from_millis(50)).await
         });
         let _silent = tokio::net::TcpStream::connect(address).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;

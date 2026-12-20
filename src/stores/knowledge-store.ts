@@ -2,11 +2,20 @@ import { create } from "zustand";
 import { useEditorStore } from "@/stores/editor-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useRecordingsStore } from "@/stores/recordings-store";
+import { digestRoute } from "@/stores/knowledge-digest-store";
 import { tauriApi } from "@/lib/tauri";
 import { log } from "@/lib/logger";
+import { canDigestWith, completeOnce, connectionModelLabel } from "@/lib/knowledge/complete";
+import {
+  buildContradictionPrompt,
+  CHECK_SYSTEM_MESSAGE,
+  MIN_CHECK_CLAIMS,
+  parseContradictionResponse,
+} from "@/lib/knowledge/contradictions";
 import {
   isKnowledgeError,
   KNOWLEDGE_ERRORS,
+  type HealthReport,
   type KnowledgeOverview,
   type SourceBrief,
   type TopicPage,
@@ -30,6 +39,32 @@ export const TOPIC_LIST_LIMIT = 500;
 
 const EMPTY_OVERVIEW: KnowledgeOverview = { sources: 0, topics: 0, claims: 0 };
 
+/** What the column shows while no topic is open. */
+export type KnowledgeListView = "topics" | "review";
+
+/** How asking where a topic's documents disagree ended. */
+export type CheckOutcome =
+  /** Stored. `found` pairs of statements contradict each other. */
+  | { status: "done"; found: number }
+  /** A check is already running, or no topic is open. */
+  | { status: "busy" }
+  /** Fewer than two statements: nothing to compare. */
+  | { status: "too-few" }
+  | { status: "no-connection" }
+  | { status: "unsupported-connection" }
+  /** Some of the topic's documents are in a project locked to another AI
+   *  connection; nothing was sent. */
+  | { status: "locked"; documents: number }
+  /** The model answered something that is not a list of pairs. */
+  | { status: "unreadable" }
+  /** The topic's statements changed while the model was reading them. */
+  | { status: "changed" }
+  | { status: "failed"; error: string };
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 interface KnowledgeStore {
   open: boolean;
   /** The topic whose page is shown; `null` is the list. */
@@ -48,6 +83,14 @@ interface KnowledgeStore {
   ready: boolean;
   /** Digest summaries for list rows elsewhere (the Inbox), keyed by path. */
   briefs: Record<string, SourceBrief>;
+  /** Topics, or what needs looking at. Kept while a topic is open, so going
+   *  back returns to where the topic was opened from. */
+  view: KnowledgeListView;
+  /** What needs looking at; `null` until it has been asked for. */
+  health: HealthReport | null;
+  healthLoading: boolean;
+  /** The topic a contradiction check is running for. */
+  checking: string | null;
 
   openKnowledge: (topic?: string | null) => void;
   closeKnowledge: () => void;
@@ -60,6 +103,40 @@ interface KnowledgeStore {
    *  `false` when the backend is not ready yet and nothing was done. */
   sync: () => Promise<boolean>;
   loadBriefs: (paths: string[]) => Promise<void>;
+
+  showView: (view: KnowledgeListView) => void;
+  loadHealth: () => Promise<void>;
+  /**
+   * Make the topic `from` part of `into`. Resolves with the name of the
+   * topic it is part of afterwards. Rejects when the backend refuses.
+   */
+  mergeTopics: (from: string, into: string) => Promise<string>;
+  /** Make a merged name a topic of its own again. */
+  unmergeTopic: (name: string) => Promise<void>;
+  /**
+   * Show a topic under another name. `"exists"` when that name is another
+   * topic already — the caller offers to merge the two instead.
+   */
+  renameTopic: (name: string, newName: string) => Promise<"renamed" | "exists">;
+  /** Ask a model where the open topic's documents disagree. One call. */
+  checkTopic: () => Promise<CheckOutcome>;
+  /** Forget the open topic's stored check. */
+  clearCheck: () => Promise<void>;
+  /** Forget what was learned from (or decided about) a document. It is read
+   *  again the next time documents are read. */
+  forgetSource: (id: string) => Promise<void>;
+  /** Forget several documents, one refresh at the end. Resolves with how
+   *  many could not be forgotten. */
+  forgetSources: (ids: string[]) => Promise<number>;
+}
+
+/** A newer answer about what needs looking at replaces an older one. */
+let healthRequest = 0;
+
+/** Topic names are one name whatever their case. */
+function sameTopic(a: string, b: string): boolean {
+  const key = (name: string) => name.replace(/\s+/g, " ").trim().toLowerCase();
+  return key(a) === key(b);
 }
 
 /** Bumped on every topic change so a slow answer for the previous topic
@@ -77,6 +154,10 @@ export const useKnowledgeStore = create<KnowledgeStore>((set, get) => ({
   error: null,
   ready: false,
   briefs: {},
+  view: "topics",
+  health: null,
+  healthLoading: false,
+  checking: null,
 
   openKnowledge: (topic = null) => {
     // The column shows one thing.
@@ -137,6 +218,7 @@ export const useKnowledgeStore = create<KnowledgeStore>((set, get) => ({
       set({ overview, topics, error: null, ready: true });
       const topic = get().topic;
       if (topic !== null) get().showTopic(topic);
+      else if (get().view === "review" && get().open) void get().loadHealth();
     } catch (error) {
       if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) return;
       log.warn("knowledge", "Could not load knowledge", error);
@@ -169,6 +251,139 @@ export const useKnowledgeStore = create<KnowledgeStore>((set, get) => ({
       if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) return;
       log.warn("knowledge", "Could not load digest summaries", error);
     }
+  },
+
+  showView: (view) => {
+    set({ view });
+    if (get().topic !== null) get().showTopic(null);
+    if (view === "review") void get().loadHealth();
+  },
+
+  loadHealth: async () => {
+    const request = ++healthRequest;
+    set({ healthLoading: true });
+    try {
+      const health = await tauriApi.knowledgeHealth();
+      if (request === healthRequest) set({ health, error: null });
+    } catch (error) {
+      if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) return;
+      log.warn("knowledge", "Could not load what needs looking at", error);
+      if (request === healthRequest) set({ error: message(error) });
+    } finally {
+      if (request === healthRequest) set({ healthLoading: false });
+    }
+  },
+
+  mergeTopics: async (from, into) => {
+    const name = await tauriApi.knowledgeMergeTopics(from, into);
+    // The open page is the one that was merged away (or into): show what it
+    // is part of now. `refresh` reloads the page it finds open.
+    const open = get().topic;
+    if (open !== null && (sameTopic(open, from) || sameTopic(open, into))) set({ topic: name });
+    await get().refresh();
+    return name;
+  },
+
+  unmergeTopic: async (name) => {
+    await tauriApi.knowledgeUnmergeTopic(name);
+    await get().refresh();
+  },
+
+  renameTopic: async (name, newName) => {
+    let renamed: string;
+    try {
+      renamed = await tauriApi.knowledgeRenameTopic(name, newName);
+    } catch (error) {
+      if (isKnowledgeError(error, KNOWLEDGE_ERRORS.topicExists)) return "exists";
+      throw error;
+    }
+    if (get().topic !== null && sameTopic(get().topic ?? "", name)) set({ topic: renamed });
+    await get().refresh();
+    return "renamed";
+  },
+
+  checkTopic: async () => {
+    const page = get().page;
+    if (!page || get().checking !== null) return { status: "busy" };
+    if (page.claims.length < MIN_CHECK_CLAIMS) return { status: "too-few" };
+    const route = digestRoute();
+    if (!route) return { status: "no-connection" };
+    const { connection, model } = route;
+    if (!canDigestWith(connection)) return { status: "unsupported-connection" };
+    const workDir = useInboxStore.getState().dir;
+    if (!workDir) return { status: "failed", error: "The library folder is not known yet." };
+
+    set({ checking: page.name });
+    try {
+      // A project locked to one AI connection keeps what was learned from it
+      // away from every other. Asked of the backend, which reads the locks
+      // from the projects themselves, before anything is sent.
+      const audience = { connection: connection.id };
+      const withheld = await tauriApi.knowledgeTopicWithheld(page.name, audience);
+      if (withheld > 0) return { status: "locked", documents: withheld };
+
+      // What is sent is not the page on screen, which was fetched a while
+      // ago and for the user's eyes: it is the topic as the backend gives it
+      // to this connection now, with the locks as they are now. The two are
+      // the same claims unless something changed in between (a document was
+      // read, forgotten, or its project locked), and then nothing is sent.
+      const sendable = await tauriApi.knowledgeTopic(page.name, audience);
+      if (!sendable || sendable.fingerprint !== page.fingerprint) {
+        await get().refresh();
+        return { status: "changed" };
+      }
+
+      const answer = await completeOnce(buildContradictionPrompt(sendable.name, sendable.claims), connection, {
+        workDir,
+        model,
+        system: CHECK_SYSTEM_MESSAGE,
+      });
+      const pairs = parseContradictionResponse(answer, sendable.claims.length);
+      if (pairs === null) return { status: "unreadable" };
+      const found = await tauriApi.knowledgeSaveTopicCheck(page.name, sendable.fingerprint, {
+        model: connectionModelLabel(connection, model),
+        pairs,
+      });
+      await get().refresh();
+      return { status: "done", found };
+    } catch (error) {
+      if (isKnowledgeError(error, KNOWLEDGE_ERRORS.changed)) {
+        await get().refresh();
+        return { status: "changed" };
+      }
+      log.warn("knowledge", "Could not check the topic for contradictions", error);
+      return { status: "failed", error: message(error) };
+    } finally {
+      set({ checking: null });
+    }
+  },
+
+  clearCheck: async () => {
+    const topic = get().topic;
+    if (topic === null) return;
+    await tauriApi.knowledgeClearTopicCheck(topic);
+    await get().refresh();
+  },
+
+  forgetSource: async (id) => {
+    await tauriApi.knowledgeForgetSource(id);
+    await get().refresh();
+  },
+
+  forgetSources: async (ids) => {
+    let failed = 0;
+    // One at a time: each is a file deletion and a database write behind
+    // one lock, and nothing is gained by queueing them all at once.
+    for (const id of ids) {
+      try {
+        await tauriApi.knowledgeForgetSource(id);
+      } catch (error) {
+        failed += 1;
+        log.warn("knowledge", "Could not forget a document", error);
+      }
+    }
+    await get().refresh();
+    return failed;
   },
 }));
 

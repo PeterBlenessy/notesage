@@ -457,6 +457,18 @@ Change, not a measurement run: the four file-backed Zustand stores (`chat-store`
 
 Expected effect: up to ~3 fewer IPC round-trips before rehydration completes (4→1). **Measurement pending on macOS** — this change landed from a Linux dev container that can't run the app; capture the `[perf:startup] store batch read` line and the `startup ready` delta on the next macOS dev run and append the numbers here.
 
+### 2026-12-19 — Startup sweep of partial model downloads moved off the launch path (branch `claude/busy-mendel-9xl1f0`, base `6bddb00`)
+
+Change, not a measurement run. The Hugging Face sign-in work (`6bddb00`, merged after v0.67.0 and not yet in a release) added a sweep in Tauri's `setup` that deletes partial model downloads nothing can continue (`model_management::remove_unresumable_partial_files`): it lists the models directory and reads the model catalogue, inline, on every launch, and was never measured. It now runs on its own thread (`partial-download-sweep`), so it is no longer between launch and `phase1-ready` at all, and logs what it took:
+
+```
+[perf:startup] partial-download sweep: removed=<n> ms=<t>
+```
+
+(target `notesage::local_ai`, level `info`, so it needs Settings → System → Diagnostics → Log level at `info` or `debug`).
+
+**Measurement pending on macOS** — this landed from a Linux container that cannot run the app. On the next shipped build, capture that line and record it here; the sweep's cost when it ran inline (`6bddb00` only; no release shipped it that way) was never captured and cannot be recovered from this change.
+
 ## Load File Performance (real-world, dev mode)
 
 Per-phase before/after for the [large-file instant-load PRD](prds/2026-05-03-large-file-instant-load.md). Measured via DevTools Timeline (Safari Web Inspector) recordings on representative files. Covers all file sizes — small-file rows are regression-watch (must not get slower as we optimize the large-file path).

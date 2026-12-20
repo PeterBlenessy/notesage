@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   digestOne,
+  MAX_PDF_ATTEMPTS,
   MAX_SOURCE_FAILURES,
   MAX_UNREADABLE_ATTEMPTS,
   MIN_SOURCE_CHARS,
@@ -20,7 +21,7 @@ function candidate(name: string): KnowledgeCandidate {
 }
 
 function sourceFor(c: KnowledgeCandidate, text = LONG): SourceText {
-  return { id: c.id, path: c.path, title: c.title, url: "https://example.com", kind: "html", text, truncated: false };
+  return { id: c.id, path: c.path, title: c.title, url: "https://example.com", kind: "html", text, truncated: false, needsText: false };
 }
 
 const GOOD_ANSWER = JSON.stringify({
@@ -29,8 +30,11 @@ const GOOD_ANSWER = JSON.stringify({
   claims: [{ text: "The rate was left unchanged.", quote: "lämnar räntan oförändrad", topics: ["Riksbanken"] }],
 });
 
+/** Who the prompts of these tests are sent to. */
+const AUDIENCE = { connection: "conn-test" };
+
 interface FakeApi extends DigestApi {
-  saved: Array<{ path: string; id: string; digest: DigestInput }>;
+  saved: Array<{ path: string; id: string; digest: DigestInput; text?: string }>;
   skipped: Array<{ id: string; reason: string }>;
 }
 
@@ -41,8 +45,8 @@ function fakeApi(overrides: Partial<DigestApi> = {}): FakeApi {
     knowledgeSourceText: async (path) =>
       sourceFor(candidate(path.replace("/lib/Inbox/", "").replace(".html", ""))),
     knowledgeTopicNames: async () => ["Riksbanken"],
-    knowledgeSaveDigest: async (path, id, digest) => {
-      api.saved.push({ path, id, digest });
+    knowledgeSaveDigest: async (path, id, digest, text) => {
+      api.saved.push({ path, id, digest, text });
       return { id, kept: digest.claims.length, dropped: 0 };
     },
     knowledgeMarkSkipped: async (_path, id, reason) => {
@@ -54,7 +58,7 @@ function fakeApi(overrides: Partial<DigestApi> = {}): FakeApi {
 }
 
 function deps(api: DigestApi, complete: (prompt: string) => Promise<string>): DigestDeps {
-  return { api, complete, modelLabel: "Test / model", unreadable: new Map() };
+  return { api, complete, modelLabel: "Test / model", audience: AUDIENCE, unreadable: new Map() };
 }
 
 describe("digestOne", () => {
@@ -70,6 +74,44 @@ describe("digestOne", () => {
     // The model was shown the document and the topics that already exist.
     expect(complete.mock.calls[0][0]).toContain(LONG.trim());
     expect(complete.mock.calls[0][0]).toContain("Riksbanken");
+  });
+
+  it("tells the backend who the text and the topic names are for", async () => {
+    const asked: unknown[] = [];
+    const c = candidate("a");
+    const api = fakeApi({
+      knowledgeSourceText: async (_path, audience) => {
+        asked.push(audience);
+        return sourceFor(c);
+      },
+      knowledgeTopicNames: async (_limit, audience) => {
+        asked.push(audience);
+        return [];
+      },
+    });
+    await digestOne(c, deps(api, async () => GOOD_ANSWER));
+    expect(asked).toEqual([AUDIENCE, AUDIENCE]);
+  });
+
+  it("leaves a document alone whose project was locked to another connection after it was listed", async () => {
+    const api = fakeApi({
+      knowledgeSourceText: async () => {
+        throw new Error("knowledge:locked");
+      },
+    });
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const onModelCall = vi.fn();
+
+    expect(await digestOne(candidate("secret"), { ...deps(api, complete), onModelCall })).toEqual({
+      status: "deferred",
+      reason: "locked",
+    });
+    // Nothing was sent, nothing was spent, and nothing was written down: the
+    // lock may go, and tomorrow's connection may be the one it names.
+    expect(complete).not.toHaveBeenCalled();
+    expect(onModelCall).not.toHaveBeenCalled();
+    expect(api.skipped).toEqual([]);
+    expect(api.saved).toEqual([]);
   });
 
   it("records a source with too little text without asking the model", async () => {
@@ -211,6 +253,126 @@ describe("digestOne", () => {
   });
 });
 
+describe("digestOne with a PDF", () => {
+  const pdf: KnowledgeCandidate = {
+    path: "/lib/Inbox/paper.pdf", title: "paper", kind: "pdf", id: "id-pdf", size: 10, modifiedMs: 1,
+  };
+  /** What the backend says about a PDF: nothing until it is handed the text. */
+  function pdfApi(overrides: Partial<DigestApi> = {}) {
+    const asked: Array<string | undefined> = [];
+    const api = fakeApi({
+      knowledgeSourceText: async (path, _audience, text) => {
+        asked.push(text);
+        return {
+          id: pdf.id, path, title: "paper", url: null, kind: "pdf",
+          // The backend tidies what it is given; quotes are verified against this.
+          text: text === undefined ? "" : text.trim(),
+          truncated: false,
+          needsText: text === undefined,
+        };
+      },
+      ...overrides,
+    });
+    return { api, asked };
+  }
+
+  it("reads the text in the app, shows the model the backend's copy, and hands the text back with the digest", async () => {
+    const { api, asked } = pdfApi();
+    const complete = vi.fn(async (_prompt: string) => GOOD_ANSWER);
+    const readPdfText = vi.fn(async () => `  ${LONG}  `);
+
+    const outcome = await digestOne(pdf, { ...deps(api, complete), readPdfText });
+
+    expect(outcome).toEqual({ status: "saved", kept: 1, dropped: 0 });
+    expect(readPdfText).toHaveBeenCalledWith(pdf.path);
+    // Asked once without text, once with exactly what was read.
+    expect(asked).toEqual([undefined, `  ${LONG}  `]);
+    expect(complete.mock.calls[0][0]).toContain(LONG.trim());
+    // The very text the model saw goes back, so quotes are checked against it.
+    expect(api.saved[0].text).toBe(`  ${LONG}  `);
+  });
+
+  it("sets a scan aside as having no text, without asking the model", async () => {
+    const { api } = pdfApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const outcome = await digestOne(pdf, { ...deps(api, complete), readPdfText: async () => "  \n " });
+    expect(outcome).toEqual({ status: "skipped", reason: "no-text" });
+    expect(api.skipped).toEqual([{ id: pdf.id, reason: "no-text" }]);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("tries a PDF that will not open once more, then sets it aside", async () => {
+    const { api } = pdfApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const readPdfText = vi.fn(async (): Promise<string> => {
+      throw new Error("Invalid PDF structure");
+    });
+    const shared = { ...deps(api, complete), readPdfText };
+
+    for (let attempt = 1; attempt < MAX_PDF_ATTEMPTS; attempt += 1) {
+      expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "changed" });
+    }
+    expect(api.skipped).toEqual([]);
+    expect(await digestOne(pdf, shared)).toEqual({ status: "skipped", reason: "unreadable-document" });
+    expect(api.skipped).toEqual([{ id: pdf.id, reason: "unreadable-document" }]);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("forgets earlier failures once the PDF opens", async () => {
+    const { api } = pdfApi();
+    let fail = true;
+    const shared = {
+      ...deps(api, async () => GOOD_ANSWER),
+      readPdfText: async () => {
+        if (fail) throw new Error("not ready");
+        return LONG;
+      },
+    };
+    expect((await digestOne(pdf, shared)).status).toBe("deferred");
+    fail = false;
+    expect((await digestOne(pdf, shared)).status).toBe("saved");
+    expect(shared.unreadable.size).toBe(0);
+  });
+
+  it("names the audience both times it asks about a PDF, and stops if it is locked in between", async () => {
+    const audiences: unknown[] = [];
+    const { api } = pdfApi({
+      knowledgeSourceText: async (path, audience, text) => {
+        audiences.push(audience);
+        if (text !== undefined) throw new Error("knowledge:locked");
+        return { id: pdf.id, path, title: "paper", url: null, kind: "pdf", text: "", truncated: false, needsText: true };
+      },
+    });
+    const complete = vi.fn(async () => GOOD_ANSWER);
+
+    const outcome = await digestOne(pdf, { ...deps(api, complete), readPdfText: async () => LONG });
+
+    expect(outcome).toEqual({ status: "deferred", reason: "locked" });
+    expect(audiences).toEqual([AUDIENCE, AUDIENCE]);
+    expect(complete).not.toHaveBeenCalled();
+    expect(api.skipped).toEqual([]);
+  });
+
+  it("waits when there is no way to read PDFs, and when the file changes between the two questions", async () => {
+    const { api } = pdfApi();
+    expect(await digestOne(pdf, deps(api, async () => GOOD_ANSWER))).toEqual({ status: "deferred", reason: "changed" });
+
+    let calls = 0;
+    const replaced = pdfApi({
+      knowledgeSourceText: async (path, _audience, text) => {
+        calls += 1;
+        return {
+          id: calls === 1 ? pdf.id : "another-file", path, title: "paper", url: null, kind: "pdf",
+          text: text ?? "", truncated: false, needsText: text === undefined,
+        };
+      },
+    });
+    const outcome = await digestOne(pdf, { ...deps(replaced.api, async () => GOOD_ANSWER), readPdfText: async () => LONG });
+    expect(outcome).toEqual({ status: "deferred", reason: "changed" });
+    expect(replaced.api.saved).toEqual([]);
+  });
+});
+
 describe("runDigestQueue", () => {
   /** A queue over `names`; a source leaves it once saved or skipped. */
   function queue(names: string[], complete: (prompt: string) => Promise<string>, options: Partial<QueueDeps> = {}) {
@@ -310,6 +472,22 @@ describe("runDigestQueue", () => {
     };
     expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 0, skipped: 0 });
     expect(started).toEqual(["id-a"]);
+  });
+
+  it("passes over a locked document without blaming it or the connection, and reads the rest", async () => {
+    const { queueDeps, pending } = queue(["a", "secret", "b", "c"], async () => GOOD_ANSWER);
+    const read = queueDeps.api.knowledgeSourceText;
+    queueDeps.api = {
+      ...queueDeps.api,
+      knowledgeSourceText: async (path, audience, text) => {
+        if (path.includes("secret")) throw new Error("knowledge:locked");
+        return read(path, audience, text);
+      },
+    };
+
+    expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 3, skipped: 0 });
+    expect(pending.map((c) => c.id)).toEqual(["id-secret"]);
+    expect(queueDeps.failures.size).toBe(0);
   });
 
   describe("documents that keep failing", () => {

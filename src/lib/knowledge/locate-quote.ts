@@ -25,16 +25,17 @@ const FOLD: Record<string, string> = {
   "−": "-",
 };
 
-function fold(char: string): string {
+export function fold(char: string): string {
   return FOLD[char] ?? char.toLowerCase();
 }
 
 /** Characters dropped from both sides: whitespace and the invisible ones. */
-function isIgnorable(char: string): boolean {
+export function isIgnorable(char: string): boolean {
   return /\s/.test(char) || char === "​" || char === "‌" || char === "‍" || char === "﻿" || char === "­";
 }
 
-function squeeze(text: string): string {
+/** `text` as the search compares it: ignorable characters dropped, the rest folded. */
+export function squeeze(text: string): string {
   let out = "";
   for (const char of text) if (!isIgnorable(char)) out += fold(char);
   return out;

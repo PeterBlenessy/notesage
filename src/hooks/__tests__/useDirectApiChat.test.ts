@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import '@/test/tauri-mock';
 import { setMockInvokeHandler, emitMockEvent, getListenerCount } from '@/test/tauri-mock';
 import { renderHook, act } from '@testing-library/react';
@@ -9,11 +9,13 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { useSkillStore } from '@/stores/skill-store';
 import { useChatStore } from '@/stores/chat-store';
 import { usePermissionStore } from '@/stores/permission-store';
+import { knowledgeAskTier, rememberKnowledgeAsk } from '@/lib/knowledge/ask-permission';
 import { useToolPermissionStore } from '@/stores/tool-permission-store';
 import { invoke } from '@tauri-apps/api/core';
 import { streamEvent } from '@/lib/ai/stream-events';
 import { useSessionRunStore } from '@/stores/session-run-store';
 import { useLocalAIStore } from '@/stores/local-ai-store';
+import { useFlagStore } from '@/stores/flag-store';
 import type { ChatMessage } from '@/lib/ai/types';
 import type { ResolvedCredentials } from '@/lib/ai/credentials';
 
@@ -1408,5 +1410,114 @@ describe('useDirectApiChat — skill-script approvals are pinned to content (aud
 
     expect(pendingRequest()).toBeNull();
     expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'hash_skill_script')).toBe(false);
+  });
+});
+
+describe('useDirectApiChat — a knowledge search is made as this chat (project locks)', () => {
+  let emitToolCall = true;
+
+  const searches = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'knowledge_search');
+  const pendingRequest = () => Object.values(useToolPermissionStore.getState().pending)[0] ?? null;
+
+  beforeEach(() => {
+    emitToolCall = true;
+    useSettingsStore.setState({ toolCallingEnabled: true, chatHistoryLimit: 0, requireAllToolConfirmations: false });
+    useSkillStore.setState({ skills: [], skillTools: [], enabledOverrides: {}, agents: [], activeAgentName: 'general-assistant', agentEnabledOverrides: {} });
+    useChatStore.setState({ conversations: [], activeConversationId: null });
+    useSessionRunStore.setState({ runs: {}, foregroundConversationId: null });
+    resetPermissionStores();
+    useFlagStore.getState().setEnabled('knowledge', true);
+    setMockInvokeHandler('ai_chat_stream_cancel', async () => {});
+    setMockInvokeHandler('knowledge_search', async () => []);
+    setMockInvokeHandler('knowledge_topics', async () => []);
+    setMockInvokeHandler('ai_chat_stream', async (args) => {
+      const sid = sidOf(args);
+      if (emitToolCall) {
+        emitToolCall = false;
+        setTimeout(() => {
+          emitMockEvent(streamEvent('ai-tool-call', sid), {
+            id: 'call-k', name: 'search_knowledge', arguments: { query: 'policy rate' },
+          });
+          emitMockEvent(streamEvent('ai-tool-calls-done', sid), null);
+        }, 0);
+      } else {
+        setTimeout(() => emitMockEvent(streamEvent('ai-stream-done', sid), null), 0);
+      }
+    });
+    vi.mocked(invoke).mockClear();
+  });
+
+  afterEach(() => {
+    useFlagStore.getState().setEnabled('knowledge', false);
+  });
+
+  it('asks first, and searches nothing until the user allows it', async () => {
+    const hook = renderDirectApiChat();
+    await act(async () => { void hook.result.current.sendChatMessage('what do I know?', []); });
+    await wait(80);
+
+    expect(pendingRequest()?.name).toBe('search_knowledge');
+    expect(searches()).toHaveLength(0);
+
+    await act(async () => { pendingRequest()!.resolve('deny'); });
+    await wait(80);
+    expect(searches()).toHaveLength(0);
+  });
+
+  it('searches as nobody whichever connection the turn is sent to, so nothing locked enters the conversation', async () => {
+    rememberKnowledgeAsk('session', 'conn-work');
+
+    const hook = renderDirectApiChat({ connectionId: 'conn-work' });
+    await act(async () => { void hook.result.current.sendChatMessage('what do I know?', []); });
+    await wait(80);
+
+    expect(pendingRequest()).toBeNull();
+    expect(searches().length).toBeGreaterThan(0);
+    for (const [, args] of searches()) {
+      expect((args as { audience: unknown }).audience).toEqual({ connection: null });
+    }
+  });
+
+  it('a yes said to one connection does not let a chat on another search without asking', async () => {
+    rememberKnowledgeAsk('always', 'conn-home');
+    rememberKnowledgeAsk('session', 'conn-home');
+
+    const hook = renderDirectApiChat({ connectionId: 'conn-work' });
+    await act(async () => { void hook.result.current.sendChatMessage('what do I know?', []); });
+    await wait(80);
+
+    expect(pendingRequest()?.name).toBe('search_knowledge');
+    expect(searches()).toHaveLength(0);
+
+    // "Always", said here, is remembered for this connection only.
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+    expect(searches().length).toBeGreaterThan(0);
+    expect(knowledgeAskTier('conn-work')).toBe('always');
+    expect(usePermissionStore.getState().toolCallAlways).toContainEqual(
+      expect.objectContaining({ toolName: 'search_knowledge', connectionId: 'conn-work' }),
+    );
+    expect(usePermissionStore.getState().isToolAllowed('search_knowledge', null, null)).toBe('always');
+    expect(knowledgeAskTier('conn-other')).toBe('none');
+  });
+
+  it('with no connection id, always asks, remembers nothing, and searches as nobody', async () => {
+    usePermissionStore.getState().allowToolSession('search_knowledge');
+
+    const hook = renderDirectApiChat({ connectionId: undefined });
+    await act(async () => { void hook.result.current.sendChatMessage('what do I know?', []); });
+    await wait(80);
+
+    // No connection to have said yes to: the card is shown every time.
+    expect(pendingRequest()?.name).toBe('search_knowledge');
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+    expect(usePermissionStore.getState().toolCallAlways).toEqual([]);
+
+    expect(searches().length).toBeGreaterThan(0);
+    for (const [, args] of searches()) {
+      expect((args as { audience: unknown }).audience).toEqual({ connection: null });
+    }
   });
 });

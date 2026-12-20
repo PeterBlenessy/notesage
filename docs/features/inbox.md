@@ -143,6 +143,11 @@ Progress is the scroll position of the viewer's tagged container
 every 250 ms and forward-only. The HTML viewer's iframe paths (scripts
 enabled / unsafe preview) scroll inside the frame and are not observed.
 
+Links inside a saved page work: a web link opens in the browser, a
+`#fragment` scrolls within the page, and a relative link opens the file it
+names if it is there. See "Links in an HTML document" in
+`docs/features/document-formats.md`.
+
 ## State lives with the folder
 
 `Inbox/.notesage/reading-progress.json` (`src/lib/reading-progress-file.ts`),

@@ -20,9 +20,12 @@ pub(crate) const MAX_SOURCE_TEXT_CHARS: usize = 60_000;
 /// keeps a stray multi-gigabyte `.txt` from being read into memory.
 pub(crate) const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The file is not of a kind that can be digested (PDF, image, audio, office
+/// The file is not of a kind that can be digested (image, audio, office
 /// document, EPUB, …) or is too large to be one.
 pub(crate) const ERR_UNSUPPORTED: &str = "knowledge:unsupported";
+/// A digest was submitted for a source whose text this module cannot extract
+/// (a PDF), without the text it was made from.
+pub(crate) const ERR_NO_TEXT: &str = "knowledge:no-text";
 /// The file's content is not on this Mac (an evicted iCloud file). It is not
 /// read, because reading it would download it.
 pub(crate) const ERR_NOT_DOWNLOADED: &str = "knowledge:not-downloaded";
@@ -31,6 +34,23 @@ pub(crate) const ERR_CHANGED: &str = "knowledge:changed";
 /// The frontend has not reported the library roots yet, so there is no
 /// library to keep knowledge in. Every command fails with this until it has.
 pub(crate) const ERR_NOT_READY: &str = "knowledge:not-ready";
+/// The document is in a project locked to another AI connection.
+pub(crate) const ERR_LOCKED: &str = "knowledge:locked";
+
+/// What a topic exported from Knowledge says it was made by (the `generator`
+/// of the page). Written by `src/lib/knowledge/topic-export.ts`.
+const EXPORT_GENERATOR: &str = "<meta name=\"generator\" content=\"Notesage Knowledge export\">";
+/// How far into a page the generator is looked for: it is in the `<head>`.
+const EXPORT_GENERATOR_WITHIN: usize = 4096;
+
+/// True for an HTML page that is a topic exported from Knowledge.
+pub(crate) fn is_knowledge_export(html: &str) -> bool {
+    let mut end = html.len().min(EXPORT_GENERATOR_WITHIN);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    html[..end].contains(EXPORT_GENERATOR)
+}
 
 /// What kind of text a source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +58,12 @@ pub(crate) enum SourceKind {
     Html,
     Markdown,
     Text,
+    /// A PDF. Its text is not extracted here: the app window's PDF engine
+    /// (the one the viewer shows it with) does that and supplies the text,
+    /// so a quote is found in the viewer by the same reading of the file it
+    /// was verified against, and a malformed PDF fails in a sandboxed worker
+    /// instead of in this process.
+    Pdf,
 }
 
 impl SourceKind {
@@ -46,7 +72,13 @@ impl SourceKind {
             SourceKind::Html => "html",
             SourceKind::Markdown => "markdown",
             SourceKind::Text => "text",
+            SourceKind::Pdf => "pdf",
         }
+    }
+
+    /// True for a kind whose text has to be supplied (see [`SourceKind::Pdf`]).
+    pub(crate) fn needs_text(self) -> bool {
+        matches!(self, SourceKind::Pdf)
     }
 
     /// The kind of the file at `path`, by extension (any letter case), or
@@ -57,6 +89,7 @@ impl SourceKind {
             "html" | "htm" => Some(SourceKind::Html),
             "md" | "markdown" | "mdx" => Some(SourceKind::Markdown),
             "txt" => Some(SourceKind::Text),
+            "pdf" => Some(SourceKind::Pdf),
             _ => None,
         }
     }
@@ -89,7 +122,8 @@ pub(crate) struct LoadedSource {
     pub id: String,
     pub kind: SourceKind,
     /// The file's content. Bytes that are not valid UTF-8 are replaced, which
-    /// does not affect `id` (computed over the raw bytes).
+    /// does not affect `id` (computed over the raw bytes). Empty for a kind
+    /// whose text is supplied (a PDF's bytes are not text).
     pub content: String,
     pub mtime_ns: i64,
     pub size: i64,
@@ -123,9 +157,13 @@ pub(crate) fn load_source(path: &str) -> Result<LoadedSource, String> {
     }
     let bytes = std::fs::read(file).map_err(|e| format!("Failed to read {}: {}", path, e))?;
     let id = hash_bytes(&bytes);
-    let content = match String::from_utf8(bytes) {
-        Ok(content) => content,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    let content = if kind.needs_text() {
+        String::new()
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }
     };
     Ok(LoadedSource { id, kind, content, mtime_ns: stat.mtime_ns, size: stat.size })
 }
@@ -149,7 +187,9 @@ fn has_icloud_stub(path: &Path) -> bool {
 /// - **Markdown**: the title is resolved the way the index does (frontmatter
 ///   `title`, first H1, file name without its extension); the URL is
 ///   frontmatter `source_url`.
-/// - **Text**: neither is in the content.
+/// - **Text**, **PDF**: neither is taken from the content. (A PDF's own
+///   title field is more often the name of the program that made it than
+///   the document's.)
 ///
 /// In every case the title falls back to the file name without extension.
 pub(crate) fn describe(path: &str, kind: SourceKind, content: &str) -> (String, Option<String>) {
@@ -192,7 +232,7 @@ pub(crate) fn describe(path: &str, kind: SourceKind, content: &str) -> (String, 
                 .unwrap_or(stem);
             (title, url)
         }
-        SourceKind::Text => (stem, None),
+        SourceKind::Text | SourceKind::Pdf => (stem, None),
     }
 }
 
@@ -203,10 +243,15 @@ pub(crate) fn describe(path: &str, kind: SourceKind, content: &str) -> (String, 
 ///   collapsed, cut at a word.
 /// - **Markdown**: the raw markdown below the YAML frontmatter block.
 /// - **Text**: the content as it is.
-pub(crate) fn extract(path: &str, kind: SourceKind, content: &str) -> Extracted {
+/// - **PDF**: `supplied`, the text the app window's PDF engine read from the
+///   file, with its line ends normalised ([`tidy_supplied`]); empty without
+///   it. `supplied` is ignored for every other kind: what those say is read
+///   here, from the file.
+pub(crate) fn extract(path: &str, kind: SourceKind, content: &str, supplied: Option<&str>) -> Extracted {
     let (title, url) = describe(path, kind, content);
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let (text, truncated) = match kind {
+        SourceKind::Pdf => cap_chars(&tidy_supplied(supplied.unwrap_or_default()), MAX_SOURCE_TEXT_CHARS),
         SourceKind::Html => {
             // One pass at the index's (larger) cap, then cut to this module's
             // cap the way `visible_text` itself would have: it is the only
@@ -218,6 +263,40 @@ pub(crate) fn extract(path: &str, kind: SourceKind, content: &str) -> Extracted 
         SourceKind::Text => cap_chars(content, MAX_SOURCE_TEXT_CHARS),
     };
     Extracted { title, url, kind, text, truncated }
+}
+
+/// Supplied text with `\r\n` and `\r` as `\n`, NUL and other control
+/// characters (but not tab or newline) removed, and no more than one blank
+/// line in a row. The same function runs when the text is shown to the model
+/// and when quotes are verified, so both see the same characters.
+fn tidy_supplied(text: &str) -> String {
+    let mut tidy = String::with_capacity(text.len());
+    let mut newlines = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    continue;
+                }
+                '\n'
+            }
+            c => c,
+        };
+        if c == '\n' {
+            newlines += 1;
+            if newlines <= 2 {
+                tidy.push('\n');
+            }
+            continue;
+        }
+        if c.is_control() && c != '\t' {
+            continue;
+        }
+        newlines = 0;
+        tidy.push(c);
+    }
+    tidy.trim().to_string()
 }
 
 /// Cut a single-space-separated text (what `html_text::visible_text`
@@ -300,7 +379,9 @@ mod tests {
         assert_eq!(SourceKind::of_path("/l/a.Markdown"), Some(SourceKind::Markdown));
         assert_eq!(SourceKind::of_path("/l/a.mdx"), Some(SourceKind::Markdown));
         assert_eq!(SourceKind::of_path("/l/a.txt"), Some(SourceKind::Text));
-        for other in ["/l/a.pdf", "/l/a.png", "/l/a.m4a", "/l/a.docx", "/l/a.epub", "/l/a.json", "/l/noext"] {
+        assert_eq!(SourceKind::of_path("/l/Inbox/Report.PDF"), Some(SourceKind::Pdf));
+        assert!(SourceKind::Pdf.needs_text() && !SourceKind::Markdown.needs_text());
+        for other in ["/l/a.pdfx", "/l/a.png", "/l/a.m4a", "/l/a.docx", "/l/a.epub", "/l/a.json", "/l/noext"] {
             assert_eq!(SourceKind::of_path(other), None, "{}", other);
         }
     }
@@ -308,7 +389,7 @@ mod tests {
     #[test]
     fn markdown_frontmatter_is_stripped_and_its_url_and_title_returned() {
         let content = "---\ntitle: \"The Quiet Rise\"\nsource_url: \"https://example.com/a?b=1\"\ntags: [capture]\n---\n\n# A heading\n\nBody text here.\n";
-        let got = extract("/l/Inbox/The Quiet Rise.md", SourceKind::Markdown, content);
+        let got = extract("/l/Inbox/The Quiet Rise.md", SourceKind::Markdown, content, None);
         assert_eq!(got.text, "# A heading\n\nBody text here.\n");
         assert_eq!(got.title, "The Quiet Rise");
         assert_eq!(got.url.as_deref(), Some("https://example.com/a?b=1"));
@@ -319,13 +400,13 @@ mod tests {
 
     #[test]
     fn markdown_titles_fall_back_to_the_first_heading_then_the_file_name() {
-        let got = extract("/l/note.md", SourceKind::Markdown, "Intro.\n\n# The Heading\n\nText.");
+        let got = extract("/l/note.md", SourceKind::Markdown, "Intro.\n\n# The Heading\n\nText.", None);
         assert_eq!(got.title, "The Heading");
         assert_eq!(got.url, None);
         // Raw markdown, not rendered.
         assert_eq!(got.text, "Intro.\n\n# The Heading\n\nText.");
 
-        let got = extract("/l/Loose Note.MD", SourceKind::Markdown, "Just text, **bold**.");
+        let got = extract("/l/Loose Note.MD", SourceKind::Markdown, "Just text, **bold**.", None);
         assert_eq!(got.title, "Loose Note");
         assert_eq!(got.text, "Just text, **bold**.");
     }
@@ -351,7 +432,7 @@ mod tests {
 <p>Riksbanken lämnar räntan   oförändrad.</p><script>var x = 1;</script>\
 <hr><p class=\"source\">Clipped from <a href=\"https://example.com/a?x=1&amp;y=2\">https://example.com/a?x=1&amp;y=2</a></p>\
 </body></html>\n";
-        let got = extract("/l/Inbox/Rates & You.html", SourceKind::Html, html);
+        let got = extract("/l/Inbox/Rates & You.html", SourceKind::Html, html, None);
         assert_eq!(got.title, "Rates & You");
         assert_eq!(got.url.as_deref(), Some("https://example.com/a?x=1&y=2"));
         assert_eq!(got.kind, SourceKind::Html);
@@ -363,11 +444,11 @@ mod tests {
 
     #[test]
     fn a_page_that_is_not_a_capture_has_no_url_and_falls_back_for_its_title() {
-        let got = extract("/l/Inbox/page.html", SourceKind::Html, "<html><head><title> Plain  Page </title></head><body><p>Hi there.</p></body></html>");
+        let got = extract("/l/Inbox/page.html", SourceKind::Html, "<html><head><title> Plain  Page </title></head><body><p>Hi there.</p></body></html>", None);
         assert_eq!(got.title, "Plain Page");
         assert_eq!(got.url, None);
 
-        let got = extract("/l/Inbox/Untitled Page.htm", SourceKind::Html, "<p>No head at all.</p>");
+        let got = extract("/l/Inbox/Untitled Page.htm", SourceKind::Html, "<p>No head at all.</p>", None);
         assert_eq!(got.title, "Untitled Page");
         assert_eq!(got.text, "No head at all.");
     }
@@ -376,7 +457,7 @@ mod tests {
     fn html_text_is_capped_and_says_so() {
         let body = "word ".repeat(MAX_SOURCE_TEXT_CHARS / 5 + 500);
         let html = format!("<html><body><p>{}</p></body></html>", body);
-        let got = extract("/l/big.html", SourceKind::Html, &html);
+        let got = extract("/l/big.html", SourceKind::Html, &html, None);
         assert!(got.truncated);
         assert!(got.text.chars().count() <= MAX_SOURCE_TEXT_CHARS);
         assert!(got.text.ends_with("word"));
@@ -384,30 +465,50 @@ mod tests {
         // Identical to asking `visible_text` for this module's cap directly.
         assert_eq!(got.text, html_text::visible_text(&html, MAX_SOURCE_TEXT_CHARS));
         let uneven = format!("<p>{}</p>", "a bb ccc dddd eeeee ".repeat(4_000));
-        let got = extract("/l/uneven.html", SourceKind::Html, &uneven);
+        let got = extract("/l/uneven.html", SourceKind::Html, &uneven, None);
         assert!(got.truncated);
         assert_eq!(got.text, html_text::visible_text(&uneven, MAX_SOURCE_TEXT_CHARS));
 
         // Just under the cap: nothing was cut.
         let body = "word ".repeat(MAX_SOURCE_TEXT_CHARS / 5 - 10);
         let html = format!("<html><body><p>{}</p></body></html>", body);
-        let got = extract("/l/fits.html", SourceKind::Html, &html);
+        let got = extract("/l/fits.html", SourceKind::Html, &html, None);
         assert!(!got.truncated);
     }
 
     #[test]
     fn plain_text_is_returned_raw_and_capped_at_a_word() {
-        let got = extract("/l/Inbox/notes.txt", SourceKind::Text, "Line one.\n\n  Line two.\n");
+        let got = extract("/l/Inbox/notes.txt", SourceKind::Text, "Line one.\n\n  Line two.\n", None);
         assert_eq!(got.text, "Line one.\n\n  Line two.\n");
         assert_eq!(got.title, "notes");
         assert_eq!(got.url, None);
         assert!(!got.truncated);
 
         let long = "åäö ".repeat(MAX_SOURCE_TEXT_CHARS);
-        let got = extract("/l/long.txt", SourceKind::Text, &long);
+        let got = extract("/l/long.txt", SourceKind::Text, &long, None);
         assert!(got.truncated);
         assert!(got.text.chars().count() <= MAX_SOURCE_TEXT_CHARS);
         assert!(got.text.ends_with("åäö"));
+    }
+
+    #[test]
+    fn a_pdfs_text_is_the_text_it_is_given() {
+        // Nothing is read from the content; the title is the file's name.
+        let got = extract("/l/Inbox/Annual Report 2026.pdf", SourceKind::Pdf, "", None);
+        assert_eq!((got.title.as_str(), got.url, got.text.as_str(), got.truncated), ("Annual Report 2026", None, "", false));
+
+        let supplied = "Page one.\r\nStill page one.\r\r\n\n\n\nPage two\u{0} has a NUL\tand a tab.\u{c}\n";
+        let got = extract("/l/a.pdf", SourceKind::Pdf, "", Some(supplied));
+        assert_eq!(got.text, "Page one.\nStill page one.\n\nPage two has a NUL\tand a tab.");
+        assert_eq!(got.kind, SourceKind::Pdf);
+
+        let long = "ord ".repeat(MAX_SOURCE_TEXT_CHARS);
+        let got = extract("/l/a.pdf", SourceKind::Pdf, "", Some(&long));
+        assert!(got.truncated && got.text.chars().count() <= MAX_SOURCE_TEXT_CHARS);
+
+        // Text supplied for a kind that is read here is not used.
+        let got = extract("/l/a.txt", SourceKind::Text, "From the file.", Some("From the caller."));
+        assert_eq!(got.text, "From the file.");
     }
 
     #[test]
@@ -430,9 +531,16 @@ mod tests {
         assert_eq!(loaded.kind, SourceKind::Markdown);
         assert_eq!(loaded.size, 8);
 
+        // A PDF is identified by its bytes; they are not handed on as text.
         let pdf = dir.path().join("a.pdf");
-        std::fs::write(&pdf, b"%PDF-1.7").unwrap();
-        assert_eq!(load_source(&pdf.to_string_lossy()).err().as_deref(), Some(ERR_UNSUPPORTED));
+        std::fs::write(&pdf, b"%PDF-1.7\n\xff\xfe binary").unwrap();
+        let loaded = load_source(&pdf.to_string_lossy()).unwrap();
+        assert_eq!(loaded.id, hash_bytes(b"%PDF-1.7\n\xff\xfe binary"));
+        assert_eq!((loaded.kind, loaded.content.as_str()), (SourceKind::Pdf, ""));
+
+        let image = dir.path().join("a.png");
+        std::fs::write(&image, b"png").unwrap();
+        assert_eq!(load_source(&image.to_string_lossy()).err().as_deref(), Some(ERR_UNSUPPORTED));
 
         let missing = dir.path().join("missing.md");
         let err = load_source(&missing.to_string_lossy()).err().unwrap();

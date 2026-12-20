@@ -8,6 +8,8 @@ import { useRoutingStore } from '@/stores/routing-store';
 import { useEditorStore } from '@/stores/editor-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { usePermissionStore } from '@/stores/permission-store';
+import { isKnowledgeAskTool } from '@/lib/knowledge/ask-label';
+import { knowledgeAskTier, rememberKnowledgeAsk } from '@/lib/knowledge/ask-permission';
 import {
   useToolPermissionStore,
   selectPendingForConversation,
@@ -295,7 +297,11 @@ export function useCopilotChat({
         ? (useSettingsStore.getState().requireAllToolConfirmations
             ? 'none'
             : usePermissionStore.getState().isToolAllowed(mcpKey, mcp.connectionId, mcpTarget.projectRoot))
-        : usePermissionStore.getState().isToolAllowed(name, null, null);
+        // A yes to searching Knowledge is remembered per connection: it is a
+        // yes to that provider seeing the answers.
+        : isKnowledgeAskTool(name)
+          ? (useSettingsStore.getState().requireAllToolConfirmations ? 'none' : knowledgeAskTier(mcp.connectionId))
+          : usePermissionStore.getState().isToolAllowed(name, null, null);
       // An `mcp__…` name that resolves to no server has nothing to approve:
       // no card, and execution reports the error to the model.
       const mcpUnresolved = isMcpTool && !mcpTarget;
@@ -345,6 +351,8 @@ export function useCopilotChat({
           } else if (decision === 'always') {
             usePermissionStore.getState().allowToolAlways(mcpKey, mcp.connectionId, mcpTarget.projectRoot);
           }
+        } else if (isKnowledgeAskTool(name)) {
+          if (decision === 'session' || decision === 'always') rememberKnowledgeAsk(decision, mcp.connectionId);
         } else if (decision === 'session') {
           usePermissionStore.getState().allowToolSession(name);
         } else if (decision === 'always') {
@@ -746,6 +754,10 @@ export function useCopilotChat({
                     usePermissionStore.getState().allowToolSession(mcpKey);
                   } else if (decision === 'always') {
                     usePermissionStore.getState().allowToolAlways(mcpKey, mcpContext.connectionId, mcpTarget.projectRoot);
+                  }
+                } else if (isKnowledgeAskTool(name)) {
+                  if (decision === 'session' || decision === 'always') {
+                    rememberKnowledgeAsk(decision, mcpContext.connectionId);
                   }
                 } else if (decision === 'session') {
                   usePermissionStore.getState().allowToolSession(name);

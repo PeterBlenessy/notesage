@@ -30,6 +30,19 @@ export function inboxDir(notesRoot: string): string {
   return `${notesRoot.replace(/\/+$/, "")}/${INBOX_FOLDER_NAME}`;
 }
 
+/**
+ * The library root an Inbox folder belongs to — the inverse of
+ * {@link inboxDir}, for code that is handed the Inbox and needs what is
+ * around it. `null` when the path is not an Inbox folder.
+ */
+export function libraryRootOfInbox(dir: string): string | null {
+  const trimmed = dir.replace(/\/+$/, "");
+  const suffix = `/${INBOX_FOLDER_NAME}`;
+  if (!trimmed.endsWith(suffix)) return null;
+  const root = trimmed.slice(0, -suffix.length);
+  return root === "" ? null : root;
+}
+
 /** The Inbox's own metadata folder, the way a project keeps `.notesage/`. */
 export function inboxMetaDir(notesRoot: string): string {
   return `${inboxDir(notesRoot)}/.notesage`;

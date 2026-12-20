@@ -85,7 +85,7 @@ export interface ParsedDigest {
  * sentence. Only providers with grammar-constrained output are guaranteed not
  * to, so this takes the outermost `{…}` it can parse and nothing else.
  */
-function extractJsonObject(raw: string): unknown {
+export function extractJsonObject(raw: string): unknown {
   const text = raw.trim();
   const candidates: string[] = [text];
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
