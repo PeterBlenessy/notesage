@@ -173,6 +173,23 @@ describe('PermissionCard — accessibility (#83)', () => {
     expect(ariaLabel).toContain('…');
   });
 
+  it('describes a search of the knowledge in words, on the card and to a screen reader', () => {
+    render(
+      <PermissionCard
+        request={makeRequest({ toolKind: 'search_knowledge', toolInput: 'policy rate' })}
+      />,
+    );
+    const alert = screen.getByRole('alert');
+    const labelEl = document.getElementById(alert.getAttribute('aria-labelledby')!);
+    expect(labelEl!.textContent).toBe('Searching your knowledge');
+    expect(
+      screen.getByRole('button', { name: 'Allow searching your knowledge for policy rate' }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole('button', { name: 'Deny searching your knowledge for policy rate' }),
+    ).toBeDefined();
+  });
+
   it('renders a polite live region ready for future countdown announcements', () => {
     const { container } = render(<PermissionCard request={makeRequest()} />);
     const countdown = container.querySelector('[data-permission-countdown]');

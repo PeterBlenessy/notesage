@@ -9,6 +9,7 @@ import {
 } from '@/lib/ai/permission-resolve';
 import { TieredApprovalButtons } from '@/components/chat/TieredApprovalButtons';
 import { formatToolArgsPreview } from '@/lib/ai/tool-args';
+import { describeKnowledgeAsk, isKnowledgeAskTool } from '@/lib/knowledge/ask-label';
 import { t } from "@/lib/i18n";
 import { useLocale } from "@/lib/useLocale";
 
@@ -41,12 +42,24 @@ export function InlineHistoryPermission({ conversationId }: { conversationId: st
   if (directPending) {
     // An MCP tool is named by its server and its own name (see
     // `ToolCallPermissionCard`), not by the model-facing identifier.
+    // A search of the user's knowledge says what is asked and where the
+    // answer goes, as the in-stream card does.
+    const knowledgeAsk = !directPending.mcp && isKnowledgeAskTool(directPending.name)
+      ? describeKnowledgeAsk(directPending.arguments)
+      : null;
     const label = directPending.mcp
       ? `${t('chat.mcpToolCall', { tool: directPending.mcp.toolName })} · ${t('chat.mcpToolServer', { server: directPending.mcp.serverName })}`
-      : `Tool call: ${directPending.name}`;
+      : knowledgeAsk
+        ? knowledgeAsk.title
+        : `Tool call: ${directPending.name}`;
     const onDecide = (tier: ApprovalTier) => resolveDirectPermission(directPending, tier);
     return (
-      <Shell label={label} preview={formatToolArgsPreview(directPending.arguments)} onDecide={onDecide} />
+      <Shell
+        label={label}
+        note={knowledgeAsk?.note}
+        preview={knowledgeAsk ? null : formatToolArgsPreview(directPending.arguments)}
+        onDecide={onDecide}
+      />
     );
   }
 
@@ -55,10 +68,13 @@ export function InlineHistoryPermission({ conversationId }: { conversationId: st
 
 function Shell({
   label,
+  note,
   preview,
   onDecide,
 }: {
   label: string;
+  /** A sentence under the label, in place of raw arguments. */
+  note?: string;
   preview: string | null;
   onDecide: (tier: ApprovalTier) => void;
 }) {
@@ -75,6 +91,7 @@ function Shell({
         <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent-primary)]" strokeWidth={1.5} />
         <div className="min-w-0 flex-1">
           <p className="text-xs font-medium text-foreground">{label}</p>
+          {note && <p className="mt-0.5 text-[11px] text-muted-foreground">{note}</p>}
           {preview && (
             <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-all rounded bg-muted/50 px-2 py-1 font-mono text-[10px] text-muted-foreground">
               {preview}

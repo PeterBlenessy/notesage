@@ -15,12 +15,15 @@ import {
 } from "@/lib/html-viewer-sanitise";
 import { log, PERF } from "@/lib/logger";
 import { highlightDomMatches, clearDomHighlights } from "@/lib/dom-search";
+import { attachHtmlLinkHandler, followHtmlLink, scrollToFragment } from "@/lib/html-viewer-links";
 import {
   injectFindScript,
   HTML_FIND_NS,
   HTML_KEY_NS,
+  HTML_LINK_NS,
   type HtmlFindResult,
   type HtmlKeyMessage,
+  type HtmlLinkMessage,
 } from "./html-find-frame";
 import { CodeEditor } from "./CodeEditor";
 import { ViewerToolbarPill } from "./ViewerToolbarPill";
@@ -83,6 +86,8 @@ interface SanitisedHtmlBodyProps {
   hostRef: React.RefObject<HTMLDivElement | null>;
   zoom: number;
   fileName: string;
+  /** A link in the document was clicked and should be followed. */
+  onFollowLink: (href: string) => void;
 }
 
 /**
@@ -90,7 +95,7 @@ interface SanitisedHtmlBodyProps {
  * through `dangerouslySetInnerHTML`, because large inlined images are put
  * back on the parsed elements after the (small) sanitised string is parsed.
  */
-function SanitisedHtmlBody({ prepared, hostRef, zoom, fileName }: SanitisedHtmlBodyProps) {
+function SanitisedHtmlBody({ prepared, hostRef, zoom, fileName, onFollowLink }: SanitisedHtmlBodyProps) {
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -101,11 +106,20 @@ function SanitisedHtmlBody({ prepared, hostRef, zoom, fileName }: SanitisedHtmlB
     mountPreparedHtml(host, prepared, true);
   }, [prepared, hostRef]);
 
+  // The document is rendered inside the app's own webview, so a click on one
+  // of its links would navigate the APP. Every such click is taken over on
+  // the host element — which outlives the children written into it above.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    return attachHtmlLinkHandler(host, onFollowLink);
+  }, [hostRef, onFollowLink]);
+
   return (
     <div className="p-6">
       <div
         ref={hostRef}
-        className="bg-white text-black rounded-lg border border-border shadow-sm p-6 max-w-3xl mx-auto"
+        className="html-viewer-document bg-white text-black rounded-lg border border-border shadow-sm p-6 max-w-3xl mx-auto"
         style={{ zoom }}
         aria-label={`Rendered HTML: ${fileName}`}
         aria-busy={prepared === null ? true : undefined}
@@ -145,6 +159,16 @@ const ZOOM_STEP = 1.1;
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 2.0;
 
+/**
+ * The shortest time between two links followed on a sandboxed frame's say-so.
+ * A click cannot be told from a message the framed document's own script
+ * made up, so a script is kept from opening browser windows in a burst.
+ */
+const FRAME_LINK_MIN_INTERVAL_MS = 500;
+
+/** Longer than any address worth following; a frame's message is untrusted. */
+const FRAME_LINK_MAX_CHARS = 8192;
+
 const PILL_BTN =
   "inline-flex items-center gap-1 h-7 px-2 rounded-full text-xs hover:bg-muted/60 transition-colors disabled:opacity-50 disabled:pointer-events-none";
 
@@ -178,6 +202,12 @@ function PillDivider() {
  *   of which render path (sanitised-div, allowScripts iframe, unsafe-preview).
  * - `htmlViewerAllowScripts`: renders in an isolated `sandbox="allow-scripts"`
  *   iframe. Forms and event handlers are included when scripts are enabled.
+ *
+ * Links: a click on a link never navigates — not the webview (sanitised div)
+ * and not the frame (iframe paths). It is taken over and either handed to the
+ * system browser, scrolled to, or opened as a document; see
+ * `lib/html-viewer-links.ts`. That is also why a link's `href` survives
+ * "block external resources": following it is the reader's act, not a load.
  */
 export function HtmlViewer({
   content,
@@ -454,17 +484,51 @@ export function HtmlViewer({
     };
   }, [iframeContent]);
 
+  // A link clicked in the sanitised view: out to the system browser, to a
+  // place in this document, or to another document on disk. Fragments are
+  // looked up in the rendered tree and scrolled to in the viewer's own
+  // scroller, never by the webview (whose "document" is the whole app).
+  const followRenderedLink = useCallback(
+    (href: string) => {
+      void followHtmlLink(href, {
+        documentPath: filePath,
+        scrollToFragment: (fragment) => {
+          const host = renderRef.current;
+          return host !== null && scrollToFragment(host, scrollContainerRef.current, fragment);
+        },
+      }).catch(() => {});
+    },
+    [filePath],
+  );
+
+  // A link reported by the in-frame script (iframe paths). The frame scrolls
+  // to its own fragments, so only links that leave the document arrive here.
+  // Mirrored to a ref for the message listener below, which is mounted once.
+  const lastFrameLinkAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const followFrameLink = useCallback(
+    (href: string) => {
+      const now = performance.now();
+      if (now - lastFrameLinkAtRef.current < FRAME_LINK_MIN_INTERVAL_MS) return;
+      lastFrameLinkAtRef.current = now;
+      void followHtmlLink(href, { documentPath: filePath }).catch(() => {});
+    },
+    [filePath],
+  );
+  const followFrameLinkRef = useRef(followFrameLink);
+  followFrameLinkRef.current = followFrameLink;
+
   // Receive messages from the in-frame script: find results (match count /
-  // current index) and forwarded keyboard chords. The frame is sandboxed
-  // cross-origin, so its keydown events never reach this window — re-dispatch the
-  // forwarded chords on `window` so the app's window-level shortcuts fire while
-  // the rendered page has focus.
+  // current index), forwarded keyboard chords and clicked links. The frame is
+  // sandboxed cross-origin, so its keydown events never reach this window —
+  // re-dispatch the forwarded chords on `window` so the app's window-level
+  // shortcuts fire while the rendered page has focus.
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (e.source !== iframeRef.current?.contentWindow) return;
       const d = e.data as
         | HtmlFindResult
         | HtmlKeyMessage
+        | HtmlLinkMessage
         | undefined;
       if (!d) return;
       if (d.ns === HTML_FIND_NS) {
@@ -483,6 +547,10 @@ export function HtmlViewer({
             cancelable: true,
           }),
         );
+      } else if (d.ns === HTML_LINK_NS) {
+        if (typeof d.href === "string" && d.href.length <= FRAME_LINK_MAX_CHARS) {
+          followFrameLinkRef.current(d.href);
+        }
       }
     };
     window.addEventListener("message", onMessage);
@@ -925,6 +993,7 @@ export function HtmlViewer({
               hostRef={renderRef}
               zoom={zoom}
               fileName={fileName}
+              onFollowLink={followRenderedLink}
             />
           )}
         </div>

@@ -491,24 +491,31 @@ pub(crate) async fn bind_loopback() -> Result<(String, TcpListener), String> {
 }
 
 /// Accept a single callback request, reply with a friendly page, return params.
-async fn await_callback(listener: TcpListener) -> Result<CallbackParams, String> {
-    accept_callback(&listener).await
+async fn await_callback(listener: TcpListener, expected_state: &str) -> Result<CallbackParams, String> {
+    accept_callback(&listener, expected_state).await
 }
 
 /// [`await_callback`] on a listener the caller keeps, so it can go on
 /// accepting when a connection turns out not to be the redirect.
-pub(crate) async fn accept_callback(listener: &TcpListener) -> Result<CallbackParams, String> {
+pub(crate) async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result<CallbackParams, String> {
     let (stream, _) = listener
         .accept()
         .await
         .map_err(|e| format!("Callback accept failed: {}", e))?;
-    read_callback(stream).await
+    read_callback(stream, expected_state).await
 }
 
 /// Read the request on one accepted connection, reply with a friendly page,
 /// return the params. Apart from [`accept_callback`] so that a caller can
 /// keep accepting while a connection that has sent nothing yet is waited on.
-pub(crate) async fn read_callback(mut stream: tokio::net::TcpStream) -> Result<CallbackParams, String> {
+///
+/// `expected_state` is the `state` this sign-in sent out. It only chooses
+/// the page: the caller still compares it itself, and is the one that
+/// refuses the answer.
+pub(crate) async fn read_callback(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> Result<CallbackParams, String> {
     let mut buf = [0u8; 4096];
     let n = stream
         .read(&mut buf)
@@ -517,16 +524,48 @@ pub(crate) async fn read_callback(mut stream: tokio::net::TcpStream) -> Result<C
     let req = String::from_utf8_lossy(&buf[..n]);
     let params = parse_callback_request_line(req.lines().next().unwrap_or(""));
 
-    let page = "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;text-align:center;padding-top:3rem;color:#222\">\
-<h2>Authentication complete</h2><p>You can close this tab and return to Notesage.</p></body></html>";
+    let (status, page) = callback_page(&params, expected_state);
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         page.len(),
         page
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
     Ok(params)
+}
+
+/// The status line and page the browser is shown for a callback request.
+///
+/// It used to be "Authentication complete" for everything that reached the
+/// listener: a redirect carrying `error=access_denied` (the user pressed
+/// Cancel on the consent screen and was then told they had signed in), an
+/// answer the app was about to refuse because its `state` was not the one
+/// sent out, and a stray request for `/favicon.ico` alike.
+///
+/// Every word on the page is fixed. Nothing from the request is put into
+/// it: the `error` and `error_description` parameters are whatever the
+/// sender of the request chose to write, and this page is served from
+/// `127.0.0.1` to the user's own browser.
+pub(crate) fn callback_page(params: &CallbackParams, expected_state: &str) -> (&'static str, String) {
+    let refused = params.code.is_some() && params.state.as_deref() != Some(expected_state);
+    let (status, heading, body) = if params.error.is_some() || refused {
+        (
+            "200 OK",
+            "Sign-in was not completed",
+            "Nothing was shared with Notesage. You can close this tab and try again from the app.",
+        )
+    } else if params.code.is_some() {
+        ("200 OK", "Authentication complete", "You can close this tab and return to Notesage.")
+    } else {
+        ("404 Not Found", "Nothing here", "This address only finishes a sign-in that Notesage started.")
+    };
+    let page = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Notesage</title></head>\
+<body style=\"font-family:system-ui,sans-serif;text-align:center;padding-top:3rem;color:#222\">\
+<h2>{heading}</h2><p>{body}</p></body></html>"
+    );
+    (status, page)
 }
 
 async fn exchange_code(
@@ -711,7 +750,7 @@ pub async fn mcp_oauth_authorize(
         .map_err(|e| format!("Failed to open browser: {}", e))?;
 
     // Wait up to 5 minutes for the user to complete the browser flow.
-    let params = tokio::time::timeout(Duration::from_secs(300), await_callback(listener))
+    let params = tokio::time::timeout(Duration::from_secs(300), await_callback(listener, &state))
         .await
         .map_err(|_| "Timed out waiting for authorization".to_string())??;
 
@@ -802,6 +841,82 @@ mod tests {
         let p = parse_callback_request_line("GET /callback?error=access_denied&code=a%2Bb HTTP/1.1");
         assert_eq!(p.error.as_deref(), Some("access_denied"));
         assert_eq!(p.code.as_deref(), Some("a+b"));
+    }
+
+    fn params(query: &str) -> CallbackParams {
+        parse_callback_request_line(&format!("GET /callback?{query} HTTP/1.1"))
+    }
+
+    #[test]
+    fn the_callback_page_says_what_happened() {
+        let (status, page) = callback_page(&params("code=abc&state=mine"), "mine");
+        assert_eq!(status, "200 OK");
+        assert!(page.contains("Authentication complete"), "{page}");
+
+        // The user pressed Cancel on the consent screen.
+        let (status, page) = callback_page(&params("error=access_denied&state=mine"), "mine");
+        assert_eq!(status, "200 OK");
+        assert!(page.contains("Sign-in was not completed") && !page.contains("complete</h2>"), "{page}");
+
+        // An error wins over a code sent along with it.
+        let (_, page) = callback_page(&params("error=server_error&code=abc&state=mine"), "mine");
+        assert!(page.contains("Sign-in was not completed"), "{page}");
+
+        // An answer the app is about to refuse is not called a success.
+        for query in ["code=abc&state=someone-elses", "code=abc"] {
+            let (_, page) = callback_page(&params(query), "mine");
+            assert!(page.contains("Sign-in was not completed"), "{query}: {page}");
+        }
+
+        // Not a redirect at all.
+        for line in ["GET /favicon.ico HTTP/1.1", "GET /callback HTTP/1.1", ""] {
+            let (status, page) = callback_page(&parse_callback_request_line(line), "mine");
+            assert_eq!(status, "404 Not Found", "{line}");
+            assert!(page.contains("Nothing here"), "{line}: {page}");
+        }
+    }
+
+    #[test]
+    fn the_callback_page_repeats_nothing_from_the_request() {
+        let hostile = "error=%3Cscript%3Ealert(1)%3C%2Fscript%3E&error_description=%3Cimg%20src%3Dx%3E\
+&state=%3Cb%3Estate%3C%2Fb%3E&code=%3Ci%3Ecode%3C%2Fi%3E";
+        let parsed = params(hostile);
+        assert_eq!(parsed.error.as_deref(), Some("<script>alert(1)</script>"), "the test must really carry markup");
+        let pages = [
+            callback_page(&parsed, "mine").1,
+            callback_page(&params("code=%3Ci%3Ecode%3C%2Fi%3E&state=%3Cb%3Es%3C%2Fb%3E"), "<b>s</b>").1,
+        ];
+        for page in pages {
+            for fragment in ["<script", "alert(1)", "<img", "<b>", "<i>"] {
+                assert!(!page.contains(fragment), "{fragment} reached the page: {page}");
+            }
+        }
+    }
+
+    /// The whole exchange on a real socket: the request is read, the page
+    /// that matches it is what the browser receives.
+    #[tokio::test]
+    async fn a_denied_sign_in_is_answered_with_the_page_for_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let browser = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /callback?error=access_denied&state=mine HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let got = accept_callback(&listener, "mine").await.unwrap();
+        assert_eq!(got.error.as_deref(), Some("access_denied"));
+        let answer = browser.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.contains("Sign-in was not completed"), "{answer}");
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains(&format!("Content-Length: {}", body.len())), "{head}");
     }
 
     #[test]

@@ -5,8 +5,19 @@ import { isFlagEnabled } from "@/stores/flag-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useRoutingStore } from "@/stores/routing-store";
 import { canDigestWith, completeOnce, connectionModelLabel } from "@/lib/knowledge/complete";
-import { runDigestQueue, type DigestOutcome, type SourceFailure } from "@/lib/knowledge/digest-runner";
-import { isKnowledgeError, KNOWLEDGE_ERRORS } from "@/lib/knowledge/types";
+import {
+  MAX_SOURCE_FAILURES,
+  runDigestQueue,
+  type DigestOutcome,
+  type SourceFailure,
+} from "@/lib/knowledge/digest-runner";
+import {
+  isKnowledgeError,
+  KNOWLEDGE_ERRORS,
+  type CandidateOptions,
+  type ScopeFolder,
+} from "@/lib/knowledge/types";
+import { libraryRootOfInbox, recordingsDir } from "@/lib/notes-root";
 import type { Connection } from "@/lib/ai/connections";
 import { tauriApi } from "@/lib/tauri";
 import { log } from "@/lib/logger";
@@ -35,6 +46,71 @@ export const NOT_READY_RETRY_MS = 3000;
 /** How many waiting documents are counted before the number becomes "N+". */
 export const PENDING_COUNT_CAP = 200;
 
+/**
+ * A note is left alone until it has been unchanged this long. A capture is
+ * finished the moment it arrives; a note may be mid-sentence, and reading it
+ * now would spend a model call on a draft and another on the next draft.
+ */
+export const NOTE_SETTLE_SECS = 60 * 60;
+
+/** A transcript is rewritten while speakers are being named; shorter, because
+ *  nobody types a transcript. */
+export const TRANSCRIPT_SETTLE_SECS = 10 * 60;
+
+/** What is read, beyond the Inbox. Persisted. */
+export interface DigestScope {
+  /** The transcripts of recordings. */
+  includeTranscripts: boolean;
+  /** Every document in the library, not only the Inbox. */
+  includeLibrary: boolean;
+  /** PDFs, wherever documents are read. */
+  includePdfs: boolean;
+}
+
+export const DEFAULT_SCOPE: DigestScope = {
+  includeTranscripts: false,
+  includeLibrary: false,
+  includePdfs: true,
+};
+
+/**
+ * Where to look and what counts, for the Inbox at `inbox`.
+ *
+ * The Inbox is always read, and at once. The rest of the library is opt-in:
+ * those are the user's own notes rather than things they sent here to be
+ * read, so nothing outside the Inbox reaches a model until they say so.
+ * `connectionId` is the connection the text will be sent to — the backend
+ * leaves out every project locked to a different one.
+ */
+export function digestScope(
+  inbox: string,
+  scope: DigestScope,
+  connectionId: string | null,
+): { folders: ScopeFolder[]; options: CandidateOptions } {
+  const folders: ScopeFolder[] = [{ path: inbox }];
+  const root = libraryRootOfInbox(inbox);
+  if (root && scope.includeTranscripts) {
+    folders.push({ path: recordingsDir(root), onlyTranscripts: true, settleSecs: TRANSCRIPT_SETTLE_SECS });
+  }
+  if (root && scope.includeLibrary) {
+    folders.push({ path: root, library: true, settleSecs: NOTE_SETTLE_SECS });
+  }
+  return {
+    folders,
+    options: {
+      transcripts: scope.includeTranscripts,
+      pdfs: scope.includePdfs,
+      exclude: [],
+      connection: connectionId,
+    },
+  };
+}
+
+/** How often to look again while more than the Inbox is being read: nothing
+ *  announces a note that has just settled the way a listing change announces
+ *  a capture. */
+export const WIDE_SCOPE_POLL_MS = 15 * 60 * 1000;
+
 export type DigestStatus =
   | "idle"
   | "running"
@@ -53,7 +129,7 @@ interface DailyUsage {
   count: number;
 }
 
-interface KnowledgeDigestStore {
+interface KnowledgeDigestStore extends DigestScope {
   /** Process new Inbox items without being asked. Persisted. */
   autoProcess: boolean;
   /** Documents sent to the model per day, at most. Persisted. */
@@ -67,12 +143,21 @@ interface KnowledgeDigestStore {
   pending: number;
   /** Digests saved since launch — proof the thing is doing something. */
   savedThisSession: number;
+  /**
+   * Documents this connection keeps failing on while answering for others
+   * (too long for the model, declined). Left alone until the app restarts or
+   * the connection changes; not recorded as skipped, because another model
+   * may read them fine.
+   */
+  gaveUp: number;
   lastError: string | null;
   /** Not before this time (ms) unless the user asks. */
   retryAt: number;
 
   setAutoProcess: (on: boolean) => void;
   setDailyLimit: (limit: number) => void;
+  /** Change what is read beyond the Inbox. */
+  setScope: (scope: Partial<DigestScope>) => void;
   usedToday: () => number;
   /**
    * Work through the Inbox. `manual` is the user pressing "Process now": it
@@ -96,7 +181,7 @@ export function localDay(now: Date = new Date()): string {
  * model picked for that use case in Settings, which is how the provider and
  * model stay the user's choice without a second set of controls here.
  */
-function digestRoute(): { connection: Connection; model: string | undefined } | null {
+export function digestRoute(): { connection: Connection; model: string | undefined } | null {
   const routing = useRoutingStore.getState();
   for (const useCase of ["agent_tasks", "interactive"] as const) {
     const connection = routing.getConnectionForUseCase(useCase);
@@ -111,6 +196,20 @@ const unreadable = new Map<string, number>();
 const failures = new Map<string, SourceFailure>();
 let stopRequested = false;
 let running = false;
+/** The connection the failure counts were collected against. */
+let failuresFor: string | null = null;
+
+function countGaveUp(): number {
+  let count = 0;
+  for (const failure of failures.values()) if (failure.blamed >= MAX_SOURCE_FAILURES) count += 1;
+  return count;
+}
+
+/** The PDF reader pulls in the whole PDF engine; loaded when a PDF turns up. */
+async function readPdfText(path: string): Promise<string> {
+  const { readPdfText: read } = await import("@/lib/knowledge/pdf-text");
+  return read(path);
+}
 
 export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
   persist(
@@ -118,11 +217,13 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
       autoProcess: true,
       dailyLimit: DEFAULT_DAILY_LIMIT,
       usage: { day: localDay(), count: 0 },
+      ...DEFAULT_SCOPE,
 
       status: "idle",
       current: null,
       pending: 0,
       savedThisSession: 0,
+      gaveUp: 0,
       lastError: null,
       retryAt: 0,
 
@@ -134,6 +235,11 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
       setDailyLimit: (limit) => {
         const clamped = Math.min(MAX_DAILY_LIMIT, Math.max(1, Math.round(limit)));
         set({ dailyLimit: Number.isFinite(clamped) ? clamped : DEFAULT_DAILY_LIMIT });
+      },
+
+      setScope: (scope) => {
+        set(scope);
+        void get().refreshPending();
       },
 
       usedToday: () => {
@@ -152,7 +258,8 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
           return;
         }
         try {
-          const waiting = await tauriApi.knowledgeCandidates(dir, PENDING_COUNT_CAP);
+          const { folders, options } = digestScope(dir, get(), digestRoute()?.connection.id ?? null);
+          const waiting = await tauriApi.knowledgeCandidates(folders, options, PENDING_COUNT_CAP);
           set({ pending: waiting.length });
         } catch (error) {
           if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) return;
@@ -182,15 +289,28 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
 
         running = true;
         stopRequested = false;
-        set({ status: "running", lastError: null });
+        // What one model could not read says nothing about another.
+        const routed = `${connection.id}\n${model ?? ""}`;
+        if (failuresFor !== routed) {
+          failures.clear();
+          unreadable.clear();
+          failuresFor = routed;
+        }
+        set({ status: "running", lastError: null, gaveUp: countGaveUp() });
         try {
           const result = await runDigestQueue({
             api: tauriApi,
             complete: (prompt) => completeOnce(prompt, connection, { workDir: dir, model }),
             modelLabel: connectionModelLabel(connection, model),
+            audience: { connection: connection.id },
             unreadable,
             failures,
-            candidates: (limit) => tauriApi.knowledgeCandidates(dir, limit),
+            readPdfText,
+            // Asked for afresh each time: the switches may change mid-pass.
+            candidates: (limit) => {
+              const { folders, options } = digestScope(dir, get(), connection.id);
+              return tauriApi.knowledgeCandidates(folders, options, limit);
+            },
             callsLeft: () => get().dailyLimit - get().usedToday(),
             shouldContinue: () => !stopRequested && isFlagEnabled("knowledge") && (manual || get().autoProcess),
             onModelCall: () => {
@@ -229,7 +349,7 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         } finally {
           running = false;
           stopRequested = false;
-          set({ current: null });
+          set({ current: null, gaveUp: countGaveUp() });
           await get().refreshPending();
         }
       },
@@ -241,6 +361,9 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         autoProcess: state.autoProcess,
         dailyLimit: state.dailyLimit,
         usage: state.usage,
+        includeTranscripts: state.includeTranscripts,
+        includeLibrary: state.includeLibrary,
+        includePdfs: state.includePdfs,
       }),
     },
   ),
@@ -252,4 +375,5 @@ export function resetKnowledgeDigestForTests(): void {
   stopRequested = false;
   unreadable.clear();
   failures.clear();
+  failuresFor = null;
 }

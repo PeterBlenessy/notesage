@@ -4,6 +4,8 @@
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { AgentActivity, ToolCallContentItem } from '@/lib/ai/types';
 import type { Connection } from '@/lib/ai/connections';
+import { t } from '@/lib/i18n';
+import { knowledgeAskLabel } from '@/lib/knowledge/ask-label';
 
 // ---------------------------------------------------------------------------
 // ACP types
@@ -409,6 +411,8 @@ export function formatAcpToolName(kind?: string, title?: string): string {
       return 'Running skill script';
     case 'read_skill_content':
       return 'Loading skill';
+    case 'search_knowledge':
+      return t('knowledge.ask.label');
     default:
       if (title) return title;
       if (kind) return kind;
@@ -564,6 +568,8 @@ export function formatToolLabel(kind: string, args?: Record<string, unknown>, ti
       const tmpl = getArg('template');
       return tmpl ? `Generating presentation (${tmpl})` : 'Generating presentation';
     }
+    case 'search_knowledge':
+      return knowledgeAskLabel(args);
     default: {
       // Use title if it's more descriptive than the raw kind
       if (effectiveTitle && effectiveTitle.length > 0) return effectiveTitle;

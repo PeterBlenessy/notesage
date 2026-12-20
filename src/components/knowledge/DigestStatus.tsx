@@ -1,22 +1,41 @@
-import { useId } from "react";
+import { useId, useState } from "react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { t } from "@/lib/i18n";
 import {
+  digestRoute,
   MAX_DAILY_LIMIT,
   PENDING_COUNT_CAP,
   useKnowledgeDigestStore,
+  type DigestScope,
   type DigestStatus as Status,
 } from "@/stores/knowledge-digest-store";
 
+interface LineState {
+  current: string | null;
+  pending: number;
+  autoProcess: boolean;
+  lastError: string | null;
+  /** More than the Inbox is read. */
+  wide: boolean;
+}
+
 /** The one sentence that says what the background reading is doing. */
-function statusLine(
-  status: Status,
-  { current, pending, autoProcess, lastError }: { current: string | null; pending: number; autoProcess: boolean; lastError: string | null },
-): string {
+function statusLine(status: Status, { current, pending, autoProcess, lastError, wide }: LineState): string {
   switch (status) {
     case "running":
-      return current ? t("knowledge.status.running", { title: current }) : t("knowledge.status.starting");
+      if (current) return t("knowledge.status.running", { title: current });
+      return wide ? t("knowledge.status.startingWide") : t("knowledge.status.starting");
     case "limit":
       return t("knowledge.status.limit");
     case "no-connection":
@@ -26,18 +45,130 @@ function statusLine(
     case "failing":
       return t("knowledge.status.failing", { error: lastError ?? "" });
     case "idle":
-      if (pending === 0) return t("knowledge.status.upToDate");
+      if (pending === 0) return wide ? t("knowledge.status.upToDateWide") : t("knowledge.status.upToDate");
       if (!autoProcess) return t("knowledge.status.off");
-      return pending >= PENDING_COUNT_CAP
-        ? t("knowledge.status.waitingMany", { count: PENDING_COUNT_CAP })
-        : t("knowledge.status.waiting", { count: pending });
+      if (pending >= PENDING_COUNT_CAP) {
+        return wide
+          ? t("knowledge.status.waitingManyWide", { count: PENDING_COUNT_CAP })
+          : t("knowledge.status.waitingMany", { count: PENDING_COUNT_CAP });
+      }
+      return wide ? t("knowledge.status.waitingWide", { count: pending }) : t("knowledge.status.waiting", { count: pending });
   }
 }
 
+function ScopeSwitch({
+  checked,
+  onChange,
+  label,
+  hint,
+  testId,
+}: {
+  checked: boolean;
+  onChange: (on: boolean) => void;
+  label: string;
+  hint: string;
+  testId: string;
+}) {
+  const id = useId();
+  return (
+    <span className="flex min-w-0 items-start gap-2">
+      <Switch id={id} checked={checked} onCheckedChange={onChange} className="mt-0.5" data-testid={testId} />
+      <label htmlFor={id} className="flex min-w-0 flex-col">
+        <span className="text-foreground">{label}</span>
+        <span>{hint}</span>
+      </label>
+    </span>
+  );
+}
+
 /**
- * What the background reading is doing, and the three things a person can
- * decide about it: whether it runs on its own, how many documents a day, and
- * "now".
+ * What is read besides the Inbox.
+ *
+ * The Inbox is things the user sent here to be read. Everything else is their
+ * own writing and their own conversations, so each wider circle is a switch
+ * that is off until they turn it on — and the widest one, the whole library,
+ * is confirmed with the name of the connection the text will go to.
+ */
+function ScopeSwitches() {
+  const includeTranscripts = useKnowledgeDigestStore((s) => s.includeTranscripts);
+  const includeLibrary = useKnowledgeDigestStore((s) => s.includeLibrary);
+  const includePdfs = useKnowledgeDigestStore((s) => s.includePdfs);
+  // Which switch is being confirmed, and whether the question is up. Two
+  // pieces of state so the words do not change while the dialog fades out.
+  const [confirming, setConfirming] = useState<keyof DigestScope>("includeLibrary");
+  const [asking, setAsking] = useState(false);
+  const ask = (scope: keyof DigestScope) => {
+    setConfirming(scope);
+    setAsking(true);
+  };
+
+  const apply = (scope: Partial<DigestScope>) => {
+    const store = useKnowledgeDigestStore.getState();
+    store.setScope(scope);
+    // Widening is a reason to look; narrowing never starts anything.
+    if (Object.values(scope).some(Boolean)) void store.run();
+  };
+  const connection = digestRoute()?.connection.label ?? null;
+
+  return (
+    <div
+      className="mt-3 flex flex-col gap-y-3 border-t border-border pt-3"
+      role="group"
+      aria-label={t("knowledge.scope.label")}
+      data-testid="knowledge-scope"
+    >
+      <ScopeSwitch
+        checked={includeTranscripts}
+        onChange={(on) => (on ? ask("includeTranscripts") : apply({ includeTranscripts: false }))}
+        label={t("knowledge.scope.transcripts")}
+        hint={t("knowledge.scope.transcriptsHint")}
+        testId="knowledge-scope-transcripts"
+      />
+      <ScopeSwitch
+        checked={includeLibrary}
+        onChange={(on) => (on ? ask("includeLibrary") : apply({ includeLibrary: false }))}
+        label={t("knowledge.scope.library")}
+        hint={t("knowledge.scope.libraryHint")}
+        testId="knowledge-scope-library"
+      />
+      <ScopeSwitch
+        checked={includePdfs}
+        onChange={(on) => apply({ includePdfs: on })}
+        label={t("knowledge.scope.pdfs")}
+        hint={t("knowledge.scope.pdfsHint")}
+        testId="knowledge-scope-pdfs"
+      />
+
+      <AlertDialog open={asking} onOpenChange={setAsking}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {confirming === "includeLibrary" ? t("knowledge.scope.libraryConfirmTitle") : t("knowledge.scope.transcriptsConfirmTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirming === "includeLibrary" ? t("knowledge.scope.libraryConfirmBody") : t("knowledge.scope.transcriptsConfirmBody")}{" "}
+              {connection ? t("knowledge.scope.sentTo", { connection }) : t("knowledge.scope.sentToNone")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("knowledge.cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => apply({ [confirming]: true })}
+              data-testid="knowledge-scope-confirm"
+            >
+              {t("knowledge.scope.confirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+/**
+ * What the background reading is doing, and what a person can decide about
+ * it: whether it runs on its own, how many documents a day, "now", and how
+ * much of the library it reads.
  *
  * It lives on the Knowledge screen rather than in Settings because this is
  * where the question comes up — "why is my article not here yet?" — and the
@@ -50,6 +181,8 @@ export function DigestStatus() {
   const lastError = useKnowledgeDigestStore((s) => s.lastError);
   const autoProcess = useKnowledgeDigestStore((s) => s.autoProcess);
   const dailyLimit = useKnowledgeDigestStore((s) => s.dailyLimit);
+  const gaveUp = useKnowledgeDigestStore((s) => s.gaveUp);
+  const wide = useKnowledgeDigestStore((s) => s.includeTranscripts || s.includeLibrary);
   // Subscribed to `usage` so the count repaints; read through the day check.
   useKnowledgeDigestStore((s) => s.usage);
   const used = useKnowledgeDigestStore.getState().usedToday();
@@ -68,7 +201,12 @@ export function DigestStatus() {
     >
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <p className="min-w-0 flex-1 basis-64" role="status" aria-live="polite" data-testid="knowledge-status-line">
-          {statusLine(status, { current, pending, autoProcess, lastError })}
+          {statusLine(status, { current, pending, autoProcess, lastError, wide })}
+          {gaveUp > 0 && !running && (
+            <span className="block" data-testid="knowledge-gave-up">
+              {t("knowledge.status.gaveUp", { count: gaveUp })}
+            </span>
+          )}
         </p>
         <span className="shrink-0 tabular-nums" data-testid="knowledge-used-today">
           {t("knowledge.usedToday", { used, limit: dailyLimit })}
@@ -129,6 +267,8 @@ export function DigestStatus() {
           />
         </span>
       </div>
+
+      <ScopeSwitches />
     </section>
   );
 }

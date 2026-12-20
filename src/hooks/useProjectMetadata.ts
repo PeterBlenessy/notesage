@@ -178,19 +178,52 @@ export async function loadProjectMetadata(
   }
 }
 
+/** How long an edit to a project's settings waits for the next one. */
+export const METADATA_SAVE_DEBOUNCE_MS = 1000;
+
+/** The connection a project is locked to, as its settings say. */
+function lockOf(metadata: ProjectMetadata): string | null {
+  return metadata.aiLock?.connectionId ?? null;
+}
+
 async function saveProjectMetadata(
   projectPath: string,
   metadata: ProjectMetadata,
   setClean: (path: string) => void,
+  /** Each project's AI lock as the file has it; not known while a write is
+   *  under way or after one failed. */
+  lockOnDisk: Map<string, string | null>,
 ): Promise<void> {
   const filePath = getMetadataPath(projectPath);
   // Never persist the fail-closed stand-in: it is not the file's contents.
   if (useProjectMetadataStore.getState().unavailablePaths.has(projectPath)) return;
+  const toastId = `project-metadata-save-failed:${projectPath}`;
+  lockOnDisk.delete(projectPath);
   try {
     await tauriApi.writeFile(filePath, JSON.stringify(metadata, null, 2));
-    setClean(projectPath);
+    lockOnDisk.set(projectPath, lockOf(metadata));
+    // Clean only if this is still what the project's settings are: an edit
+    // made while the file was being written is not on disk, and its own
+    // save is already waiting.
+    if (useProjectMetadataStore.getState().metadataMap[projectPath] === metadata) setClean(projectPath);
+    toast.dismiss(toastId);
   } catch (error) {
     console.error(`Failed to save project metadata for ${projectPath}:`, error);
+    log.error('project-metadata', `Failed to save project metadata for ${projectPath}`, error);
+    // Said out loud: the file is where everything outside this window reads
+    // a project's AI lock from (background reading, an agent's own search),
+    // so a lock that is not on disk is a lock they do not see.
+    toast.error(t('toast.projectMetadataSaveFailed', { project: folderNameFromPath(projectPath) }), {
+      id: toastId,
+      duration: Infinity,
+      action: {
+        label: t('toast.projectMetadataRetry'),
+        onClick: () => {
+          const current = useProjectMetadataStore.getState().metadataMap[projectPath];
+          if (current) void saveProjectMetadata(projectPath, current, setClean, lockOnDisk);
+        },
+      },
+    });
   }
 }
 
@@ -199,6 +232,9 @@ export function useProjectMetadata() {
   const { metadataMap, dirtyPaths, setMetadata, setClean } = useProjectMetadataStore();
   const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const loadedPathsRef = useRef<Set<string>>(new Set());
+  /** Each project's AI lock as the file on disk has it (as loaded, or as
+   *  last saved). No entry: not known, which is treated as "differs". */
+  const lockOnDiskRef = useRef<Map<string, string | null>>(new Map());
 
   // Load metadata for newly added projects
   useEffect(() => {
@@ -249,6 +285,11 @@ export function useProjectMetadata() {
 
   // Debounced auto-save for dirty projects
   useEffect(() => {
+    // Settings that are not dirty are what is on disk.
+    for (const [path, metadata] of Object.entries(metadataMap)) {
+      if (!dirtyPaths.has(path)) lockOnDiskRef.current.set(path, lockOf(metadata));
+    }
+
     for (const dirtyPath of dirtyPaths) {
       const metadata = metadataMap[dirtyPath];
       if (!metadata) continue;
@@ -257,10 +298,20 @@ export function useProjectMetadata() {
       const existing = saveTimersRef.current.get(dirtyPath);
       if (existing) clearTimeout(existing);
 
-      const timer = setTimeout(() => {
-        saveProjectMetadata(dirtyPath, metadata, setClean);
-        saveTimersRef.current.delete(dirtyPath);
-      }, 1000);
+      // A change to the AI lock does not wait. The window applies it at
+      // once from memory, but background reading and an agent's own search
+      // read it from the file, and for as long as the file lags they see
+      // the project as it was.
+      const lockOnDisk = lockOnDiskRef.current.get(dirtyPath);
+      const lockChanged = lockOnDisk === undefined || lockOnDisk !== lockOf(metadata);
+
+      const timer = setTimeout(
+        () => {
+          saveProjectMetadata(dirtyPath, metadata, setClean, lockOnDiskRef.current);
+          saveTimersRef.current.delete(dirtyPath);
+        },
+        lockChanged ? 0 : METADATA_SAVE_DEBOUNCE_MS,
+      );
 
       saveTimersRef.current.set(dirtyPath, timer);
     }

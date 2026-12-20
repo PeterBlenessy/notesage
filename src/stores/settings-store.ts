@@ -406,11 +406,12 @@ interface SettingsStore {
   htmlViewerAllowScripts: boolean;
   setHtmlViewerAllowScripts: (enabled: boolean) => void;
   /**
-   * When true, the HTML viewer strips external network resources (remote `src`,
-   * `href`, and `srcset` attribute values starting with `https?:`) before
+   * When true, the HTML viewer strips external network resources (remote URLs
+   * in `src`, `href`, `srcset` and the other attributes a page loads from by
+   * itself; the list is in docs/features/document-formats.md) before
    * rendering. Applied via a shared `stripExternalResources()` utility on all
    * render paths (sanitised-div, allowScripts iframe, unsafe-preview iframe).
-   * Inline `<style>` blocks, `data:` URIs, `blob:` URIs, and relative paths are
+   * A link's `href`, `data:` URIs, `blob:` URIs, and relative paths are
    * unaffected. Default false (all resources load freely).
    */
   htmlViewerBlockExternalResources: boolean;

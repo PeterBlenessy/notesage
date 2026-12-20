@@ -4,7 +4,7 @@ import { log } from "@/lib/logger";
 import { useFlag } from "@/stores/flag-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
-import { RETRY_AFTER_MS, useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
+import { RETRY_AFTER_MS, useKnowledgeDigestStore, WIDE_SCOPE_POLL_MS } from "@/stores/knowledge-digest-store";
 
 /**
  * useKnowledgeDigest — what makes Inbox captures turn into knowledge without
@@ -26,6 +26,8 @@ import { RETRY_AFTER_MS, useKnowledgeDigestStore } from "@/stores/knowledge-dige
  *    summaries the Inbox rows show.
  * 3. When a digest is saved: refresh whatever is on screen.
  * 4. After the connection stopped answering: try again later.
+ * 5. While more than the Inbox is read (recordings, the whole library): look
+ *    again every so often, since nothing announces a note that has settled.
  */
 
 /** A share writes the file and its sidecar, and several shares arrive
@@ -55,6 +57,7 @@ export function useKnowledgeDigest(): void {
   const dir = useInboxStore((s) => s.dir);
   const items = useInboxStore((s) => s.items);
   const retryAt = useKnowledgeDigestStore((s) => s.retryAt);
+  const wideScope = useKnowledgeDigestStore((s) => s.includeTranscripts || s.includeLibrary);
   const ready = useKnowledgeStore((s) => s.ready);
 
   // 0. Switched off in Settings while the app is running: take the screen and
@@ -132,4 +135,20 @@ export function useKnowledgeDigest(): void {
     }, wait);
     return () => window.clearTimeout(timer);
   }, [enabled, retryAt]);
+
+  // 5. The Inbox announces itself through its listing; a note outside it
+  //    becomes readable just by being left alone for a while. Also looks once
+  //    shortly after the wider scope is switched on.
+  useEffect(() => {
+    if (!enabled || !dir || !ready || !wideScope) return;
+    const look = () => {
+      useKnowledgeDigestStore.getState().run().catch(warn("Library processing failed"));
+    };
+    const first = window.setTimeout(look, DIGEST_SETTLE_MS);
+    const timer = window.setInterval(look, WIDE_SCOPE_POLL_MS);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [enabled, dir, ready, wideScope]);
 }

@@ -261,7 +261,7 @@ export async function handleLinkNavigation(
 }
 
 /** Normalize a path by resolving . and .. segments. */
-function normalizePath(path: string): string {
+export function normalizePath(path: string): string {
   const parts = path.split('/');
   const resolved: string[] = [];
   for (const part of parts) {

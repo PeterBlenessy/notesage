@@ -2,11 +2,40 @@ import { useEffect, useRef } from "react";
 import { Search } from "lucide-react";
 import { t } from "@/lib/i18n";
 import { useLocale } from "@/lib/useLocale";
-import { useKnowledgeStore } from "@/stores/knowledge-store";
+import { cn } from "@/lib/utils";
+import { useKnowledgeStore, type KnowledgeListView } from "@/stores/knowledge-store";
 import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import type { TopicSummary } from "@/lib/knowledge/types";
 import { DigestStatus } from "./DigestStatus";
+import { ReviewView } from "./ReviewView";
 import { kindLabel, TopicPageView } from "./TopicPageView";
+
+function ViewSwitch({ view }: { view: KnowledgeListView }) {
+  const entries: { id: KnowledgeListView; label: string }[] = [
+    { id: "topics", label: t("knowledge.view.topics") },
+    { id: "review", label: t("knowledge.view.review") },
+  ];
+  return (
+    <div className="mt-4 flex gap-1" role="group" aria-label={t("knowledge.view.label")}>
+      {entries.map((entry) => (
+        <button
+          key={entry.id}
+          type="button"
+          aria-pressed={view === entry.id}
+          onClick={() => useKnowledgeStore.getState().showView(entry.id)}
+          className={cn(
+            "h-7 rounded-md px-2.5 text-xs transition-colors",
+            "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent-primary)]",
+            view === entry.id ? "bg-muted text-foreground" : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+          )}
+          data-testid={`knowledge-view-${entry.id}`}
+        >
+          {entry.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 function TopicRow({ topic, onOpen }: { topic: TopicSummary; onOpen: (name: string) => void }) {
   return (
@@ -33,8 +62,9 @@ function TopicRow({ topic, onOpen }: { topic: TopicSummary; onOpen: (name: strin
 /**
  * The Knowledge screen — a mode of the document column, like the Inbox.
  *
- * Two levels and no more: the topics, and one topic. Escape goes back up a
- * level and then out, so it is never a place you cannot leave.
+ * Two levels and no more: a list (the topics, or what needs looking at), and
+ * one topic. Escape goes back up a level and then out, so it is never a place
+ * you cannot leave.
  */
 export function KnowledgeView() {
   // `t()` reads module state — subscribe so a language change repaints this.
@@ -44,6 +74,7 @@ export function KnowledgeView() {
   const topics = useKnowledgeStore((s) => s.topics);
   const overview = useKnowledgeStore((s) => s.overview);
   const filter = useKnowledgeStore((s) => s.filter);
+  const view = useKnowledgeStore((s) => s.view);
   const error = useKnowledgeStore((s) => s.error);
   const loading = useKnowledgeStore((s) => s.loading);
   const setFilter = useKnowledgeStore((s) => s.setFilter);
@@ -80,6 +111,7 @@ export function KnowledgeView() {
       }
       event.preventDefault();
       if (store.topic !== null) store.showTopic(null);
+      else if (store.view === "review") store.showView("topics");
       else store.closeKnowledge();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -114,7 +146,12 @@ export function KnowledgeView() {
                 <p className="mt-1 max-w-xl text-xs text-muted-foreground">{t("knowledge.subtitle")}</p>
               </header>
 
-              <DigestStatus />
+              {/* Also with nothing learned yet: documents that were set aside
+                  are listed under Review, and that is where "why is nothing
+                  here?" is answered. */}
+              <ViewSwitch view={view} />
+
+              {view === "topics" && <DigestStatus />}
 
               {error && (
                 <p role="alert" className="mt-4 text-xs text-destructive" data-testid="knowledge-error">
@@ -122,7 +159,9 @@ export function KnowledgeView() {
                 </p>
               )}
 
-              {empty && !loading && !error ? (
+              {view === "review" ? (
+                <ReviewView />
+              ) : empty && !loading && !error ? (
                 <div className="mt-16 text-center" data-testid="knowledge-empty">
                   <p className="font-serif text-[17px] text-foreground">{t("knowledge.empty")}</p>
                   <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">{t("knowledge.emptyHint")}</p>

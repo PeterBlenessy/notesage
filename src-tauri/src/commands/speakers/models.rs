@@ -119,6 +119,9 @@ pub fn delete_all(dir: &Path) -> Result<usize, String> {
                 Err(e) => return Err(format!("Could not delete {}: {e}", path.display())),
             }
         }
+        // The record of which version a partial download held goes with it.
+        // It is bookkeeping, not a file the user downloaded, so not counted.
+        let _ = std::fs::remove_file(crate::commands::transcribe::model_download::validator_path(&temp_path(dir, m)));
     }
     Ok(removed)
 }

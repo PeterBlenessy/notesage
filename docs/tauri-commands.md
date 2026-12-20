@@ -696,7 +696,7 @@ pub struct HfAccountStatus {
 
 **Which requests carry the token:** only `https` requests to the host `huggingface.co` (`hf.co` is rewritten to it). Not subdomains, not other hosts, and not the CDN a `/resolve/` URL redirects to — the `Authorization` header is dropped on a redirect to another host. A custom model on another host and the voice models (GitHub) are fetched without it. An expired token is refreshed first when there is a refresh token. When Hugging Face answers 401 to a request that carried the token, the token is checked against `/oauth/userinfo`: if it is no longer accepted (and cannot be refreshed) the account becomes `needs_sign_in` and the request is repeated anonymously, so public models keep working.
 
-**Local LLM downloads** (`download_local_model`, in `model_providers/llm_download.rs`) use the same resumable engine as the Whisper models (`transcribe/model_download.rs`): the file is written to `<filename>.downloading` and renamed when complete; a partial file is kept after a failure or a quit and continued with an HTTP `Range` request (an explicit cancel deletes it; ones no offered model can continue are removed at startup); there is no limit on the total time, only a 30 s connect timeout and a 30 s stall timeout; the disk is checked against the announced length; and a `.gguf` file must start with the `GGUF` magic number (`Downloaded file failed verification (not a GGUF model file). It was removed; try again.`). The vision projector (`mmproj`) of a model that has one is downloaded the same way; its failure does not fail the model. Progress is still `local-model-download-progress` (`{ model, downloaded, total }`), at most about ten per second, starting at the bytes already on disk for a continued download.
+**Local LLM downloads** (`download_local_model`, in `model_providers/llm_download.rs`) use the same resumable engine as the Whisper models (`transcribe/model_download.rs`): the file is written to `<filename>.downloading` and renamed when complete; a partial file is kept after a failure or a quit and continued with an HTTP `Range` request (an explicit cancel deletes it; ones no offered model can continue are removed at startup, on a thread of their own, with a `[perf:startup] partial-download sweep` log line); a partial file is only continued with bytes of the same file (see "Continuing only the same file" under the Whisper model download); there is no limit on the total time, only a 30 s connect timeout and a 30 s stall timeout; the disk is checked against the announced length; and a `.gguf` file must start with the `GGUF` magic number (`Downloaded file failed verification (not a GGUF model file). It was removed; try again.`). The vision projector (`mmproj`) of a model that has one is downloaded the same way; its failure does not fail the model. Progress is still `local-model-download-progress` (`{ model, downloaded, total }`), at most about ten per second, starting at the bytes already on disk for a continued download.
 
 **`add_custom_local_model`** accepts only a parseable `https` URL whose path ends in `.gguf` (any host; a query such as `?download=true` is fine) and otherwise fails with `Enter the https:// download URL of a .gguf file, …`. A Hugging Face `/blob/` page link is stored as the `/resolve/` file link.
 
@@ -705,6 +705,8 @@ pub struct HfAccountStatus {
 Located in `src-tauri/src/commands/credentials.rs`
 
 API keys are stored in the OS credential manager (macOS Keychain) instead of localStorage. AI commands resolve keys from the keychain using a `connection_id` — keys never transit through Tauri IPC.
+
+**Backend-only entries.** `notesage:huggingface:oauth` (the Hugging Face sign-in) belongs to the backend alone. `store_credential`, `get_credential` and `delete_credential` refuse it, however the name is capitalised, with `This keychain entry is managed by Notesage and cannot be read or changed here.`; a connection whose id would resolve to it is treated as having no credential, so the sign-in can never be sent somewhere as that connection's API key; and `migrate_credentials` skips such a connection. Only `hf_account` reaches the entry, through `backend_credential` / `store_backend_credential` / `delete_backend_credential`. The MCP sign-in tokens (`notesage:mcp:<server>:oauth`) are not on that list: the settings screen moves them itself when a server is renamed.
 
 ### store_credential
 
@@ -1490,17 +1492,17 @@ const results = await tauriApi.indexSearchResearch(
 
 ## Knowledge
 
-Located in `src-tauri/src/knowledge/` (`mod.rs`: managed state `KnowledgeState`, the command logic and the thin command wrappers; `text.rs`: the text a source is digested from; `verify.rs`: quote verification; `records.rs`: the record files; `db.rs`: the derived database). Desktop only: none of these commands is in the iOS handler list.
+Located in `src-tauri/src/knowledge/` (`mod.rs`: managed state `KnowledgeState`, the command logic and the thin command wrappers; `text.rs`: the text a source is digested from; `verify.rs`: quote verification; `records.rs`: the record files; `aliases.rs`: merged and renamed topics; `checks.rs`: stored contradiction checks; `duplicates.rs`: topics that look like one thing under two names; `db.rs`: the derived database). Desktop only: none of these commands is in the iOS handler list.
 
 The app digests documents (mainly `Inbox/` captures) into a summary, topics and claims. The model call happens in the frontend; these commands extract the text a source is digested from, **verify every claim's quote against that text**, and store and query the result.
 
-Conventions: arguments are camelCase on the frontend side (every argument here is a single word), the fields of every returned struct and of `DigestInput` are camelCase, and every command returns `Result<T, String>`. All of them run on the blocking pool (`run_blocking`), never on an async worker.
+Conventions: arguments are camelCase on the frontend side (`matchAny`, `newName`; the rest are single words), the fields of every returned struct and of `DigestInput` are camelCase, and every command returns `Result<T, String>`. All of them run on the blocking pool (`run_blocking`), never on an async worker.
 
 **Source identity.** A source's `id` is the lowercase hex SHA-256 of the file's content: the same value the index stores in `files.content_hash`. A source is "the file with this content", so a digest keeps pointing at its document after the file is moved (Inbox → a project) or renamed, and stops matching once the document is edited.
 
 **Storage.** Two layers:
 
-- *Records* are the durable truth: one pretty-printed JSON file per digested source at `<library root>/.notesage/knowledge/sources/<id>.json`, written atomically (temporary file in the same folder, then rename). They are inside the library, so iCloud carries them to the user's other devices. The record of a source lives under the library root that contains it (`path` is then relative to that root, forward slashes); a source outside every root is recorded under the first root with an absolute `path`, which is informational only (see below: an absolute path in a record is never followed).
+- *Records* are the durable truth: one pretty-printed JSON file per digested source at `<library root>/.notesage/knowledge/sources/<id>.json`, written atomically (temporary file in the same folder, then rename). Two more kinds of small file sit beside them and are durable in the same way: `aliases/<sha256 of the merged name's key>.json` (one per merged or respelled topic name, see "Merged topics") and `checks/<sha256 of the topic's key>.json` (one stored contradiction check per topic, see `knowledge_save_topic_check`). They are inside the library, so iCloud carries them to the user's other devices. The record of a source lives under the library root that contains it (`path` is then relative to that root, forward slashes); a source outside every root is recorded under the first root with an absolute `path`, which is informational only (see below: an absolute path in a record is never followed).
 - `~/.notesage/knowledge.db` is derived from the records on each device and can be deleted at any time. Plain SQLite (WAL, FTS5 with the index's `porter unicode61` tokenizer); its schema version is `PRAGMA user_version`, and a mismatch drops every table so the next reconcile rebuilds them.
 
 ```json
@@ -1522,7 +1524,7 @@ Conventions: arguments are camelCase on the frontend side (every argument here i
 }
 ```
 
-`kind` is `html`, `markdown` or `text`. A topic's `kind` is one of `person`, `organization`, `place`, `concept`, `event`, `work`, `other`; anything else is stored as `other`. `start` is the **character offset** (Unicode scalar index: not bytes, not UTF-16 units) of `quote` in the extracted text. `url` is `null` when the source records none. A record written by `knowledge_mark_skipped` has the same shape plus `"skipped": "<reason>"`, with an empty `summary`, `topics` and `claims`; a record without the key is a digest.
+`kind` is `html`, `markdown`, `text` or `pdf`. A topic's `kind` is one of `person`, `organization`, `place`, `concept`, `event`, `work`, `other`; anything else is stored as `other`. `start` is the **character offset** (Unicode scalar index: not bytes, not UTF-16 units) of `quote` in the extracted text. `url` is `null` when the source records none. A record written by `knowledge_mark_skipped` has the same shape plus `"skipped": "<reason>"`, with an empty `summary`, `topics` and `claims`; a record without the key is a digest.
 
 **Reconcile.** The database is brought in line with the record files on the first knowledge command after the library roots are known, whenever the library roots differ from the ones it was last reconciled with, and on `knowledge_sync`. Each record file is statted and read only when its modification time changed; rows of a record that is gone are deleted. That is one `stat` per record when nothing changed. A record file is **never deleted or rewritten** by a reconcile. What happens to one that cannot be taken in:
 
@@ -1538,58 +1540,80 @@ A source that has any record file, readable or not, downloaded or not, counts as
 
 **Topics.** A topic's identity is its name without regard to case (Unicode, so `Östersund` and `ÖSTERSUND` are one topic) or spacing. The spelling it was first seen with is kept, and so is its kind, except that the first specific kind replaces `other` (so a topic first met in a claim, and listed as a `person` by a later source, is a `person`; a specific kind is never replaced). A source's topics are those it lists plus those its claims name; a claim naming a topic the source does not list creates it with kind `other`. A topic no source refers to any more is deleted.
 
+**Merged topics.** Two names for one thing become one topic through an *alias file*: `{ "version": 1, "name": "<the name merged away>", "into": "<the topic it is part of>", "mergedAt": "<RFC 3339>" }`. No record is rewritten: the reconcile files the claims of `name` under `into` (chains are followed, at most 16 hops; when two Macs each merged one name into the other and iCloud delivered both files, every name in that ring resolves to the one whose key sorts first, whichever name the walk started from), so undoing a merge is deleting the file and reconciling. One file per merged name, named after that name, so two Macs that merge the same name write the same file. When `name` and `into` are the same name apart from case and spacing the file is a *spelling*: it only says how the topic is shown. An alias written by a newer version, or one that is not an alias, is skipped with a warning. A stored check of a name is deleted when that name is merged away (what was found about it alone says nothing about the topic it is part of now).
+
+**Projects locked to an AI connection.** A project whose `<project>/.notesage/project.json` has `aiLock.connectionId` keeps its documents from every other connection. The backend reads that file itself (the app window only knows the projects it has opened), and fails closed: settings that exist but are not downloaded, are larger than 4 MB, are not JSON, or hold an `aiLock` that is anything but an object naming a connection (`null` included) count as a lock nobody matches, and so does an evicted settings file (`.notesage/.project.json.icloud`). A folder without settings (no file, or a `.notesage` that is not a folder) is open. Settings that cannot be looked at for another reason (permission denied, an I/O error) are a lock inside a library root and nothing above it, where macOS refuses some folders as a matter of course; a lock above the library that can be read is honoured.
+
+Every folder above a document is asked, up to the filesystem root, with no limit on depth (`Locks` in `knowledge/mod.rs` remembers each folder's answer for the length of one command). Three places apply it:
+
+- *What is listed*: `knowledge_candidates` does not enter a folder locked to a connection other than `options.connection`, and skips a scope folder that has such a lock anywhere above it. Symbolic links are not followed: a linked file or folder inside the walk is passed over (a recording's transcript included), and a scope folder that is itself a link is checked both where it is named and where it really is.
+- *What is read*: `knowledge_source_text` refuses a document its `audience` may not have with `knowledge:locked`, before reading it, and checks the path both as named and as resolved. The frontend lists many documents and reads them over minutes; a project can be locked in between.
+- *What a model is given*: the commands that take an `audience` (`{ connection: string | null }`) leave out every source whose document lies in such a project. Where the document is **now** decides (a note moved into a locked project is locked). A document that cannot be found is judged by where it was when it was read, but only when that place is inside a library root and every folder between it and the root is still there; otherwise the lock it was under cannot be known and it is withheld, as is a source with no path at all. `connection: null` matches no lock, so everything locked is withheld. A call **without** `audience` (`knowledge_topic`, `knowledge_search`) is the user's own screen and is never filtered; `knowledge_source_text` and `knowledge_topic_names` exist only to build a prompt, and their `audience` is required.
+
 **Where a source's document is now** (`SourceRef.path`, `stale`, `missing`): (1) a file the index lists with this content hash, if it still has that content (the recorded path when that is one of several); (2) else the recorded path, if the record has one that stays inside its library root and a file is there, with `stale: true` when its content is no longer what was digested; (3) else `path: null`, `missing: true`.
 
 ### Events
 
 | Event | Payload | When |
 | --- | --- | --- |
-| `knowledge-changed` | `{ sourceId: string \| null }` | After `knowledge_save_digest` and `knowledge_forget_source` (`sourceId` is the source), and after a `knowledge_sync` that changed something (`sourceId: null`). `knowledge_mark_skipped` emits it only when it found that the source already has a digest this Mac had not read yet (`sourceId` is the source); writing a skip marker changes no query result and emits nothing. |
+| `knowledge-changed` | `{ sourceId: string \| null }` | After `knowledge_save_digest` and `knowledge_forget_source` (`sourceId` is the source), and after a `knowledge_sync` that changed something (`sourceId: null`). Also with `sourceId: null` after `knowledge_merge_topics`, `knowledge_rename_topic` and `knowledge_save_topic_check`, and after a `knowledge_unmerge_topic` or `knowledge_clear_topic_check` that removed something. `knowledge_mark_skipped` emits it only when it found that the source already has a digest this Mac had not read yet (`sourceId` is the source); writing a skip marker changes no query result and emits nothing. |
 
 ### Error prefixes
 
-Four errors are fixed strings the frontend can compare or prefix-match; anything else is a message for the log.
+These errors are fixed strings the frontend can compare or prefix-match; anything else is a message for the log.
 
 | Error | Meaning |
 | --- | --- |
-| `knowledge:unsupported` | The file is not a kind that can be digested (PDF, image, audio, office document, EPUB, …), or is larger than 64 MB. |
+| `knowledge:unsupported` | The file is not a kind that can be digested (image, audio, office document, EPUB, …), or is larger than 64 MB, or is a topic that was exported from Knowledge. |
+| `knowledge:no-text` | `knowledge_save_digest` was called for a PDF without the text the digest was made from. |
+| `knowledge:locked` | `knowledge_source_text`: the document is in a project locked to an AI connection other than the `audience`. Nothing was read. Not a reason to mark the document skipped: the lock may go, or another connection may be routed to. |
+| `knowledge:no-topic` | The named topic does not exist (`knowledge_merge_topics`, `knowledge_rename_topic`, `knowledge_save_topic_check`, `knowledge_topic_withheld`). |
+| `knowledge:topic-exists` | `knowledge_rename_topic`: the new name is another topic already, or a name that was merged into one. Offer a merge instead. |
 | `knowledge:not-ready` | The frontend has not reported the library roots yet (`index_set_library_roots`). **Every** knowledge command fails with this until it has, and does nothing: no reconcile, no database write, no record. Without the roots the only library the backend could assume is `~/Notesage`, which is the wrong folder for an iCloud or custom library. Try again once the roots are set. |
 | `knowledge:not-downloaded` | The file's content is not on this Mac (an evicted iCloud file). It is recognised from its metadata and not read, because reading it would download it. From `knowledge_save_digest` and `knowledge_mark_skipped` it can also mean the source's **record** is in the library but not downloaded, or cannot be read or parsed right now (a sync in progress): nothing was written; try again later. |
-| `knowledge:changed` | The file's content is not the content the given `id` was computed from. Ask for the text again. |
+| `knowledge:changed` | The file's content is not the content the given `id` was computed from. Ask for the text again. From `knowledge_save_topic_check`: the topic's claims are not the ones that were checked. |
 
 ### knowledge_candidates
 
 ```rust
-async fn knowledge_candidates(folder: String, limit: u32) -> Result<Vec<Candidate>, String>
+async fn knowledge_candidates(folders: Vec<ScopeFolder>, options: Option<CandidateOptions>, limit: u32) -> Result<Vec<Candidate>, String>
 ```
 
-Documents under `folder` (recursively) that can be digested and have no record for their current content, newest first by modification time, at most `limit`. `Candidate`: `{ path, title, kind, id, size, modifiedMs }` (`path` absolute, `size` in bytes, `modifiedMs` since the unix epoch).
+Documents under `folders` (recursively) that can be digested and have no record for their current content, newest first by modification time, at most `limit`. `Candidate`: `{ path, title, kind, id, size, modifiedMs }` (`path` absolute, `size` in bytes, `modifiedMs` since the unix epoch).
 
-The folder is walked on disk, so a capture that has just arrived is found before the index has seen it. Supported extensions: `html`, `htm`, `md`, `markdown`, `mdx`, `txt` (any letter case). Hidden files and folders are skipped (that covers every `.notesage/`), and so are files that are empty, larger than 64 MB or not downloaded. A file's hash comes from the index when the index row is current for it (same modification time and size); otherwise the file is read and hashed, newest first, and only until `limit` candidates have been found. Two files with the same content are one candidate. A source is left out when the database has a record for it, and also when a record file for its id is on disk under any library root (downloaded or not) that the database has not been reconciled with yet. `title` is the index's title when the hash came from the index (for HTML that is the file name without extension) and the document's own title otherwise; `knowledge_source_text` returns the authoritative one.
+- `ScopeFolder`: `{ path, onlyTranscripts?, library?, settleSecs? }`. `onlyTranscripts`: only the transcripts of the recordings below it count. `library`: the folder is a whole library, so the folders the index skips as tooling (`node_modules`, `target`, `dist`, `build`, `src`, `skills`, … — `index::file_scanner::SKIP_DIRS`) are not entered. `settleSecs`: a file modified within that many seconds is left for a later pass (`0`, the default: no such rule). A capture is finished when it arrives; a note may be mid-sentence.
+- `CandidateOptions`: `{ transcripts?, pdfs?, exclude?, connection? }`, all optional, as is the whole argument. `transcripts`: read the transcripts of recordings. `pdfs`: offer PDFs. `exclude`: absolute folder paths that are never entered. `connection`: the id of the AI connection the documents will be sent to; see "Projects locked to an AI connection" above (`null` or absent matches no lock, so every locked project is left out).
+
+The folders are walked on disk, so a capture that has just arrived is found before the index has seen it. Supported extensions: `html`, `htm`, `md`, `markdown`, `mdx`, `txt`, and `pdf` when `options.pdfs` is set (any letter case). Left out: hidden files and folders (that covers every `.notesage/`), symlinks, and files that are empty, larger than 64 MB, not downloaded, or not settled yet. A folder with a `recording.json` is a **recording**: nothing in it is a document except its transcript (the file its manifest names under `transcript.file`, else `transcript.md`), and only when `options.transcripts` is set; otherwise the folder is not entered. A file reached through two of the folders (the Inbox inside the library) is one candidate, and it is offered as soon as **either** folder takes it — so a capture is not held back by the library's settle time.
+
+A file's hash comes from the index when the index row is current for it (same modification time and size); otherwise from the knowledge database's own `file_hashes` table when that row is current (PDFs are never in the index, and reading each one for its hash at every launch would be megabytes of I/O to learn nothing); otherwise the file is read and hashed, newest first, and only until `limit` candidates have been found. Two files with the same content are one candidate. A source is left out when the database has a record for it, and also when a record file for its id is on disk under any library root (downloaded or not) that the database has not been reconciled with yet. `title` is the index's title when the hash came from the index (for HTML that is the file name without extension) and the document's own title otherwise; `knowledge_source_text` returns the authoritative one.
 
 ### knowledge_source_text
 
 ```rust
-async fn knowledge_source_text(path: String) -> Result<SourceText, String>
+async fn knowledge_source_text(path: String, text: Option<String>, audience: Audience) -> Result<SourceText, String>
 ```
 
-The text the document at `path` is digested from. `SourceText`: `{ id, path, title, url, kind, text, truncated }` (`url` is `string | null`; `path` is the path that was asked for).
+The text the document at `path` is digested from, for the connection in `audience` (the one the prompt will be sent to). A document in a project locked to another connection is refused with `knowledge:locked` before it is read; see "Projects locked to an AI connection". `SourceText`: `{ id, path, title, url, kind, text, truncated, needsText }` (`url` is `string | null`; `path` is the path that was asked for).
 
 - **HTML** (`.html`, `.htm`): the visible text (`html_text::visible_text`, whitespace collapsed to single spaces). `url` is the page a capture was clipped from (`notesage_capture::article_source_url`, the "Clipped from" footer every capture format writes); `title` is the capture's `<title>`, else the page's `og:title` / `<title>`.
 - **Markdown** (`.md`, `.markdown`, `.mdx`): the raw markdown below the YAML frontmatter block. `title` is resolved the way the index does (frontmatter `title`, first H1, file name without extension); `url` is frontmatter `source_url`.
 - **Text** (`.txt`): the content as it is.
+- **PDF** (`.pdf`): the backend does not extract a PDF's text. The app window reads it with the engine the viewer shows the file with (pdf.js), so that a quote is later found in the viewer by the same reading of the file it was verified against, and a malformed PDF fails in a sandboxed worker instead of in this process. Without `text` the answer has `needsText: true` and an empty `text` (the `id` and `title` are still right: the title is the file name without extension); called again with `text`, it returns that text as it will be shown to the model and verified against: `\r\n` and `\r` become `\n`, NUL and other control characters except tab and newline are removed, and runs of blank lines are reduced to one. `text` is ignored for every other kind.
 
-At most 60,000 characters are returned, cut at a word; `truncated` says whether anything was cut. `title` falls back to the file name without extension. Errors: `knowledge:unsupported`, `knowledge:not-downloaded`.
+An HTML file whose first 4096 bytes contain `<meta name="generator" content="Notesage Knowledge export">` is a topic exported from Knowledge (`topicToHtml` writes that line) and is refused with `knowledge:unsupported`: its claims are already in Knowledge, and read back in they would cite the export instead of the documents.
+
+At most 60,000 characters are returned, cut at a word; `truncated` says whether anything was cut. `title` falls back to the file name without extension. Errors: `knowledge:locked`, `knowledge:unsupported`, `knowledge:not-downloaded`.
 
 ### knowledge_save_digest
 
 ```rust
-async fn knowledge_save_digest(path: String, id: String, digest: DigestInput) -> Result<SavedDigest, String>
+async fn knowledge_save_digest(path: String, id: String, digest: DigestInput, text: Option<String>) -> Result<SavedDigest, String>
 ```
 
 `DigestInput`: `{ summary, topics: [{ name, kind }], claims: [{ text, quote, topics: [string] }], model }`. `SavedDigest`: `{ id, kept, dropped }`.
 
-Reads the file again, fails with `knowledge:changed` unless its hash is still `id`, extracts the text again and verifies every claim against it. A claim is kept only if its `quote` occurs in the text. Both sides are compared after: collapsing every run of whitespace (including NBSP, narrow NBSP, the zero-width characters U+200B–U+200D and the BOM) to one space; mapping typographic quotes, apostrophes, primes and guillemets to `'` / `"`; mapping hyphen and dash variants and U+2212 to `-`; mapping `…` to `...`; lowercasing. The quote is trimmed, and one pair of wrapping quotation marks and a leading or trailing ellipsis are disregarded. After that it must be 12 to 600 characters long. The first occurrence wins. No Unicode normalisation is applied.
+Reads the file again, fails with `knowledge:changed` unless its hash is still `id`, extracts the text again and verifies every claim against it. For a PDF the text is the `text` argument, tidied exactly as `knowledge_source_text` tidies it; it is required (`knowledge:no-text` without it) and ignored for every other kind. The file's hash is still checked, so the text cannot be attached to another document — but that it really is this PDF's text is the app window's word. A claim is kept only if its `quote` occurs in the text. Both sides are compared after: collapsing every run of whitespace (including NBSP, narrow NBSP, the zero-width characters U+200B–U+200D and the BOM) to one space; mapping typographic quotes, apostrophes, primes and guillemets to `'` / `"`; mapping hyphen and dash variants and U+2212 to `-`; mapping `…` to `...`; lowercasing. The quote is trimmed, and one pair of wrapping quotation marks and a leading or trailing ellipsis are disregarded. After that it must be 12 to 600 characters long. The first occurrence wins. No Unicode normalisation is applied.
 
 What is stored is never what was submitted: `start` is the offset found here, and `quote` is the exact substring of the source text the match covers (the source's own case, punctuation and line breaks), so the frontend can find it in the document verbatim.
 
@@ -1599,7 +1623,7 @@ Before anything is written, the record already in place for this `id` is looked 
 
 Records made for the same `path` under another `id` are then removed, but only those that really are earlier versions of this document. Sharing a path is not enough (a capture digested in the Inbox and then filed keeps the Inbox path in its record, and a later capture with the same title lands on it), so another record is deleted only when all of this holds, and kept when any of it cannot be established: its `digestedAt` is strictly older than the one just written; the index knows no file that still has its content (an index row whose file is gone or has other content now does not count); and, re-read from disk under the lock, it still names the same path and the record just written is still in place.
 
-Emits `knowledge-changed`. Errors: `knowledge:changed`, `knowledge:unsupported`, `knowledge:not-downloaded` (the source file, or its record as above), `knowledge:not-ready`.
+Emits `knowledge-changed`. Errors: `knowledge:changed`, `knowledge:unsupported`, `knowledge:no-text`, `knowledge:not-downloaded` (the source file, or its record as above), `knowledge:not-ready`.
 
 ### knowledge_mark_skipped
 
@@ -1631,22 +1655,35 @@ async fn knowledge_overview() -> Result<KnowledgeOverview, String>
 
 ```rust
 async fn knowledge_topics(query: Option<String>, limit: u32) -> Result<Vec<TopicSummary>, String>
-async fn knowledge_topic_names(limit: u32) -> Result<Vec<String>, String>
+async fn knowledge_topic_names(limit: u32, audience: Audience) -> Result<Vec<String>, String>
 ```
 
-`TopicSummary`: `{ name, kind, claimCount, sourceCount, lastSeen }`; `lastSeen` is the newest `digestedAt` among the topic's sources. Ordered by `sourceCount`, then `claimCount` (both descending), then name. `query` is a case-insensitive substring filter on the name (`null` or blank for no filter). `knowledge_topic_names` returns the names in the same order, for the digest prompt.
+`TopicSummary`: `{ name, kind, claimCount, sourceCount, lastSeen }`; `lastSeen` is the newest `digestedAt` among the topic's sources. Ordered by `sourceCount`, then `claimCount` (both descending), then name. `query` is a case-insensitive substring filter on the name (`null` or blank for no filter). `knowledge_topic_names` returns the names in the same order, for the digest prompt. A topic's name is something a document said, so only topics that at least one document `audience` may be given speaks of are named, and `limit` counts those. `knowledge_topics` has no such filter: it is for the screen.
 
 ### knowledge_topic
 
 ```rust
-async fn knowledge_topic(name: String) -> Result<Option<TopicPage>, String>
+async fn knowledge_topic(name: String, audience: Option<Audience>) -> Result<Option<TopicPage>, String>
 ```
 
-`TopicPage`: `{ name, kind, claims: [ClaimView], sources: [SourceRef], related: [{ name, kind, shared }] }`, or `null` when there is no such topic (the name is matched without regard to case or spacing).
+`TopicPage`: `{ name, kind, claims: [ClaimView], sources: [SourceRef], related: [{ name, kind, shared }], merged: [string], fingerprint, check: TopicCheck | null }`, or `null` when there is no such topic. The name is matched without regard to case or spacing, and a name that was merged away leads to the topic it is part of.
 
 - `ClaimView`: `{ text, quote, start, source: SourceRef }`. Claims are ordered newest source first, then in the order the source's digest lists them.
 - `SourceRef`: `{ id, title, url, kind, digestedAt, path, stale, missing }`; `url` and `path` are `string | null`, and `path` is the absolute path of the document now (see above).
 - `related`: the topics that share at least one source with this one, most shared sources first, at most 20.
+- `merged`: the names that were merged into this topic, alphabetically.
+- `fingerprint`: lowercase hex SHA-256 over one line per claim (`<source id>:<start>:<text>`), sorted. It identifies this exact set of claims and is what `knowledge_save_topic_check` takes back.
+- `check`: the stored contradiction check, `{ checkedAt, model, claims, outdated, contradictions: [{ a: ClaimView, b: ClaimView, why }] }`. `claims` is how many claims the topic had when it was checked; `outdated` is true when the fingerprint stored with the check is not the page's. A stored pair names its two claims by source, offset and text, never by position, and is listed only while both are still claims of the topic. `why` is the model's sentence, unverified.
+
+With `audience` (the page is going to a model) the claims and sources of projects locked to another connection are left out and `fingerprint` is computed over what is left, so it equals the screen's fingerprint exactly when nothing was withheld. `related` and `merged` are empty and `check` is `null`: related topics are derived from every document of the topic, the withheld ones included; a topic's other names are names, and a name is something a document said; and a stored check counts and compares all of the topic's claims.
+
+### knowledge_topic_withheld
+
+```rust
+async fn knowledge_topic_withheld(name: String, audience: Audience) -> Result<u32, String>
+```
+
+How many of the topic's sources `audience` may not be given. The frontend asks before it sends a topic's claims to a model for a contradiction check, and does not send anything unless the answer is `0`: a check over part of a topic would be stored as the check of all of it. Errors: `knowledge:no-topic`.
 
 ### knowledge_for_source
 
@@ -1669,10 +1706,12 @@ The batch form for list rows: an object keyed by the given path, with an entry o
 ### knowledge_search
 
 ```rust
-async fn knowledge_search(query: String, limit: u32) -> Result<Vec<ClaimHit>, String>
+async fn knowledge_search(query: String, limit: u32, match_any: Option<bool>, audience: Option<Audience>) -> Result<Vec<ClaimHit>, String>
 ```
 
-Full-text search over the claims (their text, their quote and their source's title), best match first (bm25). The query follows the rules of `index_search_content`: every word must match, the last one as a prefix. An empty or blank query returns an empty list. `ClaimHit`: `{ text, quote, start, topics: [string], source: SourceRef }`.
+Full-text search over the claims (their text, their quote and their source's title), best match first (bm25). The query follows the rules of `index_search_content`: every word must match, the last one as a prefix. With `matchAny: true` one word is enough (the first 24 distinct words of two or more characters are used) and claims matching more of them come first, which is what a question asked in a sentence needs. An empty or blank query returns an empty list. `ClaimHit`: `{ text, quote, start, topics: [string], source: SourceRef }`; `topics` are the topics as they are after merges.
+
+With `audience` (the results are going to a model), claims from documents in a project locked to another connection are left out **after** the search, so fewer than `limit` may come back.
 
 ### knowledge_forget_source
 
@@ -1681,6 +1720,59 @@ async fn knowledge_forget_source(id: String) -> Result<(), String>
 ```
 
 Deletes the record file with this id under every library root, and its rows; topics left without a source are deleted. Works on a skip marker and on an unreadable record like on any other. The source is a candidate again afterwards. Emits `knowledge-changed`.
+
+### knowledge_merge_topics / knowledge_unmerge_topic
+
+```rust
+async fn knowledge_merge_topics(from: String, into: String) -> Result<String, String>
+async fn knowledge_unmerge_topic(name: String) -> Result<bool, String>
+```
+
+`knowledge_merge_topics` makes the topic `from` part of `into` and returns the name of the topic it is part of afterwards (`into` may itself have been merged into something). `into` does not have to exist: merging into a new name is how a topic is renamed. The database is reconciled first, so what is merged into what is decided from the alias files in the library now. If `into` was merged into `from` earlier, that merge is undone and the direction reversed. Refused: an empty name or one over 80 characters, merging a topic into itself, and a `from` that is not a topic now (`knowledge:no-topic`; a name merged away earlier is part of another topic already). The stored check of `from` is deleted.
+
+`knowledge_unmerge_topic` deletes the alias file of `name` under every library root and reconciles; the name is a topic of its own again, with the claims its sources gave it. Returns whether there was a merge.
+
+### knowledge_rename_topic
+
+```rust
+async fn knowledge_rename_topic(name: String, new_name: String) -> Result<String, String>
+```
+
+Shows the topic `name` as `newName`; returns the name it has afterwards.
+
+- A new name that differs only in case or spacing is stored as a spelling of the same topic.
+- A new name that is another topic, or a name that already leads to one (this one included), is refused with `knowledge:topic-exists`. That is a merge, and the user is asked.
+- Otherwise the topic is merged into the new name, which becomes the topic. The old name keeps leading to it.
+
+### knowledge_save_topic_check / knowledge_clear_topic_check
+
+```rust
+async fn knowledge_save_topic_check(name: String, fingerprint: String, check: CheckInput) -> Result<u32, String>
+async fn knowledge_clear_topic_check(name: String) -> Result<bool, String>
+```
+
+Stores what a contradiction check of the topic found. The model call is the frontend's (`lib/knowledge/contradictions.ts`); this only keeps the result. `CheckInput`: `{ model, pairs: [{ a, b, why }] }`, where `a` and `b` are positions in the `claims` of the page the check was made from, and `fingerprint` is that page's. A topic whose claims are no longer those refuses with `knowledge:changed`.
+
+A pair is dropped when a position is out of range, when both positions are the same claim, and when it repeats an earlier pair in either order. At most 20 are kept; `why` is cut to 400 characters and `model` to 200. Returns how many were kept. A check that found nothing is stored too: it is what lets the page say "checked, nothing found". The file replaces the topic's earlier check, and copies under other library roots are removed.
+
+`knowledge_clear_topic_check` deletes the stored check of the topic `name` leads to. Returns whether there was one.
+
+### knowledge_health
+
+```rust
+async fn knowledge_health() -> Result<HealthReport, String>
+```
+
+What in the knowledge needs looking at. Reads no document: where a source is now is asked of the index and the files' metadata.
+
+`HealthReport`: `{ counts, missing, stale, withoutClaims, skipped, duplicates, merges, disagreements }`.
+
+- `counts`: `{ sources, missing, stale, withoutClaims, skipped, unreadable, newer, notDownloaded, rejected }`. The last four count record files this Mac cannot use right now: unreadable, written by a newer version, not downloaded, and not records at all. Each list below holds at most 200 rows; the count says how many there are.
+- `missing`, `stale`, `withoutClaims`: `[{ source: SourceRef, claims }]`. A source is in one list only, in that order of precedence: its document cannot be found; its document has changed since it was read; no claim could be verified for it.
+- `skipped`: `[{ id, title, reason, skippedAt, path }]`: documents that were set aside (`knowledge_mark_skipped`); `path` is where it was, when something is still there.
+- `duplicates`: `[{ keep, merge, reason }]`, at most 50: topics that are probably one thing under two names, among the 1,500 most used. `keep` is the more used of the two. Nothing is merged by this; it is a list to show a person. `reason` is the rule that matched: `spelling` (the same letters and digits once case, accents, spaces and punctuation are ignored, or one or two letters apart in a long name), `plural` (a final "s" or "es"), `word-order`, or `acronym` (one name is the initials of the other).
+- `merges`: `[{ name, into }]`: the merges that were made.
+- `disagreements`: `[{ topic, count, checkedAt, outdated }]`: topics whose stored check has at least one pair still standing, or is out of date; most pairs first.
 
 ## Meeting Recording Operations
 
@@ -2004,7 +2096,9 @@ pub struct ModelInfo {
 
 Downloads a Whisper GGML model from Hugging Face. Supports concurrent downloads. Emits progress events. Can be cancelled via `cancel_model_download`.
 
-The file is written to `ggml-<name>.bin.downloading` and renamed when complete and verified. A partial file is kept after a failure or a quit and continued with an HTTP `Range` request on the next attempt (an explicit cancel deletes it). The download fails if no data arrives for 30 seconds (`Download stalled: …`) or the disk lacks room (`Not enough free disk space: …`). Before the rename the file must have the length the server announced and the ggml magic number; a catalogue entry with a `sha256` is also checked against that hash and its exact size (`Downloaded file failed verification (…). It was removed; try again.`). The revision and hashes are in `transcribe/model_download.rs` (`MODEL_REVISION`) and `KNOWN_MODELS`; they are not pinned yet.
+The file is written to `ggml-<name>.bin.downloading` and renamed when complete and verified. A partial file is kept after a failure or a quit and continued with an HTTP `Range` request on the next attempt (an explicit cancel deletes it).
+
+**Continuing only the same file.** The server's validator for the file (its `ETag`, else `Last-Modified`) is written beside the partial file as `<name>.downloading.validator` when the download starts. A continued request sends it back as `If-Range` (a strong `ETag` only, as HTTP requires), so a server that has a different file by then answers with the whole of it and the download starts again. A `206` is appended only if it names the same version; one that names another, or none where one was recorded, is discarded and the file is asked for whole. A partial file with no record (from before this, or from a server that sends no validator) is continued as before and gets a record from then on. This is the only protection for a file with no hash in the catalogue, which is every local LLM model: without it the new file's tail was appended to the old file's head and the result passed the magic-number check. The record is removed with its partial file (cancel, verification failure, the startup sweep) and when the download completes. The same engine and the same rule serve the LLM models and the voice models. The download fails if no data arrives for 30 seconds (`Download stalled: …`) or the disk lacks room (`Not enough free disk space: …`). Before the rename the file must have the length the server announced and the ggml magic number; a catalogue entry with a `sha256` is also checked against that hash and its exact size (`Downloaded file failed verification (…). It was removed; try again.`). The revision and hashes are in `transcribe/model_download.rs` (`MODEL_REVISION`) and `KNOWN_MODELS`; they are not pinned yet.
 
 ```rust
 #[tauri::command]

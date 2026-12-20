@@ -10,7 +10,9 @@
  *
  * The same injected script also forwards app-level keyboard chords (⌘/Ctrl
  * combos + Escape) out to the host via postMessage, so window-level shortcuts
- * keep working while the sandboxed frame has focus (see HTML_KEY_NS below).
+ * keep working while the sandboxed frame has focus (see HTML_KEY_NS below),
+ * and reports clicks on links instead of letting them navigate the frame (see
+ * HTML_LINK_NS below).
  *
  * Security: the injected script only walks the document's own text nodes and
  * wraps matches in <mark>; it accepts a fixed, tiny command vocabulary and never
@@ -38,6 +40,27 @@ export interface HtmlKeyMessage {
     ctrlKey: boolean;
     shiftKey: boolean;
     altKey: boolean;
+}
+
+/** Namespace for links clicked inside the sandboxed frame. */
+export const HTML_LINK_NS = 'ns-html-link';
+
+/**
+ * Frame → host: a link was clicked. A click on a link in the frame would
+ * otherwise navigate the FRAME: to a web page (which then sits inside the
+ * app), or — for a relative link — to `htmlpreview://localhost/<name>`, a
+ * document that does not exist, leaving the frame blank with no way back.
+ * The frame can open nothing itself (no `allow-popups`, no
+ * `allow-top-navigation`), so it cancels the click and reports the `href`
+ * as written; the host decides what it means.
+ *
+ * The href is untrusted: the document's own scripts share the frame and can
+ * post this message without a click. The host therefore treats it exactly as
+ * it treats a link in the sanitised view (`followHtmlLink`).
+ */
+export interface HtmlLinkMessage {
+    ns: typeof HTML_LINK_NS;
+    href: string;
 }
 
 /** Host → frame command. */
@@ -177,6 +200,54 @@ const FRAME_SCRIPT = `(function () {
       altKey: e.altKey
     }, '*');
   }, true);
+
+  // Links. Left to itself, a click on a link navigates this frame away from
+  // the document (see HtmlLinkMessage). Cancel it and tell the host instead.
+  //
+  // Bubble phase on window, so the document's own handlers run first: a link
+  // the page already handled (defaultPrevented) is the page's business. In-page
+  // anchors (#...) and javascript: links are left alone too — both stay inside
+  // this document, and scripted pages depend on them (hash routing, old-style
+  // buttons). Everything else would leave the document.
+  var LINK_NS = ${JSON.stringify(HTML_LINK_NS)};
+  function linkFor(node) {
+    while (node && node !== document) {
+      if (node.localName === 'a' || node.localName === 'area') return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  // The href of the link an event is on, when following it would leave this
+  // document; null otherwise.
+  function leavingHref(e) {
+    var link = linkFor(e.target);
+    if (!link) return null;
+    var href = link.getAttribute('href');
+    if (href === null) href = link.getAttribute('xlink:href');
+    if (href === null) return null;
+    var compact = href.replace(/[\\x00-\\x20]+/g, '').toLowerCase();
+    if (compact === '' || compact.charAt(0) === '#' || compact.indexOf('javascript:') === 0) return null;
+    return href;
+  }
+  function onLinkClick(e) {
+    if (e.defaultPrevented) return;
+    // 0: primary button, 1: middle. The secondary button is the context menu's.
+    if (e.button !== 0 && e.button !== 1) return;
+    var href = leavingHref(e);
+    if (href === null) return;
+    e.preventDefault();
+    // Shift-click extends a selection and alt-click is a download: neither is
+    // "follow this link". Nor is the second click of a double-click.
+    if (e.shiftKey || e.altKey || e.detail > 1) return;
+    parent.postMessage({ ns: LINK_NS, href: String(href) }, '*');
+  }
+  window.addEventListener('click', onLinkClick);
+  window.addEventListener('auxclick', onLinkClick);
+  // The webview's own menu on such a link offers "Open Link", which is the
+  // same navigation by another route.
+  window.addEventListener('contextmenu', function (e) {
+    if (!e.defaultPrevented && leavingHref(e) !== null) e.preventDefault();
+  });
 })();`;
 
 /**

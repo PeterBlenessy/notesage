@@ -46,6 +46,18 @@ name: Tests
 #                    kept beside it: it is what a primary that hit its own
 #                    time limit reports, which then gets a backup run it did
 #                    not need. That costs minutes, not correctness.
+#
+#                    The condition reads `(!cancelled() || <abandoned>) &&
+#                    (...)`. `!cancelled()` is there so that cancelling a
+#                    run does not start four backups; the documentation says
+#                    it is false only when the RUN was cancelled, which a
+#                    dropped job is not. But `abandoned` is not in that
+#                    documentation at all, the corrected trigger has not yet
+#                    been seen to fire on a real shortage, and a backup that
+#                    stays skipped on the day it is needed is the one failure
+#                    this file exists to prevent. So an abandoned primary
+#                    starts its backup whatever `cancelled()` turns out to
+#                    say on such a day.
 #   <job>-verdict    a few seconds on Linux, carrying the name the job used to
 #                    have ("Rust Backend Tests", ...). THIS is what branch
 #                    protection requires and what the release looks for. It
@@ -63,9 +75,13 @@ name: Tests
 # "force_backup" ticked: primary and backup both run, and each verdict then
 # also requires its backup to pass.
 #
-# What this does NOT fix: the release. It calls this workflow and waits for
-# the whole of it, and a cancelled primary still leaves that call unsuccessful.
-# The release also builds on macOS runners of its own.
+# The release calls this workflow, and used to wait for the whole of it, so a
+# dropped primary stopped a release even with its backup green. It now judges
+# the run by the verdict jobs (`tests-gate` in `release.yml`, which runs
+# `scripts/ci-release-tests-gate.mjs`). That script has to know which checks
+# a release needs and how the runner jobs are named: a job added, renamed or
+# made advisory here is checked against it by
+# `src/lib/__tests__/release-tests-gate.test.ts`.
 on:
   pull_request:
     branches: [main]
@@ -573,7 +589,7 @@ jobs:
     needs: ios-swift-syntax
     # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
     # or when a manual run asks for the backups.
-    if: ${{ !cancelled() && (needs.ios-swift-syntax.result == 'abandoned' || needs.ios-swift-syntax.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-swift-syntax.result != 'skipped')) }}
+    if: ${{ (!cancelled() || needs.ios-swift-syntax.result == 'abandoned') && (needs.ios-swift-syntax.result == 'abandoned' || needs.ios-swift-syntax.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-swift-syntax.result != 'skipped')) }}
     steps: *ios_swift_syntax_steps
 
   ios-build:
@@ -647,7 +663,7 @@ jobs:
     needs: ios-build
     # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
     # or when a manual run asks for the backups.
-    if: ${{ !cancelled() && (needs.ios-build.result == 'abandoned' || needs.ios-build.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-build.result != 'skipped')) }}
+    if: ${{ (!cancelled() || needs.ios-build.result == 'abandoned') && (needs.ios-build.result == 'abandoned' || needs.ios-build.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.ios-build.result != 'skipped')) }}
     timeout-minutes: 45
     steps: *ios_build_steps
 
@@ -755,7 +771,7 @@ jobs:
     needs: rust-tests
     # Only when the primary job never ran (see MACOS BACKUP RUNNERS above),
     # or when a manual run asks for the backups.
-    if: ${{ !cancelled() && (needs.rust-tests.result == 'abandoned' || needs.rust-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.rust-tests.result != 'skipped')) }}
+    if: ${{ (!cancelled() || needs.rust-tests.result == 'abandoned') && (needs.rust-tests.result == 'abandoned' || needs.rust-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.rust-tests.result != 'skipped')) }}
     steps: *rust_tests_steps
 
   cargo-audit:
@@ -911,7 +927,7 @@ jobs:
     # primary job was pinned AWAY from, for a WebKit regression (#334), so
     # this backup may fail where the primary would have passed. That costs
     # nothing: without it the check is red anyway, for want of a runner.
-    if: ${{ !cancelled() && (needs.real-e2e-tests.result == 'abandoned' || needs.real-e2e-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.real-e2e-tests.result != 'skipped')) }}
+    if: ${{ (!cancelled() || needs.real-e2e-tests.result == 'abandoned') && (needs.real-e2e-tests.result == 'abandoned' || needs.real-e2e-tests.result == 'cancelled' || (github.event_name == 'workflow_dispatch' && inputs.force_backup && needs.real-e2e-tests.result != 'skipped')) }}
     steps: *real_e2e_tests_steps
 
   # THE CHECKS BRANCH PROTECTION AND THE RELEASE LOOK FOR

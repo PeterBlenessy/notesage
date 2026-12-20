@@ -846,7 +846,7 @@ async fn download_model_inner(
             // Any other failure keeps the partial file, and the next attempt
             // continues from it.
             if e == CANCELLED {
-                let _ = tokio::fs::remove_file(&spec.temp_path).await;
+                super::transcribe::model_download::discard_partial(&spec.temp_path).await;
             }
             Err(e)
         }

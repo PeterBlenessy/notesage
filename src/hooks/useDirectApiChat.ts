@@ -2,6 +2,8 @@ import { useCallback, useRef } from 'react';
 import { useChatStore, selectProjectPaths } from '@/stores/chat-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { usePermissionStore } from '@/stores/permission-store';
+import { isKnowledgeAskTool } from '@/lib/knowledge/ask-label';
+import { knowledgeAskTier, rememberKnowledgeAsk } from '@/lib/knowledge/ask-permission';
 import { useToolPermissionStore, selectPendingForConversation, type ToolCallDecision } from '@/stores/tool-permission-store';
 import { useSkillStore } from '@/stores/skill-store';
 import { getAIProvider } from '@/lib/ai';
@@ -491,13 +493,19 @@ export function useDirectApiChat({
             const mcpTarget = isMcpTool ? resolveMcpTool(call.name, mcpScopePaths) : null;
             const mcpKey = mcpTarget ? mcpPermissionKey(mcpTarget) : null;
             const permissionConnectionId = effectiveConnection?.id ?? resolved.connectionId ?? null;
+            const isKnowledgeAsk = !isMcpTool && !isSkillScript && isKnowledgeAskTool(call.name);
             const rawTier = isSkillScript
               ? (scriptTarget && scriptHash
                   ? usePermissionStore.getState().isSkillScriptAllowed(scriptTarget.skillName, null, null, scriptHash)
                   : 'none')
               : mcpTarget && mcpKey
                 ? usePermissionStore.getState().isToolAllowed(mcpKey, permissionConnectionId, mcpTarget.projectRoot)
-                : usePermissionStore.getState().isToolAllowed(call.name, null, null);
+                // A yes to searching Knowledge is a yes to one provider
+                // seeing the answers: remembered per connection, and the
+                // connection is the one this turn's stream goes to.
+                : isKnowledgeAsk
+                  ? knowledgeAskTier(resolved.connectionId)
+                  : usePermissionStore.getState().isToolAllowed(call.name, null, null);
             // An `mcp__…` name that resolves to no server has nothing to
             // approve: no card, and execution reports the error to the model.
             const mcpUnresolved = isMcpTool && !mcpTarget;
@@ -583,6 +591,10 @@ export function useDirectApiChat({
                   usePermissionStore.getState().allowToolSession(mcpKey);
                 } else if (decision === 'always') {
                   usePermissionStore.getState().allowToolAlways(mcpKey, permissionConnectionId, mcpTarget.projectRoot);
+                }
+              } else if (isKnowledgeAsk) {
+                if (decision === 'session' || decision === 'always') {
+                  rememberKnowledgeAsk(decision, resolved.connectionId);
                 }
               } else if (decision === 'session') {
                 usePermissionStore.getState().allowToolSession(call.name);

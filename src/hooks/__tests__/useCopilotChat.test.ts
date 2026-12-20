@@ -1127,6 +1127,9 @@ describe('useCopilotChat — event correlation and cancellation', () => {
 
     await emit('copilot-tool-call', { requestId: 'tool-2', id: 'tc-2', name: 'read_file', arguments: {}, conversationId: 'cop-chat' });
     expect(executeToolCall).toHaveBeenCalledTimes(1);
+    // The chat's connection does not travel with the call: a knowledge search
+    // is made as nobody (see `CHAT_AUDIENCE` in tool-executor).
+    expect(vi.mocked(executeToolCall).mock.calls[0][4]).not.toHaveProperty('connectionId');
     expect(toolResultSpy).toHaveBeenCalledWith('tool-2', { content: 'tool output', is_error: false });
   });
 

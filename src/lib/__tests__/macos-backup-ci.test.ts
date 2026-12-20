@@ -17,6 +17,7 @@ import { spawnSync } from 'child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
+import { runInNewContext } from 'vm';
 import { parse as parseYaml } from 'yaml';
 
 const ROOT = resolve(__dirname, '../../..');
@@ -119,6 +120,70 @@ describe('macOS backup runners (test.yml)', () => {
       expect(condition).toContain(`needs.${id}.result == 'cancelled'`);
       expect(condition).not.toContain('failure');
       expect(condition).not.toContain('always()');
+    });
+
+    describe('the backup condition, evaluated', () => {
+      interface Situation {
+        /** `needs.<job>.result` of the primary. */
+        result: string;
+        /** The run itself was cancelled. */
+        cancelled?: boolean;
+        event?: string;
+        forced?: boolean;
+      }
+
+      /** Whether the backup starts, by evaluating the condition as written. */
+      function starts(situation: Situation): boolean {
+        const inner = /^\$\{\{([\s\S]*)\}\}$/.exec((backup.if ?? '').trim())?.[1];
+        expect(inner, 'the condition is one expression').toBeTruthy();
+        const js = (inner ?? 'false')
+          .split('!cancelled()')
+          .join(String(!situation.cancelled))
+          .split(`needs.${id}.result`)
+          .join(JSON.stringify(situation.result))
+          .split('github.event_name')
+          .join(JSON.stringify(situation.event ?? 'pull_request'))
+          .split('inputs.force_backup')
+          .join(String(Boolean(situation.forced)));
+        // Only literals, comparisons and boolean operators may be left.
+        expect(js).toMatch(/^[\s()&|=!"'a-z_]+$/);
+        return Boolean(runInNewContext(js));
+      }
+
+      it('starts when the primary never got a runner', () => {
+        expect(starts({ result: 'abandoned' })).toBe(true);
+        expect(starts({ result: 'abandoned', event: 'schedule' })).toBe(true);
+      });
+
+      it('starts for an abandoned primary whatever cancelled() says on such a day', () => {
+        // Nothing documents `abandoned`, so nothing documents whether
+        // `cancelled()` is true beside it. If it is, a condition that led
+        // with `!cancelled() &&` would skip the backup on exactly the day
+        // it is for, as the first version did for another reason.
+        expect(starts({ result: 'abandoned', cancelled: true })).toBe(true);
+      });
+
+      it('starts when the primary hit its time limit, and not when the run was cancelled', () => {
+        expect(starts({ result: 'cancelled' })).toBe(true);
+        // Somebody cancelling a run must not get four backups for it.
+        expect(starts({ result: 'cancelled', cancelled: true })).toBe(false);
+      });
+
+      it.each(['success', 'failure', 'skipped'])('does not start when the primary ended %s', (result) => {
+        expect(starts({ result })).toBe(false);
+        expect(starts({ result, cancelled: true })).toBe(false);
+        // The force input belongs to a manual run only.
+        expect(starts({ result, event: 'pull_request', forced: true })).toBe(false);
+      });
+
+      it('starts beside the primary on a manual run that asked for backups', () => {
+        expect(starts({ result: 'success', event: 'workflow_dispatch', forced: true })).toBe(true);
+        expect(starts({ result: 'failure', event: 'workflow_dispatch', forced: true })).toBe(true);
+        expect(starts({ result: 'success', event: 'workflow_dispatch', forced: false })).toBe(false);
+        // Not for a check the change did not need, and not after a cancel.
+        expect(starts({ result: 'skipped', event: 'workflow_dispatch', forced: true })).toBe(false);
+        expect(starts({ result: 'success', event: 'workflow_dispatch', forced: true, cancelled: true })).toBe(false);
+      });
     });
 
     it('selects Xcode 26 before anything is built', () => {

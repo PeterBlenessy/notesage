@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { inboxDir, inboxMetaDir, recordingsDir, resolveNotesRoot } from "@/lib/notes-root";
+import { inboxDir, inboxMetaDir, libraryRootOfInbox, recordingsDir, resolveNotesRoot } from "@/lib/notes-root";
 
 describe("resolveNotesRoot", () => {
   it("expands a leading tilde against the home directory, and only that", () => {
@@ -25,5 +25,16 @@ describe("resolveNotesRoot", () => {
     expect(recordingsDir("/Users/peter/Library/Mobile Documents/com~apple~CloudDocs/Notesage/")).toBe(
       "/Users/peter/Library/Mobile Documents/com~apple~CloudDocs/Notesage/Recordings",
     );
+  });
+
+  it("finds the library an Inbox folder belongs to", () => {
+    expect(libraryRootOfInbox("/Users/peter/Notesage/Inbox")).toBe("/Users/peter/Notesage");
+    expect(libraryRootOfInbox("/Users/peter/Notesage/Inbox/")).toBe("/Users/peter/Notesage");
+    expect(libraryRootOfInbox(inboxDir("/a b/Library/Mobile Documents/Notesage"))).toBe("/a b/Library/Mobile Documents/Notesage");
+    // Not an Inbox: no guess is made about what is around it.
+    expect(libraryRootOfInbox("/Users/peter/Notesage/Inbox2")).toBeNull();
+    expect(libraryRootOfInbox("/Users/peter/Notesage")).toBeNull();
+    expect(libraryRootOfInbox("/Inbox")).toBeNull();
+    expect(libraryRootOfInbox("")).toBeNull();
   });
 });

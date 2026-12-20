@@ -41,6 +41,9 @@ const PAGE: TopicPage = {
   ],
   sources: [ARTICLE, MOVED, EDITED],
   related: [{ name: "Ada Lovelace", kind: "person", shared: 1 }],
+  merged: [],
+  fingerprint: "fp",
+  check: null,
 };
 
 function setup({ overview = { sources: 2, topics: 2, claims: 4 }, waiting = 0 } = {}) {
@@ -66,10 +69,12 @@ describe("KnowledgeView", () => {
     useKnowledgeStore.setState({
       open: true, topic: null, filter: "", topics: [], page: null, error: null, loading: false, briefs: {},
       overview: { sources: 0, topics: 0, claims: 0 },
+      view: "topics", health: null, healthLoading: false, checking: null,
     });
     useKnowledgeDigestStore.setState({
       autoProcess: true, dailyLimit: 30, usage: { day: localDay(), count: 0 },
       status: "idle", current: null, pending: 0, savedThisSession: 0, lastError: null, retryAt: 0,
+      gaveUp: 0, includeTranscripts: false, includeLibrary: false, includePdfs: true,
     });
   });
 

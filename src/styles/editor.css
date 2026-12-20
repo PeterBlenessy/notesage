@@ -1317,6 +1317,26 @@ mark.pdf-find-highlight-active {
 .dark mark.pdf-find-highlight-active {
   background: oklch(50% 0 0 / 0.6);
 }
+/* The passage a Knowledge claim was taken from, in a PDF opened from the
+   claim. Same <mark> pipeline as the find (so both classes are on it), the
+   colour of the quote mark in the HTML viewer — translucent, because the mark
+   lies over the page's canvas and the words are underneath it. A PDF page is
+   white in both themes, so the colour is fixed; the two-class selector is
+   what outranks the find's `.dark` and `-active` rules above. */
+mark.pdf-find-highlight.pdf-quote-highlight {
+  background: color-mix(in srgb, var(--color-highlight-yellow) 65%, transparent);
+}
+
+/* Links in a saved web page (the sanitised HTML view). The page's <head> is
+   dropped, and Tailwind's base layer makes every <a> inherit its colour and
+   lose its underline — so a link that can be followed looked like the words
+   around it. Underline only: the palette has no link colour to borrow, and
+   the page is white in both themes. `:where()` keeps the specificity at zero,
+   so any rule the page itself brought for its links wins. */
+:where(.html-viewer-document a[href]) {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
 
 /* DOM-based search highlights (DOCX, plain text viewers) — matches .find-match.
    Uses !important to override Tailwind prose mark styles and UA defaults. */

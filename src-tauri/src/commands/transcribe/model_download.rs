@@ -9,6 +9,15 @@
 //! (it used to hang forever, and "cancel" could not interrupt it), the disk
 //! is checked for room first, and nothing that is not a complete model is
 //! ever given the final name.
+//!
+//! A partial file is only continued with bytes of the SAME file. The server's
+//! validator for it (its `ETag`, else `Last-Modified`) is kept beside the
+//! partial file in `<name>.downloading.validator`, sent back as `If-Range`,
+//! and compared with what a `206` answers with. A file that was replaced on
+//! the server between two attempts is downloaded again from the start. Before
+//! this, its new tail was appended to the old head; with a hash in the
+//! catalogue that was caught at the end, and without one (a GGUF from a
+//! search or a pasted URL) nothing caught it.
 
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
@@ -74,19 +83,154 @@ pub fn remove_unresumable_temp_files(dir: &Path, models: &[&str]) -> Vec<String>
     remove_temp_files_except(dir, &keep)
 }
 
-/// Delete every `.downloading` file in `dir` whose name is not in `keep`.
-/// Returns the names removed.
+/// Delete every `.downloading` file in `dir` whose name is not in `keep`,
+/// and every validator file whose partial file is gone or going. Returns the
+/// names of the partial files removed (validator files are not listed: they
+/// are a few bytes of bookkeeping, not something a user downloaded).
 pub fn remove_temp_files_except(dir: &Path, keep: &[String]) -> Vec<String> {
     let mut removed = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return removed };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".downloading") && !keep.contains(&name) && std::fs::remove_file(entry.path()).is_ok() {
-            removed.push(name);
+    let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    for name in &names {
+        if name.ends_with(".downloading") && !keep.contains(name) && std::fs::remove_file(dir.join(name)).is_ok() {
+            removed.push(name.clone());
+        }
+    }
+    for name in &names {
+        let Some(partial) = name.strip_suffix(VALIDATOR_SUFFIX) else { continue };
+        if partial.ends_with(".downloading") && !dir.join(partial).exists() {
+            let _ = std::fs::remove_file(dir.join(name));
         }
     }
     removed.sort();
     removed
+}
+
+/// What is added to a partial file's name for the file that holds its
+/// validator.
+const VALIDATOR_SUFFIX: &str = ".validator";
+
+/// What a server says identifies one version of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Validator {
+    /// The `ETag` header, as sent (quotes and any `W/` included).
+    ETag(String),
+    /// The `Last-Modified` header, as sent. Used only when there is no
+    /// `ETag`.
+    LastModified(String),
+}
+
+impl Validator {
+    /// The validator a response carries, if any.
+    pub fn of(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        let text = |name| {
+            headers
+                .get(name)
+                .and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']))
+                .map(str::to_string)
+        };
+        text(reqwest::header::ETAG)
+            .map(Validator::ETag)
+            .or_else(|| text(reqwest::header::LAST_MODIFIED).map(Validator::LastModified))
+    }
+
+    /// The value for an `If-Range` header, when this validator may be used
+    /// in one. HTTP allows only a strong `ETag` there; with anything else
+    /// the request goes without, and the comparison in [`same_version`] is
+    /// what protects the file.
+    pub fn if_range(&self) -> Option<&str> {
+        match self {
+            Validator::ETag(tag) if !tag.starts_with("W/") => Some(tag),
+            _ => None,
+        }
+    }
+
+    fn to_line(&self) -> String {
+        match self {
+            Validator::ETag(v) => format!("etag {v}"),
+            Validator::LastModified(v) => format!("last-modified {v}"),
+        }
+    }
+
+    fn from_line(line: &str) -> Option<Self> {
+        let (kind, value) = line.trim().split_once(' ')?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        match kind {
+            "etag" => Some(Validator::ETag(value.to_string())),
+            "last-modified" => Some(Validator::LastModified(value.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a `206` may be appended to a partial file. `stored` is the
+/// validator kept with the partial file, `answered` the one on the response.
+///
+/// With nothing stored there is nothing to compare (a partial file from
+/// before validators were kept, or a server that never sent one), and the
+/// download continues as it always did. With something stored, the response
+/// has to name the same version: a server that sent a validator once and
+/// sends none now is not confirming anything.
+pub fn same_version(stored: Option<&Validator>, answered: Option<&Validator>) -> bool {
+    // `W/"x"` and `"x"` name the same version for this purpose: whether
+    // the server calls the match weak does not change which file it is.
+    fn tag(v: &str) -> &str {
+        v.strip_prefix("W/").unwrap_or(v)
+    }
+    match (stored, answered) {
+        (None, _) => true,
+        (Some(Validator::ETag(a)), Some(Validator::ETag(b))) => tag(a) == tag(b),
+        (Some(Validator::LastModified(a)), Some(Validator::LastModified(b))) => a == b,
+        _ => false,
+    }
+}
+
+/// Where the validator of the partial file `temp` is kept.
+pub fn validator_path(temp: &Path) -> PathBuf {
+    let mut name = temp.as_os_str().to_os_string();
+    name.push(VALIDATOR_SUFFIX);
+    PathBuf::from(name)
+}
+
+async fn read_validator(temp: &Path) -> Option<Validator> {
+    let text = tokio::fs::read_to_string(validator_path(temp)).await.ok()?;
+    Validator::from_line(text.lines().next()?)
+}
+
+/// Record which version the partial file `temp` holds; `None` forgets it.
+async fn write_validator(temp: &Path, validator: Option<&Validator>) {
+    let path = validator_path(temp);
+    match validator {
+        Some(v) => {
+            if let Err(e) = tokio::fs::write(&path, v.to_line()).await {
+                // Not fatal, and not silent: without the record the next
+                // attempt continues unchecked, as every attempt used to.
+                log::warn!(target: "notesage::transcription", "Could not record the version of {}: {e}", temp.display());
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
+        None => {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+/// Delete the partial file `temp` and its validator.
+pub async fn discard_partial(temp: &Path) {
+    let _ = tokio::fs::remove_file(temp).await;
+    let _ = tokio::fs::remove_file(validator_path(temp)).await;
+}
+
+/// [`discard_partial`] for callers that are not async. The result is that of
+/// removing the partial file itself (`NotFound` when there was none).
+pub fn discard_partial_blocking(temp: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(validator_path(temp));
+    std::fs::remove_file(temp)
 }
 
 /// Bytes available to this user on the volume holding `path`.
@@ -342,16 +486,24 @@ pub async fn download_with_resume(
         let mut have = tokio::fs::metadata(&spec.temp_path).await.map(|m| m.len()).unwrap_or(0);
         if let Some(size) = spec.catalogue_size {
             if spec.sha256.is_some() && have > size {
-                let _ = tokio::fs::remove_file(&spec.temp_path).await;
+                discard_partial(&spec.temp_path).await;
                 have = 0;
             }
         }
+        // Which version of the file the bytes on disk came from.
+        let stored = if have > 0 { read_validator(&spec.temp_path).await } else { None };
         let needed = spec.catalogue_size.unwrap_or(0).saturating_sub(have);
         check_free_space(needed, free_space(dir))?;
 
         let mut request = client.get(&spec.url);
         if have > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+            // "Send the rest only if it is still this file; otherwise send
+            // all of it." A server that honours it answers a changed file
+            // with a plain 200, which restarts the download below.
+            if let Some(tag) = stored.as_ref().and_then(Validator::if_range) {
+                request = request.header(reqwest::header::IF_RANGE, tag);
+            }
         }
         let response = match &spec.send {
             Some(send) => wait_for(send(request), cancel, tuning).await??,
@@ -365,18 +517,33 @@ pub async fn download_with_resume(
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        let answered = Validator::of(response.headers());
         let plan = plan_for_response(
             response.status().as_u16(),
             have,
             content_range.as_deref(),
             response.content_length(),
         )?;
+        // A server that ignored `If-Range` (or was not sent one) can still
+        // answer with the rest of a DIFFERENT file. Its bytes do not belong
+        // after the ones on disk.
+        let plan = match plan {
+            Plan::Append { .. } if !same_version(stored.as_ref(), answered.as_ref()) => {
+                log::info!(
+                    target: "notesage::transcription",
+                    "{} changed on the server since the partial download began; starting again",
+                    spec.final_path.display()
+                );
+                Plan::DiscardAndRetry
+            }
+            other => other,
+        };
 
         let (append, total) = match plan {
             Plan::AlreadyComplete => break have,
             Plan::DiscardAndRetry => {
                 drop(response);
-                let _ = tokio::fs::remove_file(&spec.temp_path).await;
+                discard_partial(&spec.temp_path).await;
                 if retried {
                     return Err("Download failed: the server keeps refusing the request".into());
                 }
@@ -404,6 +571,15 @@ pub async fn download_with_resume(
             .open(&spec.temp_path)
             .await
             .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        // Recorded AFTER the file is truncated, never before: a crash between
+        // the two then leaves new bytes with the old record (the next attempt
+        // starts again, which is only slow), not old bytes with the new
+        // record (which would be continued with the wrong file). A partial
+        // file with no record adopts the version it is being continued with,
+        // so that every later attempt is checked.
+        if !append || stored.is_none() {
+            write_validator(&spec.temp_path, answered.as_ref()).await;
+        }
         let mut out = tokio::io::BufWriter::with_capacity(1024 * 1024, file);
 
         let mut downloaded = start;
@@ -469,13 +645,14 @@ pub async fn download_with_resume(
         .await
         .map_err(|e| format!("Verification task failed: {e}"))?;
     if let Err(detail) = verdict {
-        let _ = tokio::fs::remove_file(&spec.temp_path).await;
+        discard_partial(&spec.temp_path).await;
         return Err(failed_verification(&detail));
     }
 
     tokio::fs::rename(&spec.temp_path, &spec.final_path)
         .await
         .map_err(|e| format!("Failed to finalize download: {e}"))?;
+    let _ = tokio::fs::remove_file(validator_path(&spec.temp_path)).await;
     Ok(downloaded)
 }
 
@@ -534,24 +711,55 @@ mod tests {
         mode: Arc<Mutex<Mode>>,
         /// The `Range` header of each request, in order ("" when absent).
         ranges: Arc<Mutex<Vec<String>>>,
+        /// The `If-Range` header of each request, in order ("" when absent).
+        if_ranges: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// How the server names the version of the file it holds.
+    #[derive(Clone, Default)]
+    struct Version {
+        /// A header line sent with every 200 and 206, e.g. `ETag: "v1"`.
+        header: Option<String>,
+        /// Whether an `If-Range` that names another version makes the
+        /// server send the whole file, as HTTP says it should.
+        honours_if_range: bool,
+    }
+
+    impl Version {
+        fn etag(tag: &str) -> Self {
+            Self { header: Some(format!("ETag: {tag}")), honours_if_range: true }
+        }
     }
 
     fn serve(body: Vec<u8>, mode: Mode) -> Server {
+        serve_version(body, mode, Version::default())
+    }
+
+    fn serve_version(body: Vec<u8>, mode: Mode, version: Version) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/ggml-test.bin", listener.local_addr().unwrap());
         let mode = Arc::new(Mutex::new(mode));
         let ranges = Arc::new(Mutex::new(Vec::new()));
-        let (mode_t, ranges_t) = (mode.clone(), ranges.clone());
+        let if_ranges = Arc::new(Mutex::new(Vec::new()));
+        let (mode_t, ranges_t, if_ranges_t) = (mode.clone(), ranges.clone(), if_ranges.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (body, mode, ranges) = (body.clone(), *mode_t.lock().unwrap(), ranges_t.clone());
-                std::thread::spawn(move || handle(stream, &body, mode, &ranges));
+                let (if_ranges, version) = (if_ranges_t.clone(), version.clone());
+                std::thread::spawn(move || handle(stream, &body, mode, &ranges, &if_ranges, &version));
             }
         });
-        Server { url, mode, ranges }
+        Server { url, mode, ranges, if_ranges }
     }
 
-    fn handle(mut stream: TcpStream, body: &[u8], mode: Mode, ranges: &Mutex<Vec<String>>) {
+    fn handle(
+        mut stream: TcpStream,
+        body: &[u8],
+        mode: Mode,
+        ranges: &Mutex<Vec<String>>,
+        if_ranges: &Mutex<Vec<String>>,
+        version: &Version,
+    ) {
         let mut request = Vec::new();
         let mut byte = [0u8; 1];
         while !request.ends_with(b"\r\n\r\n") {
@@ -566,14 +774,29 @@ mod tests {
             .find_map(|l| l.to_ascii_lowercase().strip_prefix("range:").map(|v| v.trim().to_string()))
             .unwrap_or_default();
         ranges.lock().unwrap().push(range.clone());
-        let from = range
+        // The value keeps its case: an entity tag is compared exactly.
+        let if_range = request
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("if-range:"))
+            .map(|l| l["if-range:".len()..].trim().to_string())
+            .unwrap_or_default();
+        if_ranges.lock().unwrap().push(if_range.clone());
+        let mut from = range
             .strip_prefix("bytes=")
             .and_then(|r| r.split('-').next())
             .and_then(|s| s.parse::<usize>().ok());
+        let current = version.header.as_deref().and_then(|h| h.split_once(": ")).map(|(_, v)| v);
+        if version.honours_if_range && !if_range.is_empty() && current != Some(if_range.as_str()) {
+            // Not the version the client has the start of: the whole file.
+            from = None;
+        }
         let total = body.len();
 
+        let version_line = version.header.as_ref().map(|h| format!("{h}\r\n")).unwrap_or_default();
         let head = |status: &str, extra: String, len: usize| {
-            format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n{extra}\r\n")
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n{version_line}{extra}\r\n"
+            )
         };
         match (mode, from) {
             (Mode::Status(code), _) => {
@@ -720,6 +943,235 @@ mod tests {
         assert_eq!(result.unwrap(), 200_000);
         assert_eq!(*server.ranges.lock().unwrap(), vec!["bytes=120000-"]);
         assert_eq!(std::fs::read(&spec.final_path).unwrap(), body);
+    }
+
+    // --- the same file, or another one? -----------------------------------
+
+    /// A different file of the same length: every byte after the magic
+    /// differs from `model_bytes`, so a splice of the two is neither.
+    fn other_model_bytes(len: usize) -> Vec<u8> {
+        let mut body: Vec<u8> = (0..len).map(|i| (i * 17 % 241) as u8 ^ 0x5a).collect();
+        body[..4].copy_from_slice(&GGML_MAGIC);
+        body
+    }
+
+    fn recorded(spec: &DownloadSpec) -> Option<String> {
+        std::fs::read_to_string(validator_path(&spec.temp_path)).ok()
+    }
+
+    #[tokio::test]
+    async fn the_version_of_a_partial_file_is_recorded_and_sent_back() {
+        let body = model_bytes(400_000);
+        let server = serve_version(body.clone(), Mode::CutAfter(150_000), Version::etag("\"v1\""));
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &body, false);
+
+        let (first, _) = run(&spec, quick()).await;
+        assert!(first.is_err());
+        assert_eq!(recorded(&spec).as_deref(), Some("etag \"v1\""), "the partial file must say which version it holds");
+
+        *server.mode.lock().unwrap() = Mode::Normal;
+        let (second, _) = run(&spec, quick()).await;
+        assert_eq!(second.unwrap(), 400_000);
+        assert_eq!(std::fs::read(&spec.final_path).unwrap(), body);
+        assert_eq!(*server.if_ranges.lock().unwrap(), vec!["", "\"v1\""], "only the continued request is conditional");
+        assert!(server.ranges.lock().unwrap().last().unwrap().starts_with("bytes="), "the same version is continued");
+        assert_eq!(recorded(&spec), None, "nothing is left beside a finished model");
+    }
+
+    /// The file was replaced on the server between two attempts. Nothing in
+    /// the catalogue pins it (no hash), so the validator is the only thing
+    /// that can tell: without it the new file's tail went after the old
+    /// file's head, and the result passed every check.
+    #[tokio::test]
+    async fn a_file_replaced_on_the_server_is_downloaded_again_not_continued() {
+        let (old, new) = (model_bytes(200_000), other_model_bytes(200_000));
+        let server = serve_version(new.clone(), Mode::Normal, Version::etag("\"new\""));
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &new, false);
+        std::fs::write(&spec.temp_path, &old[..120_000]).unwrap();
+        std::fs::write(validator_path(&spec.temp_path), "etag \"old\"").unwrap();
+
+        let (result, seen) = run(&spec, quick()).await;
+        assert_eq!(result.unwrap(), 200_000);
+        assert_eq!(std::fs::read(&spec.final_path).unwrap(), new, "the old head must not survive in the new file");
+        assert_eq!(*server.ranges.lock().unwrap(), vec!["bytes=120000-"], "one request: the server sent the whole file");
+        assert_eq!(*server.if_ranges.lock().unwrap(), vec!["\"old\""]);
+        assert_eq!(seen.first(), Some(&(0, 200_000)), "progress starts again from nothing");
+    }
+
+    /// The same, against a server that does not understand `If-Range` and
+    /// answers with the rest of the new file anyway.
+    #[tokio::test]
+    async fn a_server_that_ignores_if_range_cannot_splice_two_files() {
+        let (old, new) = (model_bytes(200_000), other_model_bytes(200_000));
+        let version = Version { honours_if_range: false, ..Version::etag("\"new\"") };
+        let server = serve_version(new.clone(), Mode::Normal, version);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &new, false);
+        std::fs::write(&spec.temp_path, &old[..120_000]).unwrap();
+        std::fs::write(validator_path(&spec.temp_path), "etag \"old\"").unwrap();
+
+        let (result, _) = run(&spec, quick()).await;
+        assert_eq!(result.unwrap(), 200_000);
+        assert_eq!(std::fs::read(&spec.final_path).unwrap(), new);
+        assert_eq!(
+            *server.ranges.lock().unwrap(),
+            vec!["bytes=120000-", ""],
+            "the 206 for another version is refused and the file asked for whole"
+        );
+    }
+
+    /// A server that sent a validator once and sends none now is not saying
+    /// it is the same file.
+    #[tokio::test]
+    async fn a_range_answer_that_names_no_version_is_not_appended_to_a_known_one() {
+        let (old, new) = (model_bytes(200_000), other_model_bytes(200_000));
+        let server = serve(new.clone(), Mode::Normal);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &new, false);
+        std::fs::write(&spec.temp_path, &old[..120_000]).unwrap();
+        std::fs::write(validator_path(&spec.temp_path), "etag \"old\"").unwrap();
+
+        let (result, _) = run(&spec, quick()).await;
+        assert_eq!(result.unwrap(), 200_000);
+        assert_eq!(std::fs::read(&spec.final_path).unwrap(), new);
+        assert_eq!(recorded(&spec), None);
+    }
+
+    /// `Last-Modified` stands in where there is no `ETag`. It is not sent as
+    /// `If-Range` (HTTP wants a strong validator there), so it is the
+    /// comparison on the answer that protects the file.
+    #[tokio::test]
+    async fn last_modified_is_compared_when_there_is_no_etag() {
+        let (old, new) = (model_bytes(200_000), other_model_bytes(200_000));
+        let version = Version {
+            header: Some("Last-Modified: Tue, 15 Dec 2026 10:00:00 GMT".into()),
+            honours_if_range: true,
+        };
+        let server = serve_version(new.clone(), Mode::Normal, version);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &new, false);
+        std::fs::write(&spec.temp_path, &old[..120_000]).unwrap();
+        std::fs::write(validator_path(&spec.temp_path), "last-modified Mon, 14 Dec 2026 10:00:00 GMT").unwrap();
+
+        let (result, _) = run(&spec, quick()).await;
+        assert_eq!(result.unwrap(), 200_000);
+        assert_eq!(std::fs::read(&spec.final_path).unwrap(), new);
+        assert_eq!(*server.if_ranges.lock().unwrap(), vec!["", ""], "a date is never sent as If-Range");
+        assert_eq!(*server.ranges.lock().unwrap(), vec!["bytes=120000-", ""]);
+    }
+
+    /// A partial file from before versions were recorded is not thrown away:
+    /// it is continued as it always was, and from then on it has a record.
+    #[tokio::test]
+    async fn a_partial_file_without_a_record_is_continued_and_gets_one() {
+        let body = model_bytes(400_000);
+        let server = serve_version(body.clone(), Mode::CutAfter(50_000), Version::etag("\"v1\""));
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &body, false);
+        std::fs::write(&spec.temp_path, &body[..120_000]).unwrap();
+
+        let (first, _) = run(&spec, quick()).await;
+        assert!(first.is_err(), "the server cut the connection again");
+        assert_eq!(*server.ranges.lock().unwrap(), vec!["bytes=120000-"]);
+        assert_eq!(*server.if_ranges.lock().unwrap(), vec![""]);
+        let kept = std::fs::metadata(&spec.temp_path).unwrap().len();
+        assert!(kept > 120_000, "what arrived was appended ({kept} bytes)");
+        assert_eq!(recorded(&spec).as_deref(), Some("etag \"v1\""));
+
+        *server.mode.lock().unwrap() = Mode::Normal;
+        let (second, _) = run(&spec, quick()).await;
+        assert_eq!(second.unwrap(), 400_000);
+        assert_eq!(std::fs::read(&spec.final_path).unwrap(), body);
+        assert_eq!(server.if_ranges.lock().unwrap().last().unwrap(), "\"v1\"");
+    }
+
+    /// A record left behind by a partial file that is gone says nothing
+    /// about the next download, which starts from nothing.
+    #[tokio::test]
+    async fn a_record_without_a_partial_file_is_ignored_and_replaced() {
+        let body = model_bytes(100_000);
+        let server = serve_version(body.clone(), Mode::CutAfter(40_000), Version::etag("\"v2\""));
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), &server.url, &body, false);
+        std::fs::write(validator_path(&spec.temp_path), "etag \"v1\"").unwrap();
+
+        let (first, _) = run(&spec, quick()).await;
+        assert!(first.is_err());
+        assert_eq!(*server.if_ranges.lock().unwrap(), vec![""], "nothing on disk, so nothing to be conditional about");
+        assert_eq!(recorded(&spec).as_deref(), Some("etag \"v2\""));
+    }
+
+    #[tokio::test]
+    async fn discarding_a_partial_file_takes_its_record_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("m.gguf.downloading");
+        for path in [temp.clone(), validator_path(&temp)] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        discard_partial(&temp).await;
+        assert!(!temp.exists() && !validator_path(&temp).exists());
+
+        for path in [temp.clone(), validator_path(&temp)] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        discard_partial_blocking(&temp).unwrap();
+        assert!(!temp.exists() && !validator_path(&temp).exists());
+        assert_eq!(discard_partial_blocking(&temp).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn versions_are_compared_the_way_a_download_needs() {
+        let etag = |v: &str| Validator::ETag(v.to_string());
+        let date = |v: &str| Validator::LastModified(v.to_string());
+        // Nothing recorded: nothing to hold the answer against.
+        assert!(same_version(None, None));
+        assert!(same_version(None, Some(&etag("\"a\""))));
+        // Recorded: the answer has to name the same version.
+        assert!(same_version(Some(&etag("\"a\"")), Some(&etag("\"a\""))));
+        assert!(!same_version(Some(&etag("\"a\"")), Some(&etag("\"b\""))));
+        assert!(!same_version(Some(&etag("\"a\"")), None));
+        // Weak and strong forms of one tag are the same file.
+        assert!(same_version(Some(&etag("W/\"a\"")), Some(&etag("\"a\""))));
+        assert!(same_version(Some(&etag("\"a\"")), Some(&etag("W/\"a\""))));
+        // Dates are compared as sent, and never against a tag.
+        assert!(same_version(Some(&date("Tue, 15 Dec 2026 10:00:00 GMT")), Some(&date("Tue, 15 Dec 2026 10:00:00 GMT"))));
+        assert!(!same_version(Some(&date("Tue, 15 Dec 2026 10:00:00 GMT")), Some(&date("Wed, 16 Dec 2026 10:00:00 GMT"))));
+        assert!(!same_version(Some(&date("Tue, 15 Dec 2026 10:00:00 GMT")), Some(&etag("\"a\""))));
+        assert!(!same_version(Some(&etag("\"a\"")), Some(&date("Tue, 15 Dec 2026 10:00:00 GMT"))));
+    }
+
+    #[test]
+    fn only_a_strong_etag_is_sent_as_if_range() {
+        assert_eq!(Validator::ETag("\"a\"".into()).if_range(), Some("\"a\""));
+        assert_eq!(Validator::ETag("W/\"a\"".into()).if_range(), None);
+        assert_eq!(Validator::LastModified("Tue, 15 Dec 2026 10:00:00 GMT".into()).if_range(), None);
+    }
+
+    #[test]
+    fn a_validator_is_read_from_headers_and_survives_the_file() {
+        use reqwest::header::{HeaderMap, HeaderValue, ETAG, LAST_MODIFIED};
+        let mut headers = HeaderMap::new();
+        assert_eq!(Validator::of(&headers), None);
+        headers.insert(LAST_MODIFIED, HeaderValue::from_static("Tue, 15 Dec 2026 10:00:00 GMT"));
+        assert_eq!(Validator::of(&headers), Some(Validator::LastModified("Tue, 15 Dec 2026 10:00:00 GMT".into())));
+        headers.insert(ETAG, HeaderValue::from_static("\"abc def\""));
+        let tag = Validator::of(&headers).unwrap();
+        assert_eq!(tag, Validator::ETag("\"abc def\"".into()), "the tag wins over the date");
+        headers.insert(ETAG, HeaderValue::from_static("   "));
+        assert_eq!(
+            Validator::of(&headers),
+            Some(Validator::LastModified("Tue, 15 Dec 2026 10:00:00 GMT".into())),
+            "an empty tag is no tag"
+        );
+
+        for v in [tag, Validator::ETag("W/\"x\"".into()), Validator::LastModified("Tue, 15 Dec 2026 10:00:00 GMT".into())] {
+            assert_eq!(Validator::from_line(&v.to_line()), Some(v));
+        }
+        for junk in ["", "etag", "etag ", "sha256 abc", "nonsense"] {
+            assert_eq!(Validator::from_line(junk), None, "{junk:?}");
+        }
     }
 
     #[tokio::test]
@@ -934,6 +1386,33 @@ mod tests {
         assert_eq!(removed, vec!["ggml-medium.bin.downloading", "ggml-small.bin.abc.downloading"]);
         assert!(dir.path().join(&keep).exists(), "a resumable partial download must survive a restart");
         assert!(dir.path().join("ggml-small.bin").exists());
+    }
+
+    #[test]
+    fn the_startup_sweep_takes_the_records_of_what_it_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = temp_file_name("small");
+        let names = [
+            keep.clone(),
+            format!("{keep}.validator"),
+            "ggml-medium.bin.downloading".to_string(),
+            "ggml-medium.bin.downloading.validator".to_string(),
+            // Its partial file is already gone.
+            "ggml-base.bin.downloading.validator".to_string(),
+            // Not this module's file, whatever it is called.
+            "notes.validator".to_string(),
+        ];
+        for name in &names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let removed = remove_unresumable_temp_files(dir.path(), &["small"]);
+        assert_eq!(removed, vec!["ggml-medium.bin.downloading"], "records are not reported as downloads");
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        let mut expected = vec![keep.clone(), format!("{keep}.validator"), "notes.validator".to_string()];
+        expected.sort();
+        assert_eq!(left, expected);
     }
 
     #[test]

@@ -73,6 +73,9 @@ export interface CompleteOptions {
    *  connection's own. Direct connections only: an agent picks its own. */
   model?: string;
   timeoutMs?: number;
+  /** What the model is told it is doing, where the provider takes a system
+   *  message (direct connections). Defaults to the digest's. */
+  system?: string;
 }
 
 function withTimeout<T>(work: Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
@@ -99,6 +102,7 @@ async function completeDirect(
   connection: Connection,
   model: string | undefined,
   timeoutMs: number,
+  system: string,
 ): Promise<string> {
   const resolved = resolveConnectionCredentials(connection, model);
   if (!resolved) throw new UnsupportedConnectionError("This connection cannot be called directly.");
@@ -117,7 +121,7 @@ async function completeDirect(
   try {
     const call = invoke("ai_chat_stream", {
       messages: [
-        { role: "system", content: SYSTEM_MESSAGE },
+        { role: "system", content: system },
         { role: "user", content: prompt },
       ],
       provider: resolved.provider,
@@ -202,7 +206,7 @@ async function completeAcp(
 export async function completeOnce(
   prompt: string,
   connection: Connection,
-  { workDir, model, timeoutMs = COMPLETE_TIMEOUT_MS }: CompleteOptions,
+  { workDir, model, timeoutMs = COMPLETE_TIMEOUT_MS, system = SYSTEM_MESSAGE }: CompleteOptions,
 ): Promise<string> {
   if (!canDigestWith(connection)) {
     throw new UnsupportedConnectionError(
@@ -210,5 +214,5 @@ export async function completeOnce(
     );
   }
   if (connection.authMethod === "agent_managed") return completeAcp(prompt, connection, workDir, timeoutMs);
-  return completeDirect(prompt, connection, model, timeoutMs);
+  return completeDirect(prompt, connection, model, timeoutMs, system);
 }

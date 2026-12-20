@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from 'react';
-import { FileEdit, Pencil, Terminal, Shield, ChevronDown } from 'lucide-react';
+import { FileEdit, Lightbulb, Pencil, Terminal, Shield, ChevronDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -23,6 +23,8 @@ function getToolIcon(kind: string) {
     case 'bash':
     case 'terminal':
       return Terminal;
+    case 'search_knowledge':
+      return Lightbulb;
     default:
       return Shield;
   }
@@ -87,6 +89,8 @@ function buildActionLabel(
       return `${verb} web search for ${safeTarget}`;
     case 'execute_skill_script':
       return `${verb} skill script ${safeTarget}`;
+    case 'search_knowledge':
+      return t(verb === 'Allow' ? 'knowledge.ask.allowAria' : 'knowledge.ask.denyAria', { query: safeTarget });
     default:
       // Unknown tool kinds: use the raw kind token + input so assistive tech
       // still hears "Allow <tool> <path>" rather than just "Allow".

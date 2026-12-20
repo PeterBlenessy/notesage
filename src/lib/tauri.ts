@@ -1,10 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  CandidateOptions,
+  CheckInput,
   ClaimHit,
   DigestInput,
+  HealthReport,
+  KnowledgeAudience,
   KnowledgeCandidate,
   KnowledgeOverview,
   SavedDigest,
+  ScopeFolder,
   SourceBrief,
   SourceDigest,
   SourceText,
@@ -1889,19 +1894,31 @@ export const tauriApi = {
 
   // --- Knowledge (src-tauri/src/knowledge) -------------------------------
 
-  /** Files under `folder` that can be digested and have not been, newest first. */
-  async knowledgeCandidates(folder: string, limit: number): Promise<KnowledgeCandidate[]> {
-    return await invoke<KnowledgeCandidate[]>("knowledge_candidates", { folder, limit });
+  /** Files under `folders` that can be digested and have not been, newest first. */
+  async knowledgeCandidates(
+    folders: ScopeFolder[],
+    options: CandidateOptions,
+    limit: number,
+  ): Promise<KnowledgeCandidate[]> {
+    return await invoke<KnowledgeCandidate[]>("knowledge_candidates", { folders, options, limit });
   },
 
-  /** The text a source is digested from (and its quotes are verified against). */
-  async knowledgeSourceText(path: string): Promise<SourceText> {
-    return await invoke<SourceText>("knowledge_source_text", { path });
+  /**
+   * The text a source is digested from (and its quotes are verified against).
+   * A PDF's text is read in the app window: asked without `text` the answer
+   * has `needsText` set; asked with it, the text as it will be verified.
+   *
+   * `audience` is who the text is about to be sent to: a document in a
+   * project locked to another AI connection is refused (`knowledge:locked`).
+   */
+  async knowledgeSourceText(path: string, audience: KnowledgeAudience, text?: string): Promise<SourceText> {
+    return await invoke<SourceText>("knowledge_source_text", { path, text: text ?? null, audience });
   },
 
-  /** Verify the digest's quotes against the source and store what survives. */
-  async knowledgeSaveDigest(path: string, id: string, digest: DigestInput): Promise<SavedDigest> {
-    return await invoke<SavedDigest>("knowledge_save_digest", { path, id, digest });
+  /** Verify the digest's quotes against the source and store what survives.
+   *  `text` is the text a PDF's digest was made from. */
+  async knowledgeSaveDigest(path: string, id: string, digest: DigestInput, text?: string): Promise<SavedDigest> {
+    return await invoke<SavedDigest>("knowledge_save_digest", { path, id, digest, text: text ?? null });
   },
 
   /** Record that a source should not be offered again, and why. */
@@ -1922,13 +1939,14 @@ export const tauriApi = {
     return await invoke<TopicSummary[]>("knowledge_topics", { query, limit });
   },
 
-  /** Topic names, most used first — offered to the model for reuse. */
-  async knowledgeTopicNames(limit: number): Promise<string[]> {
-    return await invoke<string[]>("knowledge_topic_names", { limit });
+  /** Topic names, most used first — offered to the model for reuse, and so
+   *  without the topics only documents `audience` may not have speak of. */
+  async knowledgeTopicNames(limit: number, audience: KnowledgeAudience): Promise<string[]> {
+    return await invoke<string[]>("knowledge_topic_names", { limit, audience });
   },
 
-  async knowledgeTopic(name: string): Promise<TopicPage | null> {
-    return await invoke<TopicPage | null>("knowledge_topic", { name });
+  async knowledgeTopic(name: string, audience?: KnowledgeAudience): Promise<TopicPage | null> {
+    return await invoke<TopicPage | null>("knowledge_topic", { name, audience: audience ?? null });
   },
 
   /** What is known from the document at `path`, if it has been digested. */
@@ -1941,8 +1959,57 @@ export const tauriApi = {
     return await invoke<Record<string, SourceBrief>>("knowledge_for_sources", { paths });
   },
 
-  async knowledgeSearch(query: string, limit: number): Promise<ClaimHit[]> {
-    return await invoke<ClaimHit[]>("knowledge_search", { query, limit });
+  /**
+   * Full-text search over claims. Every word has to match, unless `matchAny`:
+   * then one is enough and claims with more of them come first (a question
+   * asked in a sentence).
+   */
+  async knowledgeSearch(
+    query: string,
+    limit: number,
+    matchAny = false,
+    audience?: KnowledgeAudience,
+  ): Promise<ClaimHit[]> {
+    return await invoke<ClaimHit[]>("knowledge_search", { query, limit, matchAny, audience: audience ?? null });
+  },
+
+  /**
+   * How many of a topic's documents lie in a project locked to an AI
+   * connection other than `audience`'s. Asked before a topic's statements are
+   * sent to a model: anything but zero means they must not be.
+   */
+  async knowledgeTopicWithheld(name: string, audience: KnowledgeAudience): Promise<number> {
+    return await invoke<number>("knowledge_topic_withheld", { name, audience });
+  },
+
+  /** Make the topic `from` part of `into`. Resolves the name it is part of now. */
+  async knowledgeMergeTopics(from: string, into: string): Promise<string> {
+    return await invoke<string>("knowledge_merge_topics", { from, into });
+  },
+
+  /** Make a merged name a topic of its own again. */
+  async knowledgeUnmergeTopic(name: string): Promise<boolean> {
+    return await invoke<boolean>("knowledge_unmerge_topic", { name });
+  },
+
+  /** Show a topic under another name. Rejects with `knowledge:topic-exists`
+   *  when that name is another topic already. */
+  async knowledgeRenameTopic(name: string, newName: string): Promise<string> {
+    return await invoke<string>("knowledge_rename_topic", { name, newName });
+  },
+
+  /** Store what a contradiction check of a topic found. */
+  async knowledgeSaveTopicCheck(name: string, fingerprint: string, check: CheckInput): Promise<number> {
+    return await invoke<number>("knowledge_save_topic_check", { name, fingerprint, check });
+  },
+
+  async knowledgeClearTopicCheck(name: string): Promise<boolean> {
+    return await invoke<boolean>("knowledge_clear_topic_check", { name });
+  },
+
+  /** What in the knowledge needs looking at. */
+  async knowledgeHealth(): Promise<HealthReport> {
+    return await invoke<HealthReport>("knowledge_health");
   },
 
   /** Forget everything learned from one source (it becomes a candidate again). */
