@@ -162,7 +162,33 @@ async function openApp(page: Page, options: AppOptions): Promise<void> {
         saved: [] as Saved[],
         calls: [] as Array<{ cmd: string; args: Args }>,
         prompts: [] as string[],
+        // Search by meaning: whether its model is "downloaded".
+        meaning: { installed: false, downloading: false },
       };
+      const MODEL_BYTES = 120_000_000;
+      // What stands in for the model: words that mean the same thing.
+      const ALIKE: Record<string, string[]> = {
+        winter: ["december", "snow"],
+        cold: ["december", "snow"],
+        paid: ["tariff"],
+        money: ["tariff"],
+      };
+      const wordsOf = (text: string) => text.toLowerCase().split(/[^a-z0-9åäö]+/).filter((word) => word.length > 1);
+      const allClaims = () =>
+        state.saved.flatMap((s) =>
+          s.claims.map((c) => ({ text: c.text, quote: c.quote, start: c.start, page: null, topics: c.topics, source: ref(s) })),
+        );
+      const meaningStatus = () => ({
+        model: {
+          id: "e2e-model", name: "Multilingual MiniLM", sizeBytes: MODEL_BYTES, licence: "Apache-2.0",
+          source: "https://huggingface.co/",
+        },
+        installed: state.meaning.installed,
+        downloading: state.meaning.downloading,
+        preparing: false,
+        prepared: state.meaning.installed ? allClaims().length : 0,
+        total: allClaims().length,
+      });
       (window as unknown as Record<string, unknown>).__KNOW__ = state;
 
       const pathOf = (doc: { name: string }) => `${INBOX}/${doc.name}`;
@@ -269,6 +295,54 @@ async function openApp(page: Page, options: AppOptions): Promise<void> {
             fingerprint: `fp-${name}-${sources.length}`,
             check: null,
           };
+        },
+        // Every word of the query, in the claim, its quote or its title.
+        knowledge_search: (a) => {
+          const words = wordsOf(String(a?.query ?? ""));
+          if (words.length === 0) return [];
+          return allClaims()
+            .filter((c) => words.every((word) => `${c.text} ${c.quote} ${c.source.title}`.toLowerCase().includes(word)))
+            .slice(0, Number(a?.limit ?? 10));
+        },
+        // A claim that has a word meaning the same as one of the query's.
+        knowledge_search_meaning: (a) => {
+          if (!state.meaning.installed) return [];
+          const wanted = wordsOf(String(a?.query ?? "")).flatMap((word) => ALIKE[word] ?? []);
+          return allClaims()
+            .filter((c) => wanted.some((word) => `${c.text} ${c.quote}`.toLowerCase().includes(word)))
+            .slice(0, Number(a?.limit ?? 10));
+        },
+        knowledge_meaning_status: () => meaningStatus(),
+        knowledge_meaning_prepare: () => state.meaning.installed,
+        knowledge_meaning_download: () =>
+          new Promise<null>((resolve) => {
+            state.meaning.downloading = true;
+            setTimeout(() => emit("knowledge-meaning-download-progress", { downloaded: MODEL_BYTES / 2, total: MODEL_BYTES }), 150);
+            setTimeout(() => {
+              state.meaning = { installed: true, downloading: false };
+              resolve(null);
+              const total = allClaims().length;
+              emit("knowledge-meaning-progress", { preparing: false, prepared: total, total });
+            }, 900);
+          }),
+        knowledge_meaning_cancel_download: () => false,
+        knowledge_meaning_remove: () => {
+          state.meaning = { installed: false, downloading: false };
+          return null;
+        },
+        knowledge_topic_map: () => {
+          const topics = (handlers.knowledge_topics(undefined) as Array<{ name: string }>);
+          const shared = new Map<string, number>();
+          for (const s of state.saved) {
+            const names = s.topics.map((t) => t.name);
+            for (const a of names) for (const b of names) {
+              if (topics.findIndex((t) => t.name === a) < topics.findIndex((t) => t.name === b)) {
+                shared.set(`${a}\n${b}`, (shared.get(`${a}\n${b}`) ?? 0) + 1);
+              }
+            }
+          }
+          const links = [...shared].map(([key, count]) => ({ a: key.split('\n')[0], b: key.split('\n')[1], shared: count }));
+          return { topics, links, totalTopics: topics.length, totalLinks: links.length };
         },
         knowledge_for_sources: (a) => {
           const out: Record<string, unknown> = {};
@@ -377,6 +451,107 @@ test.describe('Knowledge', () => {
     await expect(page.getByTestId('knowledge-topics')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('knowledge-view')).toBeHidden();
+  });
+
+  test('the map draws the topics and what they share, and leads to a topic', async ({ page }) => {
+    await openApp(page, { docs: [PANELS, GRID] });
+    await expect.poll(() => savedCount(page), { timeout: 30_000 }).toBe(2);
+
+    await page.getByTestId('knowledge-row').click();
+    await page.getByTestId('knowledge-view-map').click();
+    const map = page.getByTestId('knowledge-map');
+    await expect(map).toBeVisible();
+    await expect(page.getByTestId('knowledge-map-node')).toHaveCount(3);
+    // Every name on the ring is inside the picture. Measured by the page
+    // itself: Playwright's own boundingBox() puts a rotated, end-anchored
+    // SVG name about 145 px too far left in WebKit, where the page (and a
+    // screenshot) has it in the same place as Chromium does.
+    const ring = page.getByTestId('knowledge-map-ring');
+    const outside = await ring.evaluate((svg) => {
+      const box = svg.getBoundingClientRect();
+      return Array.from(svg.querySelectorAll('text'))
+        .map((label) => ({ name: label.textContent, at: label.getBoundingClientRect() }))
+        .filter(
+          ({ at }) =>
+            at.width === 0 ||
+            at.left < box.left - 1 ||
+            at.right > box.right + 1 ||
+            at.top < box.top - 1 ||
+            at.bottom > box.bottom + 1,
+        )
+        .map(({ name }) => name);
+    });
+    expect(outside).toEqual([]);
+    await expect(ring.locator('text')).toHaveCount(3);
+    await shot(page, '5-map');
+
+    await page.locator('[data-testid="knowledge-map-node"][data-name="Solar power"]').click();
+    const picked = page.getByTestId('knowledge-map-picked');
+    await expect(picked).toContainText('Solar power');
+    await expect(picked.getByTestId('knowledge-map-shared')).toHaveCount(2);
+    await shot(page, '6-map-picked');
+
+    await page.getByTestId('knowledge-map-open').click();
+    await expect(page.getByTestId('knowledge-topic').getByRole('heading', { level: 1 })).toHaveText('Solar power');
+    await page.getByTestId('knowledge-back').click();
+    await expect(map).toBeVisible();
+  });
+
+  test('the search box finds claims, and by meaning once its model has been downloaded', async ({ page }) => {
+    await openApp(page, { docs: [PANELS, GRID] });
+    await expect.poll(() => savedCount(page), { timeout: 30_000 }).toBe(2);
+    await page.getByTestId('knowledge-row').click();
+
+    // The model is offered, with what it costs and where it comes from.
+    const line = page.getByTestId('knowledge-meaning-line');
+    await expect(line).toHaveText('A 120 MB download from Hugging Face: Multilingual MiniLM, Apache-2.0.');
+    await shot(page, '11-meaning-offer');
+
+    // By its words, a claim is found without any model.
+    const box = page.getByTestId('knowledge-filter');
+    const found = page.getByTestId('knowledge-found');
+    await box.fill('tariff');
+    await expect(found).toHaveCount(1);
+    await expect(found.first()).toContainText('Since 2025 the tariff rewards midday export.');
+    await expect(found.first()).toHaveAttribute('data-by-meaning', 'false');
+
+    // A question in other words finds nothing yet.
+    const question = 'how do panels do in winter';
+    await box.fill(question);
+    await expect(page.getByTestId('knowledge-no-match')).toBeVisible();
+    await expect(found).toHaveCount(0);
+
+    await page.getByTestId('knowledge-meaning-download').click();
+    await expect(line).toContainText('Downloading:');
+    await expect(page.getByTestId('knowledge-meaning-cancel')).toBeVisible();
+    await expect(line).toHaveText('Ready. 2 claims can be found by meaning.', { timeout: 10_000 });
+
+    // The same question, still in the box, now has an answer.
+    await expect(found).toHaveCount(1);
+    await expect(found.first()).toContainText('Output halves in December and stops under snow.');
+    await expect(found.first()).toContainText('Panels in winter · similar in meaning');
+    await expect(found.first()).toHaveAttribute('data-by-meaning', 'true');
+    await found.first().scrollIntoViewIfNeeded();
+    await shot(page, '12-meaning-found');
+
+    // And it leads to the passage like any other claim.
+    await found.first().click();
+    await expect(page.getByTestId('knowledge-view')).toBeHidden();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const highlights = (CSS as unknown as { highlights: Map<string, Iterable<Range>> }).highlights;
+          const highlight = highlights.get('knowledge-quote');
+          return highlight ? [...highlight].map((range) => range.toString().replace(/\s+/g, ' ')).join('|') : null;
+        }),
+      )
+      .toBe(PANELS_QUOTE);
+
+    // Removing the model takes the offer back to where it started.
+    await page.getByTestId('knowledge-row').click();
+    await page.getByTestId('knowledge-meaning-remove').click();
+    await expect(page.getByTestId('knowledge-meaning-download')).toBeVisible();
+    await expect(found).toHaveCount(0);
   });
 
   test('the Inbox shows what was learned from an item, and its topics lead into Knowledge', async ({ page }) => {

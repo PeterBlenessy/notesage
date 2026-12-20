@@ -35,23 +35,29 @@ Two things it deliberately is **not**:
 | Piece | Where | What it does |
 | --- | --- | --- |
 | The row | `sidebar/quiet/KnowledgeSection.tsx` | Under Recordings. Shown while the flag is on. A dot while a document is being read. |
-| The screen | `knowledge/KnowledgeView.tsx` | A mode of the document column, like the Inbox (`knowledge-store.open`; `QuietLayout.tsx` picks it). Two lists — Topics and Review — and one topic. Esc goes up one step at a time (topic → the list it was opened from → Topics → out). |
+| The screen | `knowledge/KnowledgeView.tsx` | A mode of the document column, like the Inbox (`knowledge-store.open`; `QuietLayout.tsx` picks it). Three views — Topics, Map and Review — and one topic. Esc goes up one step at a time (topic → the view it was opened from → Topics → out). |
 | A topic | `knowledge/TopicPageView.tsx` | Claims grouped under the document each came from. A claim opens the source at its quote; the heading opens the document, and a source with a web address also links to the original page. Related topics are the ones sharing a source. Also: the names merged into it, and where its documents disagree. |
+| The map | `knowledge/TopicMapView.tsx`, `lib/knowledge/topic-map-layout.ts` | The topics as dots on a ring, a curve between two that share a document. See "The map". |
 | A topic's menu | `knowledge/TopicMenu.tsx`, `topicActions.ts`, `RenameTopicDialog.tsx`, `MergeTopicDialog.tsx` | Rename, merge into another topic, check for disagreements, export as a web page. |
 | Review | `knowledge/ReviewView.tsx`, `stores/knowledge-review-store.ts` | What needs a look, each row with the thing to do about it. See "Review". |
 | Status and controls | `knowledge/DigestStatus.tsx` | What the background reading is doing, the automatic switch, the daily limit, "Read now" / "Stop", and what is read beyond the Inbox. On the screen rather than in Settings because that is where "why is it not here yet?" is asked. |
+| Folders that are never read | `knowledge/ExcludedFolders.tsx` | Under the "what is read" switches: a list of folders left out of the reading, "Leave out a folder…" and "Read again". See "What is read". |
+| Claims under the search box | `knowledge/FoundStatements.tsx`, `lib/knowledge/find-statements.ts` | From three characters on, the box that filters topics also lists claims: by their words, and by what they mean once the model for that is downloaded. See "Search by meaning". |
+| The model for search by meaning | `knowledge/MeaningSearch.tsx`, `stores/knowledge-meaning-store.ts`, `src-tauri/src/knowledge/meaning/` | In the status card: the offer to download it, how the download and the preparing are going, and Remove. The backend module holds the model catalogue, the engine, the stored vectors and the commands. |
 | Inbox rows | `inbox/InboxRow.tsx` | Once an item is read: its summary in place of the page's own excerpt, and up to four topics, each opening Knowledge at that topic. |
 | The trigger | `hooks/useKnowledgeDigest.ts` | Mounted once in `App.tsx` (not in the screen or the sidebar, which unmount). Syncs records at launch, starts a pass four seconds after the Inbox listing settles, repaints on `knowledge-changed`, retries after an outage, and looks again every 15 minutes while more than the Inbox is read. |
-| The queue | `stores/knowledge-digest-store.ts`, `lib/knowledge/digest-runner.ts` | One document at a time. Persisted: the automatic switch, the daily limit, today's count, and the three "what is read" switches. |
+| The queue | `stores/knowledge-digest-store.ts`, `lib/knowledge/digest-runner.ts` | One document at a time. Persisted: the automatic switch, the daily limit, today's count, the "what is read" switches (transcripts, the library, PDFs, scans) and the folders that are never read. |
 | The call | `lib/knowledge/complete.ts` | One prompt, one answer, no conversation (see below). |
 | The prompt | `lib/knowledge/digest-prompt.ts` | Asks for a summary, 3–8 topics and 5–20 claims as JSON, each claim with a quote copied character for character. Parses tolerantly. |
 | The jump | `lib/knowledge/locate-quote.ts`, `editor/viewers/HtmlViewer.tsx`, `PdfViewer.tsx` | Finds the quote in the rendered document, scrolls to it and marks it. |
-| A PDF's text | `lib/knowledge/pdf-text.ts` | Read in the app window with the viewer's engine and handed to the backend. |
+| A PDF's text | `lib/knowledge/pdf-text.ts` | Read in the app window with the viewer's engine and handed to the backend, with a mark at the end of every page. |
+| A scan's text | `lib/knowledge/pdf-ocr.ts`, `src-tauri/src/commands/ocr.rs` | A PDF with no text of its own: each page is drawn in the app window and the picture is read by the Mac's own text recognition (Apple's Vision framework). macOS only. See "Scanned PDFs". |
 | Disagreements | `lib/knowledge/contradictions.ts` | The one prompt that asks where a topic's documents disagree, and its parser. |
 | Export | `lib/knowledge/topic-export.ts`, `quote-link.ts` | A topic as one self-contained HTML file. |
 | The store | `src-tauri/src/knowledge/` | Records, the database, quote verification, source resolution. |
 | Asking from a chat | `lib/knowledge/ask.ts`, `stores/skill-store.ts` (`KNOWLEDGE_SEARCH_TOOL`), `lib/tool-executor.ts` | The `search_knowledge` tool: a chat's model may look claims up, after the user allows it. See "Asking it from a chat". |
 | The agent skill | `bundled-skills/ask-knowledge/` | The same search for an ACP agent, as a script that reads the database read-only. |
+| On the iPhone | `mobile/KnowledgeTopics.tsx`, `mobile/KnowledgeTopicPage.tsx`, `lib/knowledge/phone-knowledge.ts`, `stores/phone-knowledge-store.ts` | The topics and a topic's page, built from the record files in the library. Read-only. See "On the iPhone". |
 
 ## Reading a document
 
@@ -81,11 +87,24 @@ content), and for each one:
    A **PDF** answers `needsText`: the backend does not extract PDF text. The
    app window reads it (`readPdfText`, pdf.js — the engine the viewer shows
    the file with) and asks again with the text; the same text goes back with
-   `knowledge_save_digest`, which verifies the quotes against it. A PDF with
-   no text in it (a scan) is marked skipped (`no-text`). One that cannot be
-   opened (encrypted, damaged, the reader timing out) is tried once more on a
-   later pass and then marked skipped (`unreadable-document`), without ever
-   counting against the connection.
+   `knowledge_save_digest`, which verifies the quotes against it. One that
+   cannot be opened (encrypted, damaged, the reader timing out) is tried once
+   more on a later pass and then marked skipped (`unreadable-document`),
+   without ever counting against the connection.
+
+   The text carries a form feed after every page but the last
+   (`PDF_PAGE_BREAK`). The backend takes the marks out — the model never
+   sees them and quotes are verified without them — and notes where each page
+   begins, so every claim kept from a PDF says which **page** its quote is on.
+
+   A PDF whose text comes to fewer than 400 characters (the page marks not
+   counted) has no text layer worth the name: a **scan**. Where the Mac can
+   recognise text and "Scanned PDFs" is on, its pages are read as pictures
+   (see "Scanned PDFs") and the digest is saved with `recognized: true`.
+   Otherwise, or when recognition also finds fewer than 400 characters, it is
+   marked skipped (`no-text`). A recognition that fails or runs out of time
+   is tried once more on a later pass, then the PDF is marked skipped
+   (`no-text`) — again without counting against the connection.
 2. A text under 400 characters is marked skipped (`too-short`) without a
    model call.
 3. `completeOnce` — the prompt, with up to 200 existing topic names offered
@@ -125,6 +144,7 @@ applied by the backend's walk:
 | Recording transcripts | `<library>/Recordings` | off | 10 minutes (`TRANSCRIPT_SETTLE_SECS`; speakers are still being named) |
 | Every document in the library | the library root | off | an hour (`NOTE_SETTLE_SECS`; a note may be mid-sentence, and each draft would cost a call) |
 | PDFs | wherever documents are read | on | as the folder they are in |
+| Scanned PDFs | wherever PDFs are read | on — the switch is shown only on a Mac that can recognise text, and only while PDFs are on | as the folder they are in |
 
 - The two wider switches are **opt-in, with a confirmation that names the
   connection the text will go to**. Those are the user's own notes and
@@ -148,6 +168,77 @@ applied by the backend's walk:
   announces a capture, so while either wider switch is on a pass also starts
   every 15 minutes (`WIDE_SCOPE_POLL_MS`), and four seconds after the switch
   is turned on. The daily limit applies to all of it.
+- **Folders that are never read** ("Leave out a folder…", under the
+  switches). Nothing in a listed folder is offered for reading, whatever the
+  switches say: the list goes to the backend's walk as
+  `CandidateOptions.exclude`, and the walk does not enter those folders.
+  - The folder is picked in the system's folder dialog and has to be inside
+    the library. The Inbox, or a folder that holds it, is refused: that would
+    stop all reading, and the automatic switch is the honest way to do that.
+    A folder already covered by a listed one is refused too, and the list
+    holds at most 50 (`MAX_EXCLUDED_FOLDERS`). Adding a folder drops the
+    listed folders inside it — the new entry covers them.
+  - **Leaving a folder out forgets nothing by itself.** If documents in it
+    were read before (`knowledge_folder_sources` counts them — by where each
+    document is now, or where it was when read if it cannot be found), a
+    dialog asks once: **Forget** removes what was learned from them
+    (`knowledge_forget_folder`), **Keep** leaves it in the topics. Either
+    way the folder is left out from then on.
+  - "Read again" takes a folder off the list. The documents in it that have
+    no record — never read, or forgotten — are candidates again on the next
+    pass, at a model call each.
+  - The list is kept per device (absolute paths, in the app's own storage
+    with the other switches), not in the library: another Mac reading the
+    same library has its own list.
+  - It is about reading only. A project that must not reach *another
+    connection* is a lock, not an exclusion; see "Projects locked to a
+    connection".
+
+### Scanned PDFs
+
+A scan is pictures of pages. pdf.js finds no text in it, so there is nothing
+to send to a model and nothing to verify a quote against.
+
+- **How it is read.** The app window draws each page with pdf.js
+  (`renderPageImage`: the longer side at 2,200 pixels, never more than four
+  times the page's own size, on white, as a JPEG) and hands the picture to
+  `ocr_recognize_image`. The backend gives it to Apple's Vision framework
+  (`VNRecognizeTextRequest`: accurate level, language correction on, the
+  language detected per picture) and returns the lines top to bottom. The
+  pages are joined exactly as a text layer's are, page marks included, so
+  everything after this point is the same as for any PDF.
+- **On this Mac.** The recogniser ships with macOS: nothing is downloaded and
+  no picture leaves the machine. What *is* sent to the AI connection
+  afterwards is the recognised text, like any document's text.
+- **macOS only.** `ocr_available` answers `false` elsewhere; there is then
+  no switch, and a scan is marked skipped (`no-text`) as before.
+- **Limits.** The first 40 pages of a scan (`OCR_MAX_PAGES`), and 240
+  seconds for the whole document (`OCR_TIMEOUT_MS`). A scan that runs out
+  of time is tried once more on a later pass and then set aside. An image
+  file larger than 24 MiB is refused by the backend.
+- **One bad page is not a bad scan.** A page that cannot be drawn or
+  recognised counts as a page without text and the rest is read. Only when
+  no page could be read does the scan count as failed, and the first three
+  pages failing in a row is taken as that (`OCR_GIVE_UP_AFTER`), so forty
+  pages are not drawn to learn it.
+- **The switch and a pause are asked per scan.** The runner asks before
+  every scan whether scans are still wanted (`scansWanted`), so switching
+  "Scanned PDFs" off while documents are being read leaves the next scan
+  alone. Pausing stops a scan before its next page; a scan stopped that way
+  is left waiting and is not counted as one that could not be read.
+- **A PDF with a text layer is never recognised.** The test is the amount of
+  text, per document: at 400 characters or more the text layer is what is
+  read. A PDF that mixes typed pages with scanned ones is read for its typed
+  pages only, and a PDF whose text layer is wrong (a bad earlier OCR) is read
+  as that text.
+- **It says so.** The record carries `recognized`, and the source's heading
+  on a topic page reads "Read with text recognition". A quote from a scan is
+  word for word what was *recognised*, which can differ from the page by a
+  misread letter; the backend only sets the mark for a PDF.
+- **Scans set aside earlier.** The first pass that can read scans forgets the
+  skip markers with the reason `no-text` once (`retryScans`), so those PDFs
+  are offered again; so does turning the switch back on. One with nothing to
+  recognise is set aside again.
 
 ### The limits that protect the user
 
@@ -202,8 +293,11 @@ executed, and a claim without a real quote is discarded.
   One file per source, in the library's own hidden folder: it travels with the
   library (iCloud carries it to another Mac), and it never shows up as a
   document. The record holds the summary, topics, verified claims with their
-  quotes and offsets, the model that produced them, and the path the source
-  had — relative to the library root.
+  quotes and offsets (and, for a PDF, the page each quote is on), the model
+  that produced them, and the path the source had — relative to the library
+  root. A scan's record also says `"recognized": true`. Both fields are
+  left out when they do not apply, and a build that does not know them
+  ignores them.
 - **Merges** — `<library root>/.notesage/knowledge/aliases/<hash>.json`, one
   small file per name that was merged into another topic or respelled. The
   records are never rewritten; undoing a merge is deleting its file.
@@ -213,11 +307,16 @@ executed, and a claim without a real quote is discarded.
   Derived: rebuilt from the records, merges included (`knowledge_sync`), never
   synced, safe to delete. It also remembers the content hash of files the
   index does not cover (PDFs), so they are not all read again at each launch.
+- **Vectors for search by meaning** — `~/.notesage/knowledge-vectors.db`,
+  only once the user has downloaded the model. Derived like the database:
+  made from the claims, never synced, safe to delete (the claims are then
+  prepared again).
 - **Dismissed suggestions** — the "not the same" answers in Review are kept
   per device, in the app's own storage (`knowledge-review-store`, at most 500
   pairs). They are a preference, not knowledge.
 - **Skipped sources** get a record too (`"skipped": "<reason>"`, nothing
-  else), so a scan or a three-line note is not offered again on every pass.
+  else), so a scan that could not be read or a three-line note is not
+  offered again on every pass.
   They are absent from every query and count, and listed in Review, where
   "Try again" forgets the marker.
 - **Topics** are one topic when their names match ignoring case — compared
@@ -264,9 +363,22 @@ sources are.
   the engine and per-page join the viewer searches with — so a quote is found
   in the viewer by the same reading of the file it was verified against. The
   viewer scrolls to the page and marks the passage, ignoring whitespace
-  differences; see `document-formats.md` § "Opening at a quote". A scan (no
-  text layer) reads as empty text; an encrypted or damaged file is a
-  `PdfTextError`.
+  differences; see `document-formats.md` § "Opening at a quote". An encrypted
+  or damaged file is a `PdfTextError`.
+- **A page number rides along.** A claim from a PDF read since pages were
+  noted has a `page` (shown as "p. N" after its quote). It travels with the
+  quote as `quote\0pN` (`quoteHint` / `parseQuoteHint` in
+  `locate-quote.ts`). A viewer that finds the quote does not need it.
+- **A scan opens at the page, with nothing marked.** It has no text layer to
+  find the quote in, so the viewer scrolls to the top of the claim's page and
+  stops there. The same happens for any PDF whose quote can no longer be
+  found, when the page is known. A claim from a record written before pages
+  were noted has no page, and its PDF simply opens.
+
+A pending passage belongs to whichever view shows the document. The editor's
+hook `useEditorTabSwitch` used to consume `scrollToText` for every open document, which
+left a PDF or web capture that was still loading with nothing to go to; it
+now takes it only for a markdown document (`useEditorTabSwitch.ts`).
 
 ## One thing under two names
 
@@ -325,7 +437,7 @@ notices. **Check for disagreements** (a topic's menu) asks a model to notice.
 
 ## Review
 
-The second list on the screen: what in the knowledge needs a look, from
+The third view on the screen: what in the knowledge needs a look, from
 `knowledge_health`. It reads no document and calls no model.
 
 | Group | Rows | What can be done |
@@ -374,6 +486,194 @@ Knowledge export">`), and Knowledge does not read a file that says so. Saved
 into the library it is an ordinary HTML document to open and to link to; it
 is not a document to learn from.
 
+## Search by meaning
+
+The search box on the screen filters topics by name. From three characters on
+(`FIND_MIN_CHARS`) it also lists **claims** under the topics
+(`FoundStatements.tsx`), 300 ms after the typing stops:
+
+1. Claims that have every word typed (`knowledge_search`), at once.
+2. Once the user has downloaded the model: claims that say something similar
+   in other words, or in the other language (`knowledge_search_meaning`).
+   They are added below when they arrive, marked "similar in meaning", and
+   never move what is already listed.
+
+At most ten claims are listed (`FIND_LIMIT`), and while the model is there
+the words fill at most six of them (`FIND_WORD_SLOTS`): otherwise a common
+word would fill the list and the claims that say it differently would never
+be seen. A claim opens its source at the quote, as on a topic page.
+
+**The model is the user's decision.** It is not bundled and nothing is
+downloaded until "Download" is pressed in the status card
+(`MeaningSearch.tsx`), which says what the model is, how large, where it
+comes from, its licence and the memory it takes. "Remove" deletes the model
+and every vector made with it. Without the model the feature costs nothing:
+no file, no memory, and `knowledge_search_meaning` answers with an empty
+list.
+
+| | |
+| --- | --- |
+| Model | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, Apache-2.0, the full-precision ONNX export, at one pinned revision (`meaning/models.rs`). |
+| Download | Two files from Hugging Face, 479 MB together, each checked against the size and SHA-256 in the catalogue. Through the same downloader as the Whisper models (it resumes, and checks free space) and the same Hugging Face plumbing as local AI models (the user's account is used when they are signed in; this model needs none). |
+| Where | The model in `~/.notesage/knowledge-models/<model id>/`; the vectors in `~/.notesage/knowledge-vectors.db`. Both per Mac, neither in the library, neither synced. |
+| Engine | `tract` (pure Rust, already used for the voice models) and the `tokenizers` crate. One sentence at a time, on the CPU. |
+
+**What is compared.** Each claim's statement (not its quote) is turned into a
+vector of 384 numbers once, and the question into one when it is asked. A
+claim is a result when it is at least 0.35 like the question (`floor`) and
+at least half as much like it as the best result (`NEAR_BEST`): next to a
+claim that says what was asked, one at the floor is noise. A text is cut at
+128 tokens, which is longer than a claim.
+
+**Preparing.** After the download, and whenever what is known changes
+(`knowledge-changed`), a background thread gives every claim that has no
+vector one (`meaning::kick`), sixteen at a time, saving after each batch: a
+pass that is stopped, or an app that is quit, loses at most a batch. A vector
+is filed under a hash of the model's id and the claim's text, so a claim that
+is read again unchanged is not prepared again, and the same sentence in two
+documents is prepared once. A claim that has no vector yet is simply not found
+by meaning.
+
+**What is kept, and for how long.** Every vector carries the day it was last
+wanted. A pass that ran to its end moves that day forward for every claim
+that exists, and deletes the vectors of texts no claim has had for 30 days
+(`KEEP_DAYS`): a document that is read again and comes back with the same
+sentences costs nothing, and a claim that is gone for good does not stay for
+ever. **Forget is at once**: `knowledge_forget_source` and
+`knowledge_forget_folder` delete the vectors of every claim text that no
+other document still has, in the same call. A store that cannot be opened is
+deleted and built again only when SQLite says the file is not a database or
+is corrupt; for any other failure (a full disk, a lock) it is left alone and
+the search fails with the reason, which the screen logs while the results
+found by words stand.
+
+**One at a time.** Removing the model, a download and a preparation exclude
+each other: while a removal runs nothing loads the model or writes a vector,
+and a download or a preparation asked for in that moment is refused with a
+plain message. A preparation that has nothing to prepare does not load the
+model at all.
+
+**What it costs**, measured on 2026-12-20 with the pinned files in this app's
+engine, on four x86 cores. A Mac will differ, and none has been measured yet:
+
+- about one second to load the model and about 20 ms a claim, so a library of
+  10,000 claims is prepared in a few minutes, once;
+- close to 1.4 GB of memory while the model loads and about 0.9 GB while it
+  is loaded. It is loaded for the first search or preparation and let go five
+  minutes after the last one (`IDLE_UNLOAD`).
+
+**How good it is**, on a small set made for the purpose (24 claims in English
+and Swedish on twelve subjects, 34 questions):
+
+- A sentence asked another way finds its claim, across the two languages:
+  "Does caffeine keep you awake?" and "Håller kaffe en vaken på kvällen?" both
+  score 0.70 to 0.79 against "Coffee late in the day delays sleep." and its
+  Swedish counterpart, with which they share no word.
+- A question about nothing in the library finds nothing: the best unrelated
+  claim scored under 0.30 for most questions, and between 0.35 and 0.40 for
+  four of the 34.
+- **A single word or a term of art is often missed.** "ränta" scored 0.19
+  against "Riksbanken lämnade styrräntan oförändrad", and "bolån" 0.03
+  against a claim about mortgage amortisation. For nine of the 29 questions
+  that had an answer in the set, the answer scored under the floor. That is
+  what the search by words, which runs first, is for: the two find different
+  things.
+
+Two alternatives were run and left: the 8-bit variant of the same model (a
+quarter of the download and the same matches, but 35 times slower in this
+engine; it also loads only with its shape notes removed, which the loader
+does for any file), and `intfloat/multilingual-e5-small` (no better at
+ranking on the set, and every question scores 0.7 to 0.85 against every
+claim, which leaves no way to say "nothing matches").
+
+**Locked projects.** Preparing a claim runs a model on this Mac and sends
+nothing anywhere, so claims from a project locked to an AI connection are
+prepared like any other, and the screen finds them. With an `audience`,
+`knowledge_search_meaning` withholds them as `knowledge_search` does (the
+two share the code that turns rows into results), and withholds them
+**before** the results are chosen: the best 500 claims over the floor are
+looked up, the locked ones dropped, and "half as alike as the best" and the
+limit are applied to what is left. A locked claim therefore neither appears
+nor decides which other claims do. Claim text is never written to the log.
+
+## The map
+
+The second view on the screen: how the topics hang together, for eyes rather
+than for search.
+
+- **What is drawn.** Every topic is a dot on a ring; the topics of one kind
+  (people, places, ideas…) sit together in a sector. A curve through the
+  middle joins two topics that were **found in the same document** — the same
+  relation a topic page lists as related topics. Nothing is inferred and no
+  model is asked: `knowledge_topic_map` reads the stored topic–source rows.
+  A dot grows with the number of documents the topic is in (by area, not
+  radius); a curve gets heavier the more documents two topics share.
+- **It does not move.** The layout is a pure function of the data
+  (`layoutTopicMap`): the same knowledge is the same picture, and picking a
+  topic rearranges nothing. That is why it is a ring and not a
+  force-directed graph.
+- **Picking.** Hovering, focusing or clicking a dot draws its links strong
+  and dims everything it shares no document with. A picked topic gets a card
+  below the ring: its kind and counts, the topics it shares documents with
+  (most shared first, each a button that picks that one) and "Open topic".
+  From a topic opened this way, Back reads "Back to the map".
+- **Keyboard.** One dot is in the tab order; the arrow keys walk the ring,
+  Enter (or Space) picks, Enter again opens the topic, Escape lets go of the
+  picked topic before it leaves the map. The finder above the ring lights
+  the topics whose name contains what is typed, and Enter picks the first.
+- **It says what it leaves out.** The app asks for the 150 most used topics
+  and the 1,500 strongest links among them (`MAP_TOPIC_LIMIT`,
+  `MAP_LINK_LIMIT`; the backend gives at most 400 and 4,000, whatever is
+  asked for). The
+  caption says when topics or links were left out and how many, and how many
+  drawn topics share a document with no other. With more than 64 topics only
+  the 32 most used are named until one is picked or searched for; a name is
+  cut to 24 characters on the ring. With fewer than two topics there is
+  nothing to draw, and it says so.
+- **For the user's eyes.** Like the topic list, it is not filtered by a
+  project's lock and nothing from it is sent anywhere.
+
+## On the iPhone
+
+The phone app can **read** what the Mac has noted. It never reads a document
+for Knowledge, calls no model and writes nothing.
+
+- **Where it is.** Home's `…` menu gets a "Knowledge" row when the library
+  holds at least one record file (one directory listing, each time Home comes
+  up). The Labs flag is the Mac's; a phone whose library was never read on a
+  Mac shows no row. It is offered on Home only, like the other screens pushed
+  from Home.
+- **Where it reads from.** The record files themselves —
+  `.notesage/knowledge/sources/` and `aliases/` in the library, which iCloud
+  carries. There is no database on the phone; `buildKnowledge`
+  (`phone-knowledge.ts`, pure) builds the topics in memory by the backend's
+  rules: a topic is its name ignoring case and spacing, merges and chosen
+  spellings are followed (rings of merges included), and each record is held
+  to a digest's limits before anything is taken from it. A file is read once
+  and remembered while its modification time stays the same.
+- **The list.** Topics, most used first, each with its kind and how many
+  documents and claims; the search field narrows it by name. A line above
+  says how many documents this comes from, how many record files are still
+  downloading from iCloud (the download is asked for) and how many could not
+  be used on this phone — unreadable, not a record, or written by a newer
+  version of the app.
+- **A topic.** Its claims, each with its quote, the page for a PDF, and the
+  document it came from; the documents; names merged into it; and up to 20
+  topics found in the same documents. A document opens in the phone's
+  reader — **from its beginning**: the reader cannot be sent to a passage, so
+  the passage is what the page shows. Back goes document → topic → list →
+  Home; going from one topic to a related one replaces the page, so Back
+  returns to the list.
+- **What a record's path is trusted for.** Only a relative path with no `..`
+  is followed, joined onto the library. Anything else is shown as "Not in
+  this library" and cannot be opened.
+
+Not on the phone: Review, the map, merging and renaming, stored disagreement
+checks (`checks/` is not read), searching claims, any switch or limit, and
+whether a document has changed or moved since it was read. A project's lock
+is about what reaches an AI connection; the phone sends nothing to one, and
+shows everything, like the Mac's screen.
+
 ## Following a link
 
 - A source with a web address shows the site's name; clicking it opens the
@@ -404,10 +704,13 @@ API is a parameter):
 
 1. With `topic`: that topic's claims first, in page order.
 2. Claims matching **all** the words of the query.
-3. If there is room left, claims matching **any** of the words.
-4. No claim twice (same source, same place, same text), never more than
+3. If there is room left and the user has downloaded the model for it,
+   claims that say something similar in other words (see "Search by
+   meaning"). A model that will not load costs this step and nothing else.
+4. If there is room left, claims matching **any** of the words.
+5. No claim twice (same source, same place, same text), never more than
    `limit`.
-5. Up to five topics whose name matches the query, so the model can ask again
+6. Up to five topics whose name matches the query, so the model can ask again
    with `topic` set.
 
 The answer is plain reference text. It says once, at the top, that these are
@@ -452,7 +755,7 @@ then. Filtering by the connection of the turn would let a chat on the local
 model collect a locked project's claims and carry them to a cloud provider on
 the next message.
 
-The topic names suggested in step 5 are checked the same way — a topic is only
+The topic names suggested in step 6 are checked the same way — a topic is only
 named when at least one of its claims may be shown, and the count beside it is
 the count of those. The answer never says how many claims were withheld.
 
@@ -475,7 +778,8 @@ node search.mjs "<query>" [--topic "<name>"] [--limit <n>]
 ```
 
 - Full-text search first; a plain `LIKE` search when the full-text table
-  cannot be used.
+  cannot be used. By words only: the script does not run the model for
+  search by meaning.
 - It never writes. (SQLite may create `-wal`/`-shm` files beside a database
   in WAL mode; the database itself is not changed.)
 - No database, or one the feature has never filled: one line saying so, exit
@@ -586,6 +890,10 @@ user has switched them on and confirmed a dialog that names the connection.
 Meeting transcripts hold what other people said; that switch is separate from
 the library one for that reason.
 
+A scanned PDF's pages are recognised on the Mac, by the system's own text
+recogniser; no picture of a page is sent anywhere. The recognised text is then
+sent to the connection like any other document's text.
+
 A contradiction check sends one topic's claims (the statements, not the
 quotes, titles or paths) to the same connection, once, when the user asks.
 
@@ -597,29 +905,50 @@ documents. Only what a search returns is sent, never the whole knowledge, and
 nothing that was read in a project locked to an AI connection (see "Asking it
 from a chat"). Without the user's yes, nothing from Knowledge reaches a chat.
 
+The map sends nothing and asks no model. The phone only reads the record
+files iCloud has already brought to it.
+
+Search by meaning sends nothing: the model runs on this Mac. Downloading it
+is a request to Hugging Face for two files, made when the user presses
+Download and not before; it carries no document, claim or question. When the
+user is signed in to Hugging Face in the app, the request is made with their
+account, as for the local AI models.
+
 The link graph is not involved: `link-graph-ai-isolation.test.ts` (ADR 0002)
 still holds. A claim still never widens what a chat can see by itself — a chat
 sees a claim only when it asks, and the user has allowed the asking.
 
 ## Not in this slice
 
-- Search by meaning. Asking from a chat matches words (FTS5), not
-  embeddings: "interest rates" does not find a claim that only says "the
-  policy rate".
+- Search by meaning beyond what it is: one model, chosen for the user; a
+  single word or a term of art is often not matched (see "Search by
+  meaning"); claims are compared, not the documents; the agent script and
+  the phone search by words or not at all; and nothing has been measured on
+  a Mac yet, neither the speed nor the memory.
 - Giving a chat what was read in a locked project. Neither `search_knowledge`
   nor the agent script does, not even for a chat that is itself in that
   project on the connection it is locked to — where the project's own files
   are already within its reach.
-- Scanned PDFs (no text layer): set aside. Nothing does OCR.
+- Scans beyond their limits: pages after the 40th are not read, a scan gets
+  240 seconds, and it needs macOS. Picture pages inside a PDF that also has
+  400 characters or more of real text are not recognised. Images that are
+  not PDFs (a photo of a page) are not read.
+- Marking the passage in a scan. The viewer opens at the page; a scan has no
+  text to mark. Claims in records written before pages were noted have no
+  page until their document is read again.
+- The page number outside the app: the topic export, the chat tool's answer
+  and the agent script do not print it.
 - Word documents, EPUBs and other formats.
-- Excluding one folder from the library reading. The backend takes a list
-  (`CandidateOptions.exclude`); nothing in the app fills it yet. A project
-  that must not be read can be locked to a connection.
+- Excluding a single document, or by a pattern: folders only, at most 50,
+  chosen per Mac. The list does not travel with the library.
 - Reading a document again by itself after it was edited. Review lists it
   under "Changed since it was read"; "Forget" there makes it a candidate.
 - Finding disagreements **between** topics, or without being asked.
-- Reading on the phone.
-- A picture of how topics connect.
+- On the phone, anything but reading: no Review, no map, no merge or rename,
+  no disagreements, no search of claims, and a document opens from its
+  beginning, not at the passage.
+- On the map: links other than "found in the same document", topics past the
+  150 most used, and claims — it shows topics only.
 - A document that was given up on for the session still counts in "N waiting"
   on the screen; the screen says how many were given up on, not which.
 
@@ -628,16 +957,33 @@ sees a claim only when it asks, and the user has allowed the asking.
 - `src/lib/knowledge/__tests__/` — prompt and parser, the queue (PDFs
   included), the single call (direct and ACP), quote location,
   `contradictions.test.ts`, `topic-export.test.ts`, `quote-link.test.ts`,
-  `pdf-text.test.ts` and `pdf-text.real.test.ts` (real PDFs through pdf.js).
+  `pdf-text.test.ts` and `pdf-text.real.test.ts` (real PDFs through pdf.js;
+  the page marks), `pdf-ocr.test.ts` (pages drawn and recognised with
+  stand-ins: the join, the 40-page limit, the timeout, clean-up),
+  `topic-map-layout.test.ts` (the ring is deterministic; sectors, links,
+  what is named) and `phone-knowledge.test.ts` (records and merges into
+  topics by the backend's rules; records that are not trusted).
 - `src/stores/__tests__/knowledge-store.test.ts` (merge, rename, check,
   review, and that a check sends the claims the backend releases for the
   connection, or nothing), `knowledge-digest-store.test.ts` (scope, the
   connection passed to the walk and again with every document and with the
   topic names, a document locked in the meantime, giving up),
-  `knowledge-review-store.test.ts`.
+  `knowledge-review-store.test.ts`, and `phone-knowledge-store.test.ts`
+  (reading the record files over the phone's bridge: remembered by
+  modification time, waiting for iCloud, another library). The digest store's
+  tests also cover excluded folders (what is refused, what is passed to the
+  walk) and scans (the switch, asking the system once, offering set-aside
+  scans again).
 - `src/components/knowledge/__tests__/KnowledgeActions.test.tsx` — the menu,
-  both dialogs, merged names, disagreements, export, the review list and the
-  scope switches with their confirmation.
+  both dialogs, merged names, disagreements, export, the review list, the
+  scope switches with their confirmation, the scanned-PDF switch (absent
+  where text cannot be recognised), leaving a folder out and forgetting what
+  was read in it, and a PDF claim's page.
+- `src/components/knowledge/__tests__/TopicMapView.test.tsx` — the map: what
+  is drawn and left out, picking, the keyboard, the finder.
+- `src/components/mobile/__tests__/Knowledge.test.tsx` and
+  `nav-stack.test.ts` — the phone's two screens, where they are offered, the
+  way back, and that nothing under the library is written.
 - `src/components/knowledge/__tests__/KnowledgeView.test.tsx`,
   `sidebar/quiet/__tests__/KnowledgeSection.test.tsx`,
   `inbox/__tests__/InboxRow.knowledge.test.tsx`,
@@ -661,7 +1007,39 @@ sees a claim only when it asks, and the user has allowed the asking.
   written at once, an edit made during the write is not lost, a failed write
   is said out loud.
 - `e2e/tests/knowledge/knowledge.spec.ts` — the whole flow in a browser,
-  including that the quoted passage is on screen and marked.
+  including that the quoted passage is on screen and marked, and the map.
+- `e2e/tests/knowledge/knowledge-pdf.spec.ts` — real PDFs through the real
+  pdf.js in a browser: a PDF with text opens with the passage marked and its
+  claims say their page; a scan is drawn page by page, handed over as real
+  JPEGs and opens at the claim's page; without text recognition a scan is set
+  aside and there is no switch. Text recognition itself is a stand-in here.
+  The two fixtures are written by `e2e/fixtures/make-scan-fixture.mjs`.
+- `src/hooks/__tests__/useEditorTabSwitch.test.ts` (a viewer's document
+  keeps its pending passage), `src/lib/__tests__/pdfjs-worker.test.ts`,
+  `editor/viewers/__tests__/PdfViewer.quote.test.tsx` (the page a quote
+  falls back to).
+- Search by meaning: `src/lib/knowledge/__tests__/find-statements.test.ts`
+  (words first, the six slots, no claim twice), `ask.test.ts` (the step
+  between all words and any word; a model that fails costs only that step),
+  `src/stores/__tests__/knowledge-meaning-store.test.ts`,
+  `src/components/knowledge/__tests__/MeaningSearch.test.tsx` and
+  `FoundStatements.test.tsx`, and in `e2e/tests/knowledge/knowledge.spec.ts`
+  the offer, the download and a claim found by a word it does not contain
+  (against a stand-in backend). Rust, in `src-tauri/src/knowledge/meaning/`:
+  the vector store, the engine on a network built in the test (pooling,
+  padding, prefixes, a file with contradicting shape notes, a file that is
+  not a model), preparing (once per text, batches, a stop, a failing claim,
+  one preparation at a time), ranking, loading once and unloading when
+  idle, removing, and that the catalogue names a pinned Hugging Face file
+  with a size and a hash; also what is kept for how long, that Forget takes
+  the vectors with it, and that nothing loads the model while it is being
+  removed. **The real model is one test that is not part of a normal run**
+  (`the_real_model_tells_meaning_apart`, `#[ignore]`): the model is a
+  479 MB download, so the test is run on request, with
+  `NOTESAGE_MEANING_MODEL_DIR` pointing at the two files
+  (`cargo test the_real_model -- --ignored`), and fails if they are not the
+  catalogue's files. It was run against the downloaded files on 2026-12-20
+  and passed. CI does not run it.
 - Rust: unit tests in `src-tauri/src/knowledge/` — among them that a project
   locked to another connection is never offered for reading (however deep,
   through a link, or locked from above the library), that a document locked
@@ -669,4 +1047,13 @@ sees a claim only when it asks, and the user has allowed the asking.
   to another connection (claims, topic names, related topics, merged names,
   a stored check), that a document whose project folder is gone is withheld,
   that an export is not read back in, merges and their undo, rings of
-  merges, checks surviving a re-read, and the duplicate rules.
+  merges, checks surviving a re-read, and the duplicate rules; that a claim
+  from a PDF says its page and nothing else has one, that only a PDF can be
+  marked as recognised, the map's topics and links, and counting and
+  forgetting a folder. `src-tauri/src/knowledge/text.rs` tests the page
+  marks.
+- `src-tauri/src/commands/ocr.rs` — joining lines and the size limit
+  everywhere; **on macOS only**, the real Vision framework reading
+  `src-tauri/tests/fixtures/ocr-sample.png` back as its three sentences. That
+  test does not exist on Linux, so it runs in CI's macOS job and on a
+  developer's Mac, nowhere else.

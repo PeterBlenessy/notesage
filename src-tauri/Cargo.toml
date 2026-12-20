@@ -205,6 +205,15 @@ symphonia = { version = "0.6", default-features = false, features = [
 # with the `time` that Tauri's plist needs. The voice model gives identical
 # embeddings on 0.21.10 and 0.22.6 (compared on the real model file).
 tract-onnx = "0.22.2"
+# Knowledge, search by meaning: turns a sentence into the token ids its
+# embedding model takes (the model itself runs on `tract`, above). Pure Rust
+# with these features: `fancy-regex` instead of the default `onig` (a C
+# library) and no C++ suffix-array code, so there is nothing native to build
+# or sign. Desktop only: the phone runs no model.
+#
+# 0.23, not 1.0: 1.0.0 was five days old when this was added (2026-12-20)
+# and is a restructuring into new sub-crates at 0.1.0.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
@@ -218,7 +227,12 @@ objc2-app-kit = { version = "0.3", features = ["NSColor", "NSColorSpace"] }
 objc2-avf-audio = { version = "0.3", features = ["AVAudioFile", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
 # NSFileManager: `icloud_ensure_downloaded` (startDownloadingUbiquitousItem) for
 # evicted recording bundles.
-objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSError", "NSFileManager"] }
+# NSData / NSArray / NSDictionary: handing an image and a request list to Vision
+# (`commands/ocr.rs`).
+objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSError", "NSFileManager", "NSData", "NSArray", "NSDictionary"] }
+# Text recognition for scanned PDFs (`commands/ocr.rs`). On-device; the
+# recogniser ships with macOS, so nothing is downloaded.
+objc2-vision = { version = "0.3", features = ["VNRequest", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNTypes"] }
 
 [features]
 default = []

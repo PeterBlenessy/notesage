@@ -104,6 +104,21 @@ pub(crate) struct Extracted {
     pub text: String,
     /// True when the source had more text than [`MAX_SOURCE_TEXT_CHARS`].
     pub truncated: bool,
+    /// For a source that has pages (a PDF): the character offsets in `text`
+    /// at which page 2, page 3, … begin, in order. `None` for every other
+    /// kind. See [`page_of`].
+    pub page_starts: Option<Vec<u32>>,
+}
+
+/// Marks the end of a page in the text supplied for a PDF: a form feed, as
+/// text extracted from paged documents has always had it. It is not part of
+/// the text — [`tidy_supplied`] takes it out and notes where it was.
+pub(crate) const PAGE_BREAK: char = '\u{c}';
+
+/// The 1-based page that the character at `offset` is on, given where the
+/// later pages begin ([`Extracted::page_starts`]).
+pub(crate) fn page_of(page_starts: &[u32], offset: u64) -> u32 {
+    1 + page_starts.iter().filter(|start| u64::from(**start) <= offset).count() as u32
 }
 
 /// Lowercase hex SHA-256 of a file's bytes: a source's id.
@@ -250,8 +265,16 @@ pub(crate) fn describe(path: &str, kind: SourceKind, content: &str) -> (String, 
 pub(crate) fn extract(path: &str, kind: SourceKind, content: &str, supplied: Option<&str>) -> Extracted {
     let (title, url) = describe(path, kind, content);
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut page_starts = None;
     let (text, truncated) = match kind {
-        SourceKind::Pdf => cap_chars(&tidy_supplied(supplied.unwrap_or_default()), MAX_SOURCE_TEXT_CHARS),
+        SourceKind::Pdf => {
+            let (tidy, starts) = tidy_supplied(supplied.unwrap_or_default());
+            let (text, truncated) = cap_chars(&tidy, MAX_SOURCE_TEXT_CHARS);
+            // A page that begins after the cut has nothing of it in `text`.
+            let kept = text.chars().count() as u32;
+            page_starts = Some(starts.into_iter().filter(|start| *start < kept).collect());
+            (text, truncated)
+        }
         SourceKind::Html => {
             // One pass at the index's (larger) cap, then cut to this module's
             // cap the way `visible_text` itself would have: it is the only
@@ -262,18 +285,29 @@ pub(crate) fn extract(path: &str, kind: SourceKind, content: &str, supplied: Opt
         SourceKind::Markdown => cap_chars(strip_frontmatter(content), MAX_SOURCE_TEXT_CHARS),
         SourceKind::Text => cap_chars(content, MAX_SOURCE_TEXT_CHARS),
     };
-    Extracted { title, url, kind, text, truncated }
+    Extracted { title, url, kind, text, truncated, page_starts }
 }
 
 /// Supplied text with `\r\n` and `\r` as `\n`, NUL and other control
 /// characters (but not tab or newline) removed, and no more than one blank
 /// line in a row. The same function runs when the text is shown to the model
 /// and when quotes are verified, so both see the same characters.
-fn tidy_supplied(text: &str) -> String {
+///
+/// Page breaks ([`PAGE_BREAK`]) are taken out like any control character;
+/// the second value is where each one was, as a character offset in the
+/// tidied text — where the page after it begins.
+fn tidy_supplied(text: &str) -> (String, Vec<u32>) {
     let mut tidy = String::with_capacity(text.len());
+    let mut page_starts: Vec<u32> = Vec::new();
+    // Characters in `tidy` so far.
+    let mut count: u32 = 0;
     let mut newlines = 0;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == PAGE_BREAK {
+            page_starts.push(count);
+            continue;
+        }
         let c = match c {
             '\r' => {
                 if chars.peek() == Some(&'\n') {
@@ -285,18 +319,31 @@ fn tidy_supplied(text: &str) -> String {
         };
         if c == '\n' {
             newlines += 1;
-            if newlines <= 2 {
+            // Nothing before the first character that is not whitespace: the
+            // text is trimmed, and offsets are counted in the trimmed text.
+            if newlines <= 2 && count > 0 {
                 tidy.push('\n');
+                count += 1;
             }
             continue;
         }
         if c.is_control() && c != '\t' {
             continue;
         }
+        if count == 0 && c.is_whitespace() {
+            continue;
+        }
         newlines = 0;
         tidy.push(c);
+        count += 1;
     }
-    tidy.trim().to_string()
+    let trimmed = tidy.trim_end().len();
+    tidy.truncate(trimmed);
+    let kept = tidy.chars().count() as u32;
+    for start in &mut page_starts {
+        *start = (*start).min(kept);
+    }
+    (tidy, page_starts)
 }
 
 /// Cut a single-space-separated text (what `html_text::visible_text`
@@ -357,6 +404,37 @@ pub(crate) fn cap_chars(text: &str, max: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_text_is_tidied_and_its_page_breaks_become_offsets() {
+        // As before pages were marked: line ends, control characters, blank
+        // lines and the ends are tidied.
+        assert_eq!(tidy_supplied(" \r\n\n\nOne\r\n\r\n\r\n\r\nTwo\u{0}\u{7} \tend \n\n"), ("One\n\nTwo \tend".to_string(), vec![]));
+        assert_eq!(tidy_supplied("\u{c}\u{c}"), (String::new(), vec![0, 0]));
+
+        // A page break is where the next page begins, counted in characters
+        // of the tidied text (not bytes: "å" is one).
+        let (text, starts) = tidy_supplied("  Påge one.\u{c}\n\nPage two.\u{c}\u{c}\n\nPage four.\u{c}");
+        assert_eq!(text, "Påge one.\n\nPage two.\n\nPage four.");
+        assert_eq!(starts, vec![9, 20, 20, 32]);
+        let at = |needle: &str| text.chars().count() as u64 - text[text.find(needle).unwrap()..].chars().count() as u64;
+        assert_eq!(page_of(&starts, at("Påge one")), 1);
+        assert_eq!(page_of(&starts, at("one.")), 1);
+        assert_eq!(page_of(&starts, at("Page two")), 2);
+        assert_eq!(page_of(&starts, at("Page four")), 4);
+        // No marks at all: everything is on page 1.
+        assert_eq!(page_of(&[], 1234), 1);
+    }
+
+    #[test]
+    fn pages_that_begin_after_the_text_was_cut_are_not_listed() {
+        let long = format!("{}\u{c}\n\nsecond page\u{c}\n\n{}\u{c}\n\nlast", "a".repeat(10), "word ".repeat(MAX_SOURCE_TEXT_CHARS / 5 + 10));
+        let got = extract("/x/doc.pdf", SourceKind::Pdf, "", Some(&long));
+        assert!(got.truncated);
+        assert_eq!(got.page_starts, Some(vec![10, 23]));
+        // Other kinds have no pages, whatever their text holds.
+        assert_eq!(extract("/x/doc.txt", SourceKind::Text, "one\u{c}two", None).page_starts, None);
+    }
 
     #[test]
     fn the_id_is_the_hash_the_index_stores() {

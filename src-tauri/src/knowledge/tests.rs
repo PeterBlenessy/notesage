@@ -1057,6 +1057,92 @@ fn forgetting_a_source_deletes_its_record_its_rows_and_orphaned_topics() {
     assert!(ctx.forget_source("").is_err());
 }
 
+#[test]
+fn a_folder_can_be_counted_and_forgotten_as_a_whole() {
+    let env = Env::new();
+    let diary = env.write("Diary/monday.md", "On Monday the diary says something private about the week.\n");
+    let deep = env.write("Diary/2026/june.md", "In June the diary says something else that is private.\n");
+    let beside = env.write("Diary-notes/plan.md", "A plan kept in a folder beside the diary, not in it.\n");
+    let moved = env.write("Inbox/moved.md", "A capture that is filed into the diary after it was read.\n");
+    env.digest(&diary, &[("Diary", "concept")], &[("Private.", "says something private about the week", &["Diary"])]);
+    env.digest(&deep, &[("Diary", "concept")], &[("Also private.", "says something else that is private", &["Diary"])]);
+    let kept = env.digest(&beside, &[("Plans", "concept")], &[("A plan.", "kept in a folder beside the diary", &["Plans"])]);
+    env.digest(&moved, &[("Filing", "concept")], &[("Filed.", "filed into the diary after it was read", &["Filing"])]);
+    // Filed into the folder since: where a document is now decides.
+    let filed = env.abs("Diary/moved.md");
+    std::fs::rename(&moved, &filed).unwrap();
+    env.index(&filed);
+    let ctx = env.ctx();
+
+    assert_eq!(ctx.folder_sources(&env.abs("Diary")).unwrap(), 3);
+    assert_eq!(ctx.folder_sources(&format!("{}/", env.abs("Diary"))).unwrap(), 3);
+    assert_eq!(ctx.folder_sources(&env.abs("Diary/2026")).unwrap(), 1);
+    assert_eq!(ctx.folder_sources(&env.abs("Nowhere")).unwrap(), 0);
+    // Not a folder to forget: the whole disk, or a path that is not absolute.
+    assert!(ctx.folder_sources("/").is_err());
+    assert!(ctx.folder_sources("Diary").is_err());
+    assert!(ctx.forget_folder("").is_err());
+
+    assert_eq!(ctx.forget_folder(&env.abs("Diary")).unwrap(), (3, None));
+
+    assert_eq!(env.record_files(), vec![format!("{}.json", kept.id)]);
+    assert_eq!(ctx.overview().unwrap(), KnowledgeOverview { sources: 1, topics: 1, claims: 1 });
+    assert_eq!(ctx.topic_names(10, None).unwrap(), vec!["Plans"]);
+    assert_eq!(ctx.forget_folder(&env.abs("Diary")).unwrap(), (0, None));
+
+    // Left out of the reading, the forgotten documents are not offered again.
+    let folders = [ScopeFolder { path: env.abs(""), library: true, ..ScopeFolder::default() }];
+    let options = CandidateOptions { exclude: vec![env.abs("Diary")], ..CandidateOptions::default() };
+    assert!(ctx.candidates(&folders, &options, 10).unwrap().is_empty());
+    assert_eq!(ctx.candidates(&folders, &CandidateOptions::default(), 10).unwrap().len(), 3);
+}
+
+#[test]
+fn the_map_is_the_most_used_topics_and_the_documents_they_share() {
+    let env = Env::new();
+    let a = env.write("Inbox/a.md", "Riksbanken höll räntan stilla i Sverige under hösten.\n");
+    let b = env.write("Inbox/b.md", "Riksbanken och Fed gick skilda vägar under året som gick.\n");
+    let c = env.write("Inbox/c.md", "Riksbanken och Fed sänkte båda räntan under våren i år.\n");
+    let d = env.write("Inbox/d.md", "En dikt om havet som inte nämner någon bank alls.\n");
+    env.digest(&a, &[("Riksbanken", "organization"), ("Sverige", "place")], &[("Held.", "höll räntan stilla i Sverige", &["Riksbanken", "Sverige"])]);
+    env.digest(&b, &[("RIKSBANKEN", "organization"), ("Fed", "organization")], &[("Diverged.", "gick skilda vägar under året", &["riksbanken", "Fed"])]);
+    env.digest(&c, &[("Riksbanken", "organization"), ("Fed", "organization")], &[("Cut.", "sänkte båda räntan under våren", &["Riksbanken", "Fed"])]);
+    env.digest(&d, &[("Havet", "place")], &[("A poem.", "En dikt om havet", &["Havet"])]);
+    let ctx = env.ctx();
+
+    let map = ctx.topic_map(100, 100).unwrap();
+    let names: Vec<&str> = map.topics.iter().map(|topic| topic.name.as_str()).collect();
+    assert_eq!(names, vec!["Riksbanken", "Fed", "Havet", "Sverige"]);
+    assert_eq!((map.total_topics, map.total_links), (4, 2));
+    let links: Vec<(&str, &str, u32)> = map.links.iter().map(|l| (l.a.as_str(), l.b.as_str(), l.shared)).collect();
+    // Most shared first; a topic nothing shares a document with has no link.
+    assert_eq!(links, vec![("Riksbanken", "Fed", 2), ("Riksbanken", "Sverige", 1)]);
+
+    // Fewer topics than there are: only links among the ones listed, and the
+    // totals say what was left out.
+    let small = ctx.topic_map(2, 100).unwrap();
+    assert_eq!(small.topics.len(), 2);
+    assert_eq!((small.total_topics, small.total_links), (4, 1));
+    assert_eq!(small.links.len(), 1);
+    let fewer = ctx.topic_map(100, 1).unwrap();
+    assert_eq!((fewer.links.len(), fewer.total_links), (1, 2));
+    assert_eq!(fewer.links[0].shared, 2);
+    // Never nothing, never more than the cap.
+    assert_eq!(ctx.topic_map(0, 0).unwrap().topics.len(), 1);
+
+    // A merge is one topic on the map too.
+    ctx.merge_topics("Fed", "Riksbanken").unwrap();
+    let merged = ctx.topic_map(100, 100).unwrap();
+    assert_eq!(merged.topics.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["Riksbanken", "Havet", "Sverige"]);
+    assert_eq!(merged.links.len(), 1);
+
+    // camelCase on the wire.
+    let json = serde_json::to_value(&map).unwrap();
+    assert_eq!(json["totalTopics"], 4);
+    assert_eq!(json["links"][0]["shared"], 2);
+    assert!(json["topics"][0]["sourceCount"].is_number());
+}
+
 // ---- Queries ----
 
 #[test]
@@ -1150,6 +1236,136 @@ fn search_returns_hits_with_their_topics_and_resolved_sources() {
     assert!(ctx.search("", 10, false, None).unwrap().is_empty());
     assert!(ctx.search("   ", 10, false, None).unwrap().is_empty());
     assert!(ctx.search("zebra", 10, false, None).unwrap().is_empty());
+}
+
+// ---- Search by meaning (the plumbing; the model is stood in for) ----
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn search_by_meaning_returns_claims_as_the_search_by_words_does() {
+    use super::meaning::tests::Fixture;
+    let env = Env::new();
+    let tea = env.write("Inbox/tea.md", "Green tea is best served warm, the guide says.\nIt keeps for a year.\n");
+    let money = env.write("Inbox/money.md", "The quarterly revenue forecast was raised in May.\n");
+    env.digest(
+        &tea,
+        &[("Tea", "concept")],
+        &[
+            ("Green tea should be served warm.", "green tea is best served warm", &["Tea"]),
+            ("Tea keeps for a year.", "it keeps for a year", &["Tea"]),
+        ],
+    );
+    env.digest(&money, &[("Revenue", "concept")], &[("The revenue forecast was raised.", "the quarterly revenue forecast was raised", &["Revenue"])]);
+    let ctx = env.ctx();
+    let meaning = Fixture::installed();
+
+    // Nothing has a vector yet: nothing is found, and that is not an error.
+    assert!(ctx.search_meaning(&meaning.state, "warm green tea", 10, None).unwrap().is_empty());
+
+    assert_eq!(ctx.claim_texts().unwrap().len(), 3);
+    assert_eq!(meaning.prepare(&ctx.claim_texts().unwrap()).prepared, 3);
+
+    let hits = ctx.search_meaning(&meaning.state, "serve green tea warm", 10, None).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].text, "Green tea should be served warm.");
+    assert_eq!(hits[0].quote, "Green tea is best served warm");
+    assert_eq!(hits[0].start, 0);
+    assert_eq!(hits[0].page, None);
+    assert_eq!(hits[0].topics, vec!["Tea"]);
+    assert_eq!(hits[0].source.path.as_deref(), Some(tea.as_str()));
+
+    assert_eq!(ctx.search_meaning(&meaning.state, "tea", 1, None).unwrap().len(), 1);
+    assert!(ctx.search_meaning(&meaning.state, "", 10, None).unwrap().is_empty());
+    assert!(ctx.search_meaning(&meaning.state, "zebra crossing", 10, None).unwrap().is_empty());
+
+    // The source is read again: its claims are new rows, and still found.
+    env.digest(&tea, &[("Tea", "concept")], &[("Green tea should be served warm.", "green tea is best served warm", &["Tea"])]);
+    assert_eq!(ctx.search_meaning(&meaning.state, "serve green tea warm", 10, None).unwrap().len(), 1);
+
+    // Without the model: nothing, and the model is not asked.
+    let none = Fixture::with(super::meaning::tests::no_model());
+    assert!(ctx.search_meaning(&none.state, "serve green tea warm", 10, None).unwrap().is_empty());
+    assert_eq!(none.embedder.runs(), 0);
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn search_by_meaning_keeps_a_locked_project_from_another_connection() {
+    use super::meaning::tests::Fixture;
+    let env = Env::new();
+    let open = env.write("Notes/open.md", "The harbour opens to traffic in March, the council said.\n");
+    let locked = env.write("Projects/secret/plan.md", "The harbour budget is nine million, the plan says.\n");
+    env.digest(&open, &[("Harbour", "place")], &[("The harbour opens in March.", "the harbour opens to traffic in March", &["Harbour"])]);
+    env.digest(&locked, &[("Harbour", "place")], &[("The harbour budget is nine million.", "the harbour budget is nine million", &["Harbour"])]);
+    env.write("Projects/secret/.notesage/project.json", LOCKED_TO_LOCAL);
+    let ctx = env.ctx();
+    let meaning = Fixture::installed();
+    // What a locked project says is prepared like the rest: that happens on
+    // this Mac. It is who is given the result that the lock is about.
+    assert_eq!(meaning.prepare(&ctx.claim_texts().unwrap()).prepared, 2);
+
+    let texts = |audience: Option<&Audience>| -> Vec<String> {
+        let mut texts: Vec<String> = ctx
+            .search_meaning(&meaning.state, "the harbour", 10, audience)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.text)
+            .collect();
+        texts.sort();
+        texts
+    };
+    assert_eq!(texts(None).len(), 2);
+    assert_eq!(texts(Some(&audience_of(Some("local")))).len(), 2);
+    assert_eq!(texts(Some(&audience_of(Some("cloud")))), vec!["The harbour opens in March."]);
+    assert_eq!(texts(Some(&audience_of(None))), vec!["The harbour opens in March."]);
+
+    // A question the locked claim answers word for word. On the screen that
+    // claim is the result, and the other is too far behind it to be one...
+    let asked = |audience: Option<&Audience>, limit: u32| -> Vec<String> {
+        ctx.search_meaning(&meaning.state, "the harbour budget is nine million", limit, audience)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.text)
+            .collect()
+    };
+    assert_eq!(asked(None, 10), vec!["The harbour budget is nine million."]);
+    assert_eq!(asked(Some(&audience_of(Some("local"))), 10), vec!["The harbour budget is nine million."]);
+    // ...but a claim that is withheld decides nothing about the ones that
+    // are not: not which are near enough to the best, and not how many fit.
+    assert_eq!(asked(Some(&audience_of(Some("cloud"))), 10), vec!["The harbour opens in March."]);
+    assert_eq!(asked(Some(&audience_of(Some("cloud"))), 1), vec!["The harbour opens in March."]);
+    assert_eq!(asked(Some(&audience_of(None)), 1), vec!["The harbour opens in March."]);
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn forgetting_a_document_deletes_what_search_by_meaning_kept_of_it() {
+    use super::meaning::{forgetting, tests::Fixture};
+    let env = Env::new();
+    let diary = env.write("Diary/monday.md", "I slept badly and the tea was cold, the diary says.
+");
+    let notes = env.write("Notes/tea.md", "Green tea is best served warm, the guide says.
+");
+    let saved = env.digest(&diary, &[("Sleep", "concept")], &[("The diarist slept badly.", "I slept badly", &["Sleep"])]);
+    env.digest(&notes, &[("Tea", "concept")], &[("Green tea should be served warm.", "green tea is best served warm", &["Tea"])]);
+    let ctx = env.ctx();
+    let meaning = Fixture::installed();
+    assert_eq!(meaning.prepare(&ctx.claim_texts().unwrap()).prepared, 2);
+    let diary_claim = vec!["The diarist slept badly.".to_string()];
+    assert_eq!(meaning.state.count_prepared(&diary_claim).unwrap(), (1, 1));
+
+    forgetting(&meaning.state, &ctx, || ctx.forget_source(&saved.id)).unwrap();
+    // Gone from the file, not only from this run's memory; the other stays.
+    assert_eq!(meaning.restarted().count_prepared(&diary_claim).unwrap(), (0, 1));
+    assert_eq!(meaning.restarted().count_prepared(&ctx.claim_texts().unwrap()).unwrap(), (1, 1));
+
+    // A whole folder, and what the action returns is passed on as it is.
+    let again = env.digest(&diary, &[("Sleep", "concept")], &[("The diarist slept badly.", "I slept badly", &["Sleep"])]);
+    assert_eq!(again.id, saved.id);
+    assert_eq!(meaning.prepare(&ctx.claim_texts().unwrap()).prepared, 2);
+    let forgotten = forgetting(&meaning.state, &ctx, || ctx.forget_folder(&env.abs("Diary")));
+    assert_eq!(forgotten.unwrap(), (1, None));
+    assert_eq!(meaning.restarted().count_prepared(&diary_claim).unwrap(), (0, 1));
 }
 
 // ---- Reconcile through the state ----
@@ -1785,6 +2001,112 @@ fn a_pdf_is_digested_from_the_text_the_app_window_read_from_it() {
     assert_eq!(candidates_in(&ctx, &env.abs("Inbox"), 10).unwrap().len(), 1);
     // The id it was offered under is no longer its content.
     assert_eq!(ctx.save_digest(&pdf, &given.id, input(), Some(read_in_window)).err().as_deref(), Some(ERR_CHANGED));
+}
+
+#[test]
+fn a_claim_from_a_pdf_says_which_page_its_quote_is_on() {
+    let env = Env::new();
+    let pdf = env.write("Inbox/Scan.pdf", "%PDF-1.7 pictures of pages");
+    let ctx = env.ctx();
+    let id = ctx.source_text(&pdf, None, None).unwrap().id;
+
+    // Four pages as the app window hands them over: a form feed where each
+    // page ends, page 3 with nothing on it (a blank side of a scan).
+    let read_in_window = "  Revenue grew by twelve percent in 2026.\u{c}\n\nThe board proposes a dividend of 4 kronor per share.\u{c}\u{c}\n\nThe auditors had no remarks on the annual accounts.";
+    let given = ctx.source_text(&pdf, Some(read_in_window), None).unwrap();
+    // The page marks are not part of the text a model is shown.
+    assert_eq!(
+        given.text,
+        "Revenue grew by twelve percent in 2026.\n\nThe board proposes a dividend of 4 kronor per share.\n\nThe auditors had no remarks on the annual accounts."
+    );
+
+    let input = digest_input(
+        "s",
+        &[("Annual report", "work")],
+        &[
+            ("Revenue grew 12%.", "Revenue grew by twelve percent", &["Annual report"]),
+            ("A dividend is proposed.", "proposes a dividend of 4 kronor per share", &["Annual report"]),
+            ("The audit was clean.", "auditors had no remarks", &["Annual report"]),
+        ],
+    );
+    let saved = ctx.save_digest(&pdf, &id, input, Some(read_in_window)).unwrap();
+    assert_eq!((saved.kept, saved.dropped), (3, 0));
+
+    let record = read_record(&record_path(env.lib.path(), &saved.id)).unwrap();
+    assert_eq!(record.claims.iter().map(|claim| claim.page).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(4)]);
+    // And the offsets are still into the text without the marks.
+    assert_eq!(record.claims[2].start as usize, given.text.find("auditors had no remarks").unwrap());
+
+    let page = ctx.topic("Annual report", None).unwrap().unwrap();
+    let mut pages: Vec<Option<u32>> = page.claims.iter().map(|claim| claim.page).collect();
+    pages.sort();
+    assert_eq!(pages, vec![Some(1), Some(2), Some(4)]);
+
+    // After the database is rebuilt from the records, too.
+    let relaunched = KnowledgeState::at(env._home.path().join("rebuilt.db"));
+    let rebuilt = Ctx { state: &relaunched, roots: vec![env.root()], index: IndexLookup { dbs: Vec::new() } };
+    rebuilt.sync().unwrap();
+    let again = rebuilt.topic("Annual report", None).unwrap().unwrap();
+    assert_eq!(again.claims.iter().filter(|claim| claim.page == Some(4)).count(), 1);
+}
+
+#[test]
+fn a_source_read_by_text_recognition_says_so_and_only_a_pdf_can() {
+    let env = Env::new();
+    let pdf = env.write("Inbox/Scan.pdf", "%PDF-1.7 pictures of pages");
+    let note = env.write("Inbox/note.md", &format!("# Note\n\n{}Solar panels fell in price by half.", "Filler sentence. ".repeat(30)));
+    let ctx = env.ctx();
+
+    let recognised = "The policy rate was left unchanged at 2.25 percent.\u{c}\n\nInflation is expected to stay near the target.";
+    let id = ctx.source_text(&pdf, None, None).unwrap().id;
+    let input = digest_input("s", &[("Riksbanken", "organization")], &[("Rate unchanged.", "left unchanged at 2.25 percent", &["Riksbanken"])]);
+    let saved = ctx.save_digest_as(&pdf, &id, input, Some(recognised), true).unwrap();
+    let path = record_path(env.lib.path(), &saved.id);
+    assert!(read_record(&path).unwrap().recognized);
+    let page = ctx.topic("Riksbanken", None).unwrap().unwrap();
+    assert!(page.claims[0].source.recognized);
+    assert!(page.sources[0].recognized);
+
+    // A note has text of its own whatever the caller says.
+    let id = ctx.source_text(&note, None, None).unwrap().id;
+    let input = digest_input("s", &[("Solar power", "concept")], &[("Cheaper.", "Solar panels fell in price by half", &["Solar power"])]);
+    let saved = ctx.save_digest_as(&note, &id, input, None, true).unwrap();
+    let note_record = record_path(env.lib.path(), &saved.id);
+    assert!(!read_record(&note_record).unwrap().recognized);
+    // Not written when it is not so: an older build reads the same file.
+    assert!(!std::fs::read_to_string(&note_record).unwrap().contains("recognized"));
+    assert!(!ctx.topic("Solar power", None).unwrap().unwrap().sources[0].recognized);
+
+    // The flag survives the database being rebuilt from the records.
+    let relaunched = KnowledgeState::at(env._home.path().join("rebuilt.db"));
+    let rebuilt = Ctx { state: &relaunched, roots: vec![env.root()], index: IndexLookup { dbs: Vec::new() } };
+    rebuilt.sync().unwrap();
+    assert!(rebuilt.topic("Riksbanken", None).unwrap().unwrap().sources[0].recognized);
+}
+
+#[test]
+fn a_claim_from_anything_but_a_pdf_has_no_page_and_an_older_record_is_read_as_before() {
+    let env = Env::new();
+    let note = env.write("Inbox/note.md", &format!("# Note\n\n{}\u{c}Solar panels fell in price by half.", "Filler sentence. ".repeat(30)));
+    let ctx = env.ctx();
+    let id = ctx.source_text(&note, None, None).unwrap().id;
+    let input = digest_input("s", &[("Solar power", "concept")], &[("Cheaper.", "Solar panels fell in price by half", &["Solar power"])]);
+    let saved = ctx.save_digest(&note, &id, input, None).unwrap();
+    let path = record_path(env.lib.path(), &saved.id);
+    let record = read_record(&path).unwrap();
+    assert_eq!(record.claims[0].page, None);
+    // Not written at all, so a build from before pages reads the same file.
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("\"page\""));
+    assert_eq!(ctx.topic("Solar power", None).unwrap().unwrap().claims[0].page, None);
+
+    // A record that says page 0 (hand-edited, or another build's mistake) has no page.
+    let json = std::fs::read_to_string(&path).unwrap().replace("\"start\":", "\"page\": 0,\n      \"start\":");
+    assert!(json.contains("\"page\": 0"));
+    std::fs::write(&path, json).unwrap();
+    let relaunched = KnowledgeState::at(env._home.path().join("rebuilt.db"));
+    let rebuilt = Ctx { state: &relaunched, roots: vec![env.root()], index: IndexLookup { dbs: Vec::new() } };
+    rebuilt.sync().unwrap();
+    assert_eq!(rebuilt.topic("Solar power", None).unwrap().unwrap().claims[0].page, None);
 }
 
 #[test]

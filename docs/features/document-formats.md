@@ -259,6 +259,12 @@ viewer takes it once the document is loaded and its pages have their sizes, so
 it works for a PDF that is still loading and for another quote in a document
 that is already open.
 
+The pending text is the viewer's to take. The editor hook `useEditorTabSwitch`
+(`useEditorTabSwitch.ts`) also acts on `scrollToText`, and used to consume it
+for every open document — before a PDF had loaded, which left the viewer
+nothing to go to. It now takes it only when the open document is markdown;
+for a PDF or an HTML document it leaves it for the viewer.
+
 - **Same text as Knowledge read.** The page texts come from `extractPageText`
   (`src/lib/pdf-page-text.ts`), the join find has always used and the one
   `readPdfText` hands the backend — a quote is looked up in the text it was
@@ -269,11 +275,20 @@ that is already open.
   case and typographic quotes/dashes folded (`findLooseRanges`), and the match
   is mapped back to the spans. Find itself is unchanged: literal apart from
   case.
-- **Fallbacks, then silence.** `quoteCandidates`: the whole quote, its first
-  line (a quote running over a page break — each page is searched on its
-  own), `quoteProbe(quote)`, the first six words. If none is there the
-  document is simply open at the top. The first occurrence wins, as in the
-  backend's verifier.
+- **Fallbacks, then the page, then silence.** `quoteCandidates`: the whole
+  quote, its first line (a quote running over a page break — each page is
+  searched on its own), `quoteProbe(quote)`, the first six words. The first
+  occurrence wins, as in the backend's verifier. If none is there and the
+  request names a page, the viewer scrolls to the top of that page and marks
+  nothing; without a page the document is simply open at the top.
+- **The page rides behind the quote.** `scrollToText` is a string, so the
+  page travels in it as `quote\0pN` (`quoteHint` / `parseQuoteHint` in
+  `src/lib/knowledge/locate-quote.ts`; the `p` keeps it apart from the
+  occurrence index a tag jump puts there, `text\0N`). Knowledge supplies it
+  for claims from a PDF. A page past the end of the document is ignored.
+- **A scanned PDF opens at the page.** It has no text layer, so no quote can
+  be found in it: a claim read from a scan (see below) always takes the page
+  fallback. Nothing is marked on the page.
 - **No find bar.** The passage uses find's `<mark>` pipeline
   (`mark.pdf-find-highlight.pdf-quote-highlight`, yellow) but not its state:
   no query, no match count. It is cleared by Escape, by the user's own search,
@@ -284,7 +299,37 @@ that is already open.
   marked (the first page's part is).
 
 The pdf.js worker setup (blob: URL workaround for WKWebView) lives in
-`src/lib/pdfjs-worker.ts`, shared by the viewer and `readPdfText`.
+`src/lib/pdfjs-worker.ts`, shared by the viewer and `readPdfText`. It fetches
+the bundled worker script and hands pdf.js a `blob:` URL. Under the Vite dev
+server the fetched script is rewritten to begin with an import by absolute
+path (`/@vite/client`), which cannot resolve from a blob, so no PDF opened at
+all there; the module now looks at the first 512 bytes and keeps the direct
+URL when the script starts with such an import. The bundled script imports
+nothing, so a shipped build still gets the blob.
+
+### Text of a PDF, and of a scan
+
+Knowledge reads a PDF's text in the app window, not in the backend
+(`docs/features/knowledge.md` § "Reading a document").
+
+- `readPdfText` (`src/lib/knowledge/pdf-text.ts`): each page's text layer in
+  the viewer's own join, pages that have text separated by a blank line, and
+  a form feed (`PDF_PAGE_BREAK`) after every page but the last — whether or
+  not the page had text, so the Nth mark is the end of page N. At most
+  200,000 characters of text (the marks are not counted) and 60 seconds.
+- `readScannedPdfText` (`src/lib/knowledge/pdf-ocr.ts`): for a PDF with no
+  text layer. Each page is drawn to a canvas — longer side 2,200 pixels,
+  never more than four times the page's own size, on white — encoded as a
+  JPEG and handed to `ocr_recognize_image`, which reads it with Apple's
+  Vision framework on the Mac (`src-tauri/src/commands/ocr.rs`). The pages
+  are joined exactly as `readPdfText` joins them. At most the first 40 pages
+  and 240 seconds per document. macOS only: elsewhere `ocr_available` is
+  `false` and nothing calls it.
+- Both go through `readPdfPages`, which owns loading, the limits, the timeout
+  and destroying the pdf.js document; both reject with a `PdfTextError` only.
+
+Text recognition is used by Knowledge alone. It does not add a text layer to
+the viewer: find (Cmd+F) and selection still find nothing in a scan.
 
 ## PPTX Export
 
@@ -468,7 +513,9 @@ View PowerPoint presentations directly in Notesage with high-fidelity slide rend
 | `src/components/editor/viewers/PdfViewer.tsx` | PDF viewer |
 | `src/lib/pdf-page-text.ts` | PDF page text (the join find and Knowledge share), literal and whitespace-tolerant matching, quote lookup |
 | `src/lib/pdfjs-worker.ts` | pdf.js worker setup shared by everything that opens a PDF |
-| `src/lib/knowledge/pdf-text.ts` | `readPdfText` — a PDF's text for Knowledge, read with the viewer's engine |
+| `src/lib/knowledge/pdf-text.ts` | `readPdfText` — a PDF's text for Knowledge, read with the viewer's engine, with a mark at each page end |
+| `src/lib/knowledge/pdf-ocr.ts` | `readScannedPdfText` — a scanned PDF's pages drawn and handed to text recognition |
+| `src-tauri/src/commands/ocr.rs` | `ocr_available`, `ocr_recognize_image` — Apple's Vision framework reading a picture of a page (macOS) |
 | `src/components/editor/viewers/DocxViewer.tsx` | DOCX viewer |
 | `src/components/editor/viewers/PptxViewer.tsx` | PPTX slide viewer (orchestrator) |
 | `src/components/editor/viewers/PptxSlideRenderer.tsx` | Slide element renderers (text, image, shape, table, group) |

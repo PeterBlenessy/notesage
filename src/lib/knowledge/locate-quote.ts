@@ -165,3 +165,22 @@ export function quoteProbe(quote: string): string {
   const space = cut.lastIndexOf(" ");
   return (space > 20 ? cut.slice(0, space) : cut).trim();
 }
+
+/**
+ * A passage to open a document at, with the page it is on when that is known.
+ *
+ * It travels as the open document's `scrollToText`, which is a string: the
+ * page rides behind a NUL, as an occurrence index does for a tag ("text\0N").
+ * The "p" keeps the two apart. A viewer that finds the quote does not need
+ * the page; one that cannot (a scan has no text to find it in) goes to it.
+ */
+export function quoteHint(quote: string, page?: number | null): string {
+  return page && Number.isInteger(page) && page > 0 ? `${quote}\0p${page}` : quote;
+}
+
+/** The quote and the page (1-based, or null) of a `quoteHint`. */
+export function parseQuoteHint(hint: string): { quote: string; page: number | null } {
+  const [quote, extra = ""] = hint.split("\0", 2);
+  const page = /^p[1-9]\d{0,6}$/.test(extra) ? Number(extra.slice(1)) : null;
+  return { quote, page };
+}

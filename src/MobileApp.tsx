@@ -21,6 +21,8 @@ import {
   useNativeLibraryView,
 } from "@/components/mobile/useNativeLibrary";
 import { HomeFolders } from "@/components/mobile/HomeFolders";
+import { KnowledgeTopics } from "@/components/mobile/KnowledgeTopics";
+import { KnowledgeTopicPage } from "@/components/mobile/KnowledgeTopicPage";
 import { useInlineSweep } from "@/components/mobile/useInlineSweep";
 import { SweepIndicator } from "@/components/mobile/SweepIndicator";
 
@@ -54,6 +56,8 @@ export function MobileApp() {
   useNativeLibraryView(nativeLibrary);
 
   const homeEditorOpen = useMobileStore((s) => s.homeEditorOpen);
+  const knowledgeOpen = useMobileStore((s) => s.knowledgeOpen);
+  const knowledgeTopic = useMobileStore((s) => s.knowledgeTopic);
   const refreshGrant = useMobileStore((s) => s.refreshGrant);
 
   // Mounted HERE, at the root, deliberately: it must keep working while the
@@ -186,6 +190,14 @@ export function MobileApp() {
             <HomeFolders />
           ) : openDoc ? (
             <Reader key={openDoc.relPath} />
+          ) : knowledgeOpen ? (
+            // Below the reader on purpose: a document opened from a topic is
+            // shown above it, and Back returns here.
+            knowledgeTopic !== null ? (
+              <KnowledgeTopicPage key={knowledgeTopic} name={knowledgeTopic} />
+            ) : (
+              <KnowledgeTopics />
+            )
           ) : (
             // Home draws itself now too (#1000 step 4), so EVERY browsing
             // screen is native and this renders no rows at all. It stays

@@ -49,7 +49,7 @@ export const ASK_MAX_QUERY_CHARS = 200;
  */
 export const ASK_MAX_OUTPUT_CHARS = 12_000;
 
-/** The three backend calls this needs. `tauriApi` satisfies it. */
+/** The backend calls this needs. `tauriApi` satisfies it. */
 export interface KnowledgeAskApi {
   knowledgeSearch: (
     query: string,
@@ -57,6 +57,12 @@ export interface KnowledgeAskApi {
     matchAny?: boolean,
     audience?: KnowledgeAudience,
   ) => Promise<ClaimHit[]>;
+  /**
+   * Claims that say something like the query, whatever their words. Finds
+   * nothing until the user has downloaded the model for it; optional so a
+   * caller without it (and a test) asks by words only.
+   */
+  knowledgeSearchMeaning?: (query: string, limit: number, audience?: KnowledgeAudience) => Promise<ClaimHit[]>;
   knowledgeTopics: (query: string | null, limit: number) => Promise<TopicSummary[]>;
   knowledgeTopic: (name: string, audience?: KnowledgeAudience) => Promise<TopicPage | null>;
 }
@@ -113,7 +119,9 @@ function hitKey(hit: ClaimHit): string {
  *
  * 1. the claims of `topic`, when one is named, in the order its page lists them;
  * 2. claims that have every word of the query;
- * 3. claims that have any of its words, until there are `limit`.
+ * 3. claims that say something like the query in other words (or another
+ *    language), when the user has search by meaning;
+ * 4. claims that have any of its words, until there are `limit`.
  *
  * A claim found twice is kept where it was found first. Topic names matching
  * the query come along so the model can ask for one next.
@@ -159,6 +167,16 @@ export async function askKnowledge(
 
   if (query && hits.length < limit) {
     for (const hit of await api.knowledgeSearch(query, limit, false, audience)) add(hit);
+  }
+  if (query && hits.length < limit && api.knowledgeSearchMeaning) {
+    try {
+      // Ask for more than are missing: what was found by its words is
+      // usually found by its meaning too, and does not count twice.
+      for (const hit of await api.knowledgeSearchMeaning(query, limit + hits.length, audience)) add(hit);
+    } catch {
+      // An extra way of finding things. A model that will not load must not
+      // cost the answer the words can still give.
+    }
   }
   if (query && hits.length < limit) {
     // Ask for more than are missing: the any-word search finds the all-word

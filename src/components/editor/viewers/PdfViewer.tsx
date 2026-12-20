@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 import "@/lib/readablestream-asynciterator-polyfill"; // WebKit lacks ReadableStream async iteration; pdf.js getTextContent needs it
 import * as pdfjsLib from "pdfjs-dist";
 import { ensurePdfWorker } from "@/lib/pdfjs-worker";
+import { parseQuoteHint } from "@/lib/knowledge/locate-quote";
 import {
   extractPageText,
   findExactRanges,
@@ -845,7 +846,7 @@ export function PdfViewer({
   );
 
   // Scroll to a page's wrapper div within the scroll container (instant for reliable positioning)
-  const scrollToPage = useCallback((pageNum: number) => {
+  const scrollToPage = useCallback((pageNum: number, atTop = false) => {
     const container = scrollContainerRef.current;
     if (!container) return;
     const wrapper = container.querySelector(`[data-page-num="${pageNum}"]`) as HTMLElement | null;
@@ -853,8 +854,10 @@ export function PdfViewer({
     const containerRect = container.getBoundingClientRect();
     const wrapperRect = wrapper.getBoundingClientRect();
     const wrapperTop = wrapperRect.top - containerRect.top + container.scrollTop;
-    const targetScroll = wrapperTop - container.clientHeight / 3;
-    container.scrollTo({ top: targetScroll, behavior: "auto" });
+    // A match is somewhere down its page; a page asked for by number is
+    // wanted from its top.
+    const targetScroll = atTop ? wrapperTop - PAGE_GAP : wrapperTop - container.clientHeight / 3;
+    container.scrollTo({ top: Math.max(0, targetScroll), behavior: "auto" });
   }, []);
 
   // Navigate to a search match by index. If the page's text layer is rendered,
@@ -1038,7 +1041,7 @@ export function PdfViewer({
   // join (`readPdfText`), so it is looked up in that text — whitespace aside,
   // which a quote, the page text and the text layer each put differently.
   const showQuote = useCallback(
-    async (doc: pdfjsLib.PDFDocumentProxy, quote: string) => {
+    async (doc: pdfjsLib.PDFDocumentProxy, quote: string, page: number | null = null) => {
       // The passage marked before is not the one asked for now — also when
       // this one turns out not to be in the file.
       clearQuoteHighlight();
@@ -1052,9 +1055,13 @@ export function PdfViewer({
       if (request !== quoteRequestRef.current) return;
 
       const found = locateQuoteInPages(pageTexts, quote);
-      // Not there (the file changed since it was read): the document is open,
-      // and that is all.
-      if (!found) return;
+      // Not there. A scan has no text to find it in (it was read by text
+      // recognition), and a file can have changed since it was read: go to
+      // the page the passage was on when that is known, and mark nothing.
+      if (!found) {
+        if (page !== null && page <= doc.numPages) scrollToPage(page, true);
+        return;
+      }
 
       // The passage takes the marks over from a find in progress. The find
       // bar closes rather than stay open over marks that are not its matches.
@@ -1078,7 +1085,7 @@ export function PdfViewer({
       navigateToSearchMatch(0, [{ pageNum: found.pageNum, indexOnPage: 0 }]);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [loadPageTexts, navigateToSearchMatch, clearQuoteHighlight],
+    [loadPageTexts, navigateToSearchMatch, clearQuoteHighlight, scrollToPage],
   );
 
   // Take a pending passage as soon as this document is loaded and laid out —
@@ -1095,9 +1102,11 @@ export function PdfViewer({
     }
     if (!laidOutDoc) return;
     onJumpConsumedRef.current?.();
-    // The editor's form of the request can carry an occurrence index after a
-    // NUL ("text\0N", for tags). A PDF has none; the text is what counts.
-    showQuote(laidOutDoc, jumpToText.split("\0", 1)[0]).catch((err) => {
+    // The request can carry something after a NUL: an occurrence index
+    // ("text\0N", for tags — a PDF has none), or the page the passage is on
+    // ("text\0pN"), which is where to go when the text cannot be found.
+    const { quote, page } = parseQuoteHint(jumpToText);
+    showQuote(laidOutDoc, quote, page).catch((err) => {
       // Not finding the passage is silent; failing to look is worth a trace.
       console.error("Failed to jump to the passage:", err);
     });

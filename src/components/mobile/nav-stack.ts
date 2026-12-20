@@ -42,6 +42,25 @@ export const HOME_EDITOR_KEY = "/home-editor";
  */
 export const ACKNOWLEDGEMENTS_KEY = "/acknowledgements";
 
+/**
+ * The Knowledge screen's id: the list of topics, pushed from Home and drawn
+ * by the web layer (every `/` id but Home and Acknowledgements is).
+ */
+export const KNOWLEDGE_KEY = "/knowledge";
+
+/**
+ * A topic page's id, pushed above the list. The name is part of the id so
+ * that going from one topic to another is a different screen, and it is
+ * behind a second slash so no topic can be named into `KNOWLEDGE_KEY`.
+ */
+export function knowledgeTopicScreenId(name: string): string {
+  return `${KNOWLEDGE_KEY}/${name}`;
+}
+
+function isKnowledgeTopicScreen(id: string): boolean {
+  return id.startsWith(`${KNOWLEDGE_KEY}/`);
+}
+
 export interface NavScreen {
   /** Stable identity. `HOME_KEY` (`/home`) is Home; a folder is its relative
    *  path — including `""` for All Folders, which is the root shown
@@ -59,12 +78,16 @@ export interface NavStackInputs {
   openDoc: { relPath: string; name: string; title?: string } | null;
   homeEditorOpen: boolean;
   acknowledgementsOpen: boolean;
+  knowledgeOpen: boolean;
+  knowledgeTopic: string | null;
   /** What the root is called. */
   rootTitle: string;
   /** The Home editor's title. */
   homeEditorTitle: string;
   /** The acknowledgements screen's title. */
   acknowledgementsTitle: string;
+  /** The Knowledge screen's title. */
+  knowledgeTitle: string;
 }
 
 /** Document ids are prefixed so a document can never collide with a folder of
@@ -78,7 +101,9 @@ export function documentScreenId(relPath: string): string {
  *
  * Order matters and mirrors how the app actually nests: folders, then the
  * link trail of documents, then the document on screen. The Home editor is a
- * screen pushed from Home and nothing nests inside it.
+ * screen pushed from Home and nothing nests inside it. Knowledge is pushed
+ * from Home too, and things DO nest inside it: a topic's page, and above
+ * that the documents opened from it.
  */
 export function deriveNavStack(input: NavStackInputs): NavScreen[] {
   // HOME_KEY, not "". Home and All Folders are BOTH the root — All Folders is
@@ -98,8 +123,17 @@ export function deriveNavStack(input: NavStackInputs): NavScreen[] {
     screens.push({ id: ACKNOWLEDGEMENTS_KEY, title: input.acknowledgementsTitle });
     return screens;
   }
-  for (const folder of input.folderStack) {
-    screens.push({ id: folder.relPath, title: folder.name });
+  if (input.knowledgeOpen) {
+    // Instead of the folder trail, not above it: Knowledge is reached from
+    // Home, and the store empties the trail when it opens.
+    screens.push({ id: KNOWLEDGE_KEY, title: input.knowledgeTitle });
+    if (input.knowledgeTopic !== null) {
+      screens.push({ id: knowledgeTopicScreenId(input.knowledgeTopic), title: input.knowledgeTopic });
+    }
+  } else {
+    for (const folder of input.folderStack) {
+      screens.push({ id: folder.relPath, title: folder.name });
+    }
   }
   // The trail BELOW the open document: following three links and pressing
   // Back should retrace them, which is exactly what a stack does.
@@ -170,19 +204,20 @@ export function storeStateForScreen(
    *  Deciding it HERE means the rule is covered by the nav-stack tests rather
    *  than living in a hook that needs a device to exercise. */
   closesAcknowledgements: boolean;
+  /** Whether Knowledge should now be shut: the revealed screen is below it. */
+  closesKnowledge: boolean;
+  /** Whether the topic page should now be shut: the revealed screen is the
+   *  list of topics, or below it. */
+  closesKnowledgeTopic: boolean;
 } | null {
   const index = screens.findIndex((s) => s.id === screenId);
   if (index < 0) return null;
   const above = screens.slice(0, index + 1);
   // Home is not a folder level; All Folders IS one, and its id is the root's
   // own path — the empty string. Excluding `""` here is what hid it.
-  const folders = above.filter(
-    (s) =>
-      s.id !== HOME_KEY
-      && s.id !== HOME_EDITOR_KEY
-      && s.id !== ACKNOWLEDGEMENTS_KEY
-      && !s.id.startsWith("doc:"),
-  );
+  // A folder's id is its relative path, and a relative path cannot begin
+  // with a slash: every `/` id is one of the screens that are not folders.
+  const folders = above.filter((s) => !s.id.startsWith("/") && !s.id.startsWith("doc:"));
   const docs = above.filter((s) => s.id.startsWith("doc:"));
   return {
     folderDepth: folders.length,
@@ -195,5 +230,10 @@ export function storeStateForScreen(
     // recognised from the id of what went away.
     closesHomeEditor: screenId !== HOME_EDITOR_KEY,
     closesAcknowledgements: screenId !== ACKNOWLEDGEMENTS_KEY,
+    // Unlike those two, things nest inside Knowledge, so "is it on top" is
+    // the wrong question: it stays open while it is anywhere at or below the
+    // revealed screen.
+    closesKnowledge: !above.some((s) => s.id === KNOWLEDGE_KEY),
+    closesKnowledgeTopic: !above.some((s) => isKnowledgeTopicScreen(s.id)),
   };
 }

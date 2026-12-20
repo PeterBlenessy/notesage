@@ -515,6 +515,16 @@ interface MobileStore {
   closeHomeEditor: () => void;
   openAcknowledgements: () => void;
   closeAcknowledgements: () => void;
+  /** The Knowledge screen (the topics), pushed from Home. Session only. */
+  knowledgeOpen: boolean;
+  /** The topic whose page is showing above the topics, or null. */
+  knowledgeTopic: string | null;
+  openKnowledge: () => void;
+  closeKnowledge: () => void;
+  /** Show a topic's page. From another topic's page it replaces that page:
+   *  Back returns to the list, not through every topic visited. */
+  openKnowledgeTopic: (name: string) => void;
+  closeKnowledgeTopic: () => void;
   /** The one-line hint under a not-yet-curated Home has been dismissed
    *  (persisted: it is about this screen having changed). */
   homeHintDismissed: boolean;
@@ -713,6 +723,8 @@ export const useMobileStore = create<MobileStore>()(
       homeFolders: null,
       homeEditorOpen: false,
       acknowledgementsOpen: false,
+      knowledgeOpen: false,
+      knowledgeTopic: null,
       homeHintDismissed: false,
       notifications: null,
       unreadInbox: 0,
@@ -764,6 +776,8 @@ export const useMobileStore = create<MobileStore>()(
           folderStack: [],
           openDoc: null,
           docStack: [],
+          knowledgeOpen: false,
+          knowledgeTopic: null,
         });
       },
 
@@ -771,7 +785,7 @@ export const useMobileStore = create<MobileStore>()(
         const grant = await iosSetLibraryMode(mode);
         applyGrant(set, grant);
         // Nothing moved, but everything on screen belonged to the other root.
-        set({ folderStack: [], openDoc: null, docStack: [] });
+        set({ folderStack: [], openDoc: null, docStack: [], knowledgeOpen: false, knowledgeTopic: null });
       },
 
       clearGrant: async () => {
@@ -783,17 +797,26 @@ export const useMobileStore = create<MobileStore>()(
           folderStack: [],
           openDoc: null,
           docStack: [],
+          knowledgeOpen: false,
+          knowledgeTopic: null,
         });
       },
 
+      // Going to a folder leaves Knowledge: the two are different places,
+      // and a folder pushed "inside" it would be one the stack cannot show.
       enterFolder: (ref) => {
         navigationGate?.();
-        set((s) => ({ folderStack: [...s.folderStack, ref], openDoc: null }));
+        set((s) => ({
+          folderStack: [...s.folderStack, ref],
+          openDoc: null,
+          knowledgeOpen: false,
+          knowledgeTopic: null,
+        }));
       },
 
       jumpToFolder: (ref) => {
         navigationGate?.();
-        set({ folderStack: [ref], openDoc: null });
+        set({ folderStack: [ref], openDoc: null, knowledgeOpen: false, knowledgeTopic: null });
       },
 
       openDocument: (ref) => {
@@ -835,7 +858,8 @@ export const useMobileStore = create<MobileStore>()(
 
       goBack: () => {
         navigationGate?.();
-        const { openDoc, folderStack, docStack, homeEditorOpen, acknowledgementsOpen } = get();
+        const { openDoc, folderStack, docStack, homeEditorOpen, acknowledgementsOpen, knowledgeOpen, knowledgeTopic } =
+          get();
         if (acknowledgementsOpen) {
           set({ acknowledgementsOpen: false });
           return true;
@@ -853,6 +877,16 @@ export const useMobileStore = create<MobileStore>()(
         }
         if (openDoc) {
           set({ openDoc: null, docStack: [] });
+          return true;
+        }
+        // A document opened from a topic closes back to that topic (above);
+        // then the topic to the list, then the list to Home.
+        if (knowledgeOpen && knowledgeTopic !== null) {
+          set({ knowledgeTopic: null });
+          return true;
+        }
+        if (knowledgeOpen) {
+          set({ knowledgeOpen: false });
           return true;
         }
         if (folderStack.length > 0) {
@@ -1011,6 +1045,24 @@ export const useMobileStore = create<MobileStore>()(
       closeAcknowledgements: () => {
         navigationGate?.();
         set({ acknowledgementsOpen: false });
+      },
+      openKnowledge: () => {
+        navigationGate?.();
+        // Pushed from Home, like the two screens above: the folder trail is
+        // not part of where this is.
+        set({ knowledgeOpen: true, knowledgeTopic: null, folderStack: [], openDoc: null, docStack: [] });
+      },
+      closeKnowledge: () => {
+        navigationGate?.();
+        set({ knowledgeOpen: false, knowledgeTopic: null });
+      },
+      openKnowledgeTopic: (name) => {
+        navigationGate?.();
+        set({ knowledgeOpen: true, knowledgeTopic: name, openDoc: null, docStack: [] });
+      },
+      closeKnowledgeTopic: () => {
+        navigationGate?.();
+        set({ knowledgeTopic: null });
       },
       dismissHomeHint: () => set({ homeHintDismissed: true }),
 
@@ -1330,6 +1382,8 @@ export const useMobileStore = create<MobileStore>()(
           homeFolders: null,
           homeEditorOpen: false,
           acknowledgementsOpen: false,
+          knowledgeOpen: false,
+          knowledgeTopic: null,
           homeHintDismissed: false,
           notifications: null,
           unreadInbox: 0,

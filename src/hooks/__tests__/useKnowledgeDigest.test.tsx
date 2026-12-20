@@ -8,6 +8,16 @@ import { useFlagStore } from "@/stores/flag-store";
 import { useInboxStore, type InboxItem } from "@/stores/inbox-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { useKnowledgeDigestStore, WIDE_SCOPE_POLL_MS } from "@/stores/knowledge-digest-store";
+import { useKnowledgeMeaningStore } from "@/stores/knowledge-meaning-store";
+import type { MeaningStatus } from "@/lib/knowledge/types";
+
+function meaningStatus(overrides: Partial<MeaningStatus> = {}): MeaningStatus {
+  return {
+    model: { id: "m", name: "M", sizeBytes: 100, licence: "L", source: "https://example.org" },
+    installed: false, downloading: false, preparing: false, prepared: 0, total: 0,
+    ...overrides,
+  };
+}
 
 function item(name: string): InboxItem {
   return { path: `/lib/Inbox/${name}`, name, kind: "html", modified: 1 } as unknown as InboxItem;
@@ -40,6 +50,8 @@ describe("useKnowledgeDigest", () => {
     useFlagStore.setState({ enabled: [] });
     useInboxStore.setState({ dir: "/lib/Inbox", items: [item("a.html")] });
     useKnowledgeStore.setState({ briefs: {}, ready: false });
+    useKnowledgeMeaningStore.setState({ status: null, download: null, error: null, removing: false });
+    record("knowledge_meaning_status", meaningStatus());
   });
 
   afterEach(() => {
@@ -256,5 +268,71 @@ describe("useKnowledgeDigest", () => {
       await vi.advanceTimersByTimeAsync(WIDE_SCOPE_POLL_MS * 2);
     });
     expect(run).toHaveBeenCalledTimes(before);
+  });
+
+  it("leaves search by meaning alone without its model, and hears nothing while the flag is off", async () => {
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(getListenerCount("knowledge-meaning-progress")).toBe(0);
+    expect(invoked).toEqual([]);
+
+    await act(async () => {
+      useFlagStore.setState({ enabled: ["knowledge"] });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    // Asked where things stand, once the backend knows the library; nothing
+    // is prepared, because there is no model to prepare with.
+    expect(invoked).toContain("knowledge_meaning_status");
+    expect(invoked).not.toContain("knowledge_meaning_prepare");
+    expect(useKnowledgeMeaningStore.getState().status?.installed).toBe(false);
+  });
+
+  it("does not start search by meaning when Knowledge is switched off before it was listening", async () => {
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    useKnowledgeStore.setState({ ready: true });
+    renderHook(() => useKnowledgeDigest());
+    // Off again at once: the listeners are still being set up.
+    act(() => useFlagStore.setState({ enabled: [] }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(invoked).not.toContain("knowledge_meaning_status");
+    expect(getListenerCount("knowledge-meaning-progress")).toBe(0);
+    expect(getListenerCount("knowledge-meaning-download-progress")).toBe(0);
+  });
+
+  it("lets search by meaning catch up at launch, and hears how it is going", async () => {
+    setMockInvokeHandler("knowledge_meaning_status", () => {
+      invoked.push("knowledge_meaning_status");
+      return meaningStatus({ installed: true, prepared: 3, total: 40 });
+    });
+    setMockInvokeHandler("knowledge_meaning_prepare", () => {
+      invoked.push("knowledge_meaning_prepare");
+      return true;
+    });
+    useFlagStore.setState({ enabled: ["knowledge"] });
+    renderHook(() => useKnowledgeDigest());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(invoked.filter((name) => name === "knowledge_meaning_prepare")).toHaveLength(1);
+    // Not before the backend knew the library.
+    expect(invoked.indexOf("knowledge_sync")).toBeLessThan(invoked.indexOf("knowledge_meaning_status"));
+
+    act(() => emitMockEvent("knowledge-meaning-progress", { preparing: true, prepared: 19, total: 40 }));
+    expect(useKnowledgeMeaningStore.getState().status).toMatchObject({ preparing: true, prepared: 19, total: 40 });
+
+    useKnowledgeMeaningStore.setState({ download: { downloaded: 0, total: 100 } });
+    act(() => emitMockEvent("knowledge-meaning-download-progress", { downloaded: 60, total: 100 }));
+    expect(useKnowledgeMeaningStore.getState().download).toEqual({ downloaded: 60, total: 100 });
+
+    await act(async () => {
+      useFlagStore.setState({ enabled: [] });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(getListenerCount("knowledge-meaning-progress")).toBe(0);
+    expect(getListenerCount("knowledge-meaning-download-progress")).toBe(0);
   });
 });

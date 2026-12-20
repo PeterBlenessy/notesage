@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { locateQuote, QUOTE_FALLBACK_CLASS, QUOTE_PROBE_CHARS, quoteProbe, revealQuote } from "../locate-quote";
+import {
+  locateQuote,
+  parseQuoteHint,
+  QUOTE_FALLBACK_CLASS,
+  QUOTE_PROBE_CHARS,
+  quoteHint,
+  quoteProbe,
+  revealQuote,
+} from "../locate-quote";
 
 function render(html: string): HTMLElement {
   const host = document.createElement("div");
@@ -92,5 +100,30 @@ describe("quoteProbe", () => {
   it("does not shrink to a fragment when the text has no early spaces", () => {
     const run = "x".repeat(200);
     expect(quoteProbe(run)).toHaveLength(QUOTE_PROBE_CHARS);
+  });
+});
+
+describe("quoteHint", () => {
+  it("is the quote alone when there is no page", () => {
+    expect(quoteHint("left unchanged")).toBe("left unchanged");
+    expect(quoteHint("left unchanged", null)).toBe("left unchanged");
+    // Not a page: nothing is sent that a viewer would have to distrust.
+    expect(quoteHint("left unchanged", 0)).toBe("left unchanged");
+    expect(quoteHint("left unchanged", -2)).toBe("left unchanged");
+    expect(quoteHint("left unchanged", 1.5)).toBe("left unchanged");
+  });
+
+  it("carries the page behind the quote, and gives both back", () => {
+    const hint = quoteHint("left unchanged", 7);
+    expect(hint).toBe("left unchanged\0p7");
+    expect(parseQuoteHint(hint)).toEqual({ quote: "left unchanged", page: 7 });
+  });
+
+  it("reads a plain quote, and a tag's occurrence index, as having no page", () => {
+    expect(parseQuoteHint("left unchanged")).toEqual({ quote: "left unchanged", page: null });
+    expect(parseQuoteHint("#solar\u00003")).toEqual({ quote: "#solar", page: null });
+    for (const odd of ["q\0p", "q\0p0", "q\0p-1", "q\0p1.5", "q\0px", "q\0p12345678"]) {
+      expect(parseQuoteHint(odd)).toEqual({ quote: "q", page: null });
+    }
   });
 });

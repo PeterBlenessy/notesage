@@ -110,6 +110,54 @@ describe("askKnowledge", () => {
     expect(api.knowledgeSearch).toHaveBeenNthCalledWith(2, "policy rate", 6, true, AUDIENCE);
   });
 
+  it("asks by meaning after the words that all match, and before any word that does", async () => {
+    const order: string[] = [];
+    const api = {
+      ...fakeApi({ all: [hit("all-1")], any: [hit("any-1"), hit("all-1"), hit("any-2")] }),
+      knowledgeSearchMeaning: vi.fn<NonNullable<KnowledgeAskApi["knowledgeSearchMeaning"]>>(async () => {
+        order.push("meaning");
+        return [hit("all-1"), hit("meaning-1"), hit("meaning-2")];
+      }),
+    };
+    api.knowledgeSearch.mockImplementation(async (_query, limit, matchAny) => {
+      order.push(matchAny ? "any" : "all");
+      return (matchAny ? [hit("any-1"), hit("all-1"), hit("any-2")] : [hit("all-1")]).slice(0, limit);
+    });
+
+    const result = await askKnowledge(api, { query: "does caffeine keep you awake", limit: 4 }, AUDIENCE);
+
+    expect(order).toEqual(["all", "meaning", "any"]);
+    expect(result.hits.map((h) => h.text)).toEqual(["all-1", "meaning-1", "meaning-2", "any-1"]);
+    // For the same audience as every other call, and for more than are
+    // missing: what the words found is found again and must not use a place.
+    expect(api.knowledgeSearchMeaning).toHaveBeenCalledWith("does caffeine keep you awake", 5, AUDIENCE);
+  });
+
+  it("does not ask by meaning when the words filled the limit, or when there is no query", async () => {
+    const knowledgeSearchMeaning = vi.fn<NonNullable<KnowledgeAskApi["knowledgeSearchMeaning"]>>(async () => [hit("m")]);
+    const full = { ...fakeApi({ all: [hit("a"), hit("b")] }), knowledgeSearchMeaning };
+    await askKnowledge(full, { query: "rate", limit: 2 }, AUDIENCE);
+    expect(knowledgeSearchMeaning).not.toHaveBeenCalled();
+
+    const topicOnly = {
+      ...fakeApi({ pages: { Riksbanken: page("Riksbanken", [hit("t-1")]) } }),
+      knowledgeSearchMeaning,
+    };
+    await askKnowledge(topicOnly, { topic: "Riksbanken" }, AUDIENCE);
+    expect(knowledgeSearchMeaning).not.toHaveBeenCalled();
+  });
+
+  it("still answers by the words when the search by meaning fails", async () => {
+    const api = {
+      ...fakeApi({ all: [hit("all-1")], any: [hit("any-1")] }),
+      knowledgeSearchMeaning: vi.fn<NonNullable<KnowledgeAskApi["knowledgeSearchMeaning"]>>(async () => {
+        throw new Error("Could not load the model");
+      }),
+    };
+    const result = await askKnowledge(api, { query: "policy rate", limit: 4 }, AUDIENCE);
+    expect(result.hits.map((h) => h.text)).toEqual(["all-1", "any-1"]);
+  });
+
   it("does not ask for any-word matches when every-word matches fill the limit", async () => {
     const api = fakeApi({ all: [hit("a"), hit("b"), hit("c")], any: [hit("z")] });
 

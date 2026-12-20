@@ -136,6 +136,26 @@ export interface TopicSummary {
   lastSeen: string;
 }
 
+/** Two topics that share documents. */
+export interface TopicLink {
+  a: string;
+  b: string;
+  /** Documents the two topics have in common. */
+  shared: number;
+}
+
+/** What the map of topics is drawn from. */
+export interface TopicMap {
+  /** Most used first. */
+  topics: TopicSummary[];
+  /** Links among `topics`, most shared first. */
+  links: TopicLink[];
+  /** How many topics there are, drawn or not. */
+  totalTopics: number;
+  /** How many links there are among `topics`, drawn or not. */
+  totalLinks: number;
+}
+
 /** A source as a claim points at it, resolved to where the file is NOW. */
 export interface SourceRef {
   id: string;
@@ -148,6 +168,10 @@ export interface SourceRef {
   /** The file at the recorded path has changed since it was digested. */
   stale: boolean;
   missing: boolean;
+  /** Its text was recognised in pictures of the pages (a scanned PDF): a
+   *  quote is what was recognised, which can differ from the page by a
+   *  misread letter. */
+  recognized?: boolean;
 }
 
 export interface ClaimView {
@@ -155,6 +179,9 @@ export interface ClaimView {
   quote: string;
   /** Character offset of the quote in the extracted text. */
   start: number;
+  /** The page the quote is on (1-based), for a PDF read since pages were
+   *  noted; absent or null otherwise. */
+  page?: number | null;
   source: SourceRef;
 }
 
@@ -296,8 +323,43 @@ export interface ClaimHit {
   text: string;
   quote: string;
   start: number;
+  /** The page the quote is on (1-based), for a document that has pages. */
+  page?: number | null;
   topics: string[];
   source: SourceRef;
+}
+
+/** The model search by meaning runs on this Mac. */
+export interface MeaningModelInfo {
+  id: string;
+  name: string;
+  /** What a download fetches, in bytes. */
+  sizeBytes: number;
+  licence: string;
+  /** Where the model and its licence are published. */
+  source: string;
+}
+
+/** How far the statements are from all being findable by meaning. */
+export interface MeaningProgress {
+  preparing: boolean;
+  /** Statements (by their text) that are ready. */
+  prepared: number;
+  /** Statements (by their text). */
+  total: number;
+}
+
+export interface MeaningStatus extends MeaningProgress {
+  model: MeaningModelInfo;
+  /** The model has been downloaded. Without it nothing is found by meaning. */
+  installed: boolean;
+  downloading: boolean;
+}
+
+/** `knowledge-meaning-download-progress`, in bytes. */
+export interface MeaningDownloadProgress {
+  downloaded: number;
+  total: number;
 }
 
 /** Error prefixes the backend uses for conditions the runner acts on. */

@@ -27,7 +27,7 @@ use crate::index::fs_access::FileAccess;
 /// Bump when a table or column changes. The database is derived, so there are
 /// no migrations: on a mismatch every table is dropped and the next reconcile
 /// rebuilds them from the records.
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// A record file that was read and is a digest: its rows are in `sources`.
 const STATE_SOURCE: &str = "source";
@@ -109,6 +109,8 @@ pub(crate) struct SourceRow {
     pub model: String,
     pub summary: String,
     pub dropped: u32,
+    /// The text was recognised in pictures of the pages.
+    pub recognized: bool,
 }
 
 /// A claim with the source it comes from.
@@ -117,6 +119,8 @@ pub(crate) struct ClaimRow {
     pub text: String,
     pub quote: String,
     pub start: u64,
+    /// The page the quote is on (1-based), when it was noted.
+    pub page: Option<u32>,
     pub topics: Vec<String>,
     pub source: SourceRow,
 }
@@ -170,6 +174,30 @@ pub struct RelatedTopic {
     pub kind: String,
     /// How many sources the two topics have in common.
     pub shared: u32,
+}
+
+/// Two topics that share sources.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicLink {
+    pub a: String,
+    pub b: String,
+    /// How many sources the two topics have in common.
+    pub shared: u32,
+}
+
+/// What the map of topics is drawn from.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMap {
+    /// Most used first.
+    pub topics: Vec<TopicSummary>,
+    /// Links among `topics`, most shared first.
+    pub links: Vec<TopicLink>,
+    /// How many topics there are, listed or not.
+    pub total_topics: u32,
+    /// How many links there are among `topics`, listed or not.
+    pub total_links: u32,
 }
 
 /// What a list row shows for a digested document.
@@ -668,8 +696,8 @@ pub(crate) fn upsert_record(
 
     sql(
         conn.execute(
-            "INSERT INTO sources (id, root, abs_path, title, url, kind, digested_at, model, summary, dropped)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO sources (id, root, abs_path, title, url, kind, digested_at, model, summary, dropped, recognized)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 record.id,
                 root,
@@ -681,6 +709,7 @@ pub(crate) fn upsert_record(
                 record.model,
                 record.summary,
                 record.dropped,
+                record.recognized,
             ],
         ),
         "insert source",
@@ -707,8 +736,8 @@ pub(crate) fn upsert_record(
     for (ordinal, claim) in record.claims.iter().enumerate() {
         sql(
             conn.execute(
-                "INSERT INTO claims (source_id, ordinal, text, quote, start) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![record.id, ordinal as i64, claim.text, claim.quote, claim.start as i64],
+                "INSERT INTO claims (source_id, ordinal, text, quote, start, page) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![record.id, ordinal as i64, claim.text, claim.quote, claim.start as i64, claim.page],
             ),
             "insert claim",
         )?;
@@ -1047,9 +1076,9 @@ fn recorded_path(conn: &Connection, id: &str) -> Result<String, String> {
 // ---- Queries ----
 
 const SOURCE_COLUMNS: &str =
-    "s.id, s.root, s.abs_path, s.title, s.url, s.kind, s.digested_at, s.model, s.summary, s.dropped";
+    "s.id, s.root, s.abs_path, s.title, s.url, s.kind, s.digested_at, s.model, s.summary, s.dropped, s.recognized";
 
-/// Read a [`SourceRow`] from a row whose columns `offset..offset + 10` are
+/// Read a [`SourceRow`] from a row whose columns `offset..offset + 11` are
 /// [`SOURCE_COLUMNS`].
 fn source_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<SourceRow> {
     Ok(SourceRow {
@@ -1063,6 +1092,7 @@ fn source_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<S
         model: row.get(offset + 7)?,
         summary: row.get(offset + 8)?,
         dropped: row.get(offset + 9)?,
+        recognized: row.get(offset + 10)?,
     })
 }
 
@@ -1151,6 +1181,69 @@ pub(crate) fn topic_names_without(
     Ok(names.into_iter().filter(|name| open.contains(name)).take(limit as usize).collect())
 }
 
+/// The topics a map draws and the links between them.
+///
+/// The `max_topics` most used topics (the order of [`topics`]), and among
+/// those every pair that shares at least one source, most shared first, at
+/// most `max_links`. `total_topics` and `total_links` say how many there are
+/// when not all are returned, so the picture can say what it leaves out
+/// rather than pass for the whole.
+pub(crate) fn topic_map(conn: &Connection, max_topics: u32, max_links: u32) -> Result<TopicMap, String> {
+    let listed = topics(conn, None, max_topics)?;
+    let total_topics: u32 = sql(conn.query_row("SELECT COUNT(*) FROM topics", [], |row| row.get(0)), "count topics")?;
+
+    // Which listed topic a row id is.
+    let mut position: HashMap<i64, usize> = HashMap::new();
+    {
+        let by_name: HashMap<&str, usize> =
+            listed.iter().enumerate().map(|(index, topic)| (topic.name.as_str(), index)).collect();
+        let mut stmt = sql(conn.prepare("SELECT id, name FROM topics"), "prepare")?;
+        let rows = sql(
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))),
+            "query topic ids",
+        )?;
+        for row in rows {
+            let (id, name) = sql(row, "read topic ids")?;
+            if let Some(index) = by_name.get(name.as_str()) {
+                position.insert(id, *index);
+            }
+        }
+    }
+
+    let mut pairs: Vec<(usize, usize, u32)> = Vec::new();
+    {
+        let mut stmt = sql(
+            conn.prepare(
+                "SELECT a.topic_id, b.topic_id, COUNT(*)
+                 FROM source_topics a
+                 JOIN source_topics b ON b.source_id = a.source_id AND a.topic_id < b.topic_id
+                 GROUP BY a.topic_id, b.topic_id",
+            ),
+            "prepare",
+        )?;
+        let rows = sql(
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, u32>(2)?))),
+            "query topic links",
+        )?;
+        for row in rows {
+            let (a, b, shared) = sql(row, "read topic links")?;
+            if let (Some(a), Some(b)) = (position.get(&a), position.get(&b)) {
+                // The more used topic first, so a link reads the same way
+                // whichever row id happens to be lower.
+                pairs.push((*a.min(b), *a.max(b), shared));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)).then_with(|| x.1.cmp(&y.1)));
+    let total_links = pairs.len() as u32;
+    let links = pairs
+        .into_iter()
+        .take(max_links as usize)
+        .map(|(a, b, shared)| TopicLink { a: listed[a].name.clone(), b: listed[b].name.clone(), shared })
+        .collect();
+    Ok(TopicMap { topics: listed, links, total_topics, total_links })
+}
+
 fn claim_topic_names(conn: &Connection, claim_id: i64) -> Result<Vec<String>, String> {
     let mut stmt = sql(
         conn.prepare_cached(
@@ -1165,6 +1258,11 @@ fn claim_topic_names(conn: &Connection, claim_id: i64) -> Result<Vec<String>, St
 
 /// How many related topics a topic page lists.
 const RELATED_TOPICS: u32 = 20;
+
+/// A claim's page from its row: a positive number, or nothing.
+fn page_from_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u32>> {
+    Ok(row.get::<_, Option<i64>>(index)?.and_then(|page| u32::try_from(page).ok()).filter(|page| *page > 0))
+}
 
 /// A topic's page: its claims (newest source first, then in the order the
 /// source's digest lists them), its sources (newest first) and the topics it
@@ -1190,7 +1288,7 @@ pub(crate) fn topic_page(conn: &Connection, name: &str) -> Result<Option<TopicPa
     {
         let mut stmt = sql(
             conn.prepare(&format!(
-                "SELECT c.id, c.text, c.quote, c.start, {SOURCE_COLUMNS}
+                "SELECT c.id, c.text, c.quote, c.start, c.page, {SOURCE_COLUMNS}
                  FROM claim_topics ct
                  JOIN claims c ON c.id = ct.claim_id
                  JOIN sources s ON s.id = c.source_id
@@ -1207,8 +1305,9 @@ pub(crate) fn topic_page(conn: &Connection, name: &str) -> Result<Option<TopicPa
                         text: row.get(1)?,
                         quote: row.get(2)?,
                         start: row.get::<_, i64>(3)?.max(0) as u64,
+                        page: page_from_row(row, 4)?,
                         topics: Vec::new(),
-                        source: source_from_row(row, 4)?,
+                        source: source_from_row(row, 5)?,
                     },
                 ))
             }),
@@ -1316,7 +1415,7 @@ pub(crate) fn source_digest(conn: &Connection, source: SourceRow) -> Result<Sour
     let topics = source_topic_entries(conn, &source.id)?;
     let mut claims: Vec<ClaimRecord> = Vec::new();
     let mut stmt = sql(
-        conn.prepare("SELECT id, text, quote, start FROM claims WHERE source_id = ?1 ORDER BY ordinal"),
+        conn.prepare("SELECT id, text, quote, start, page FROM claims WHERE source_id = ?1 ORDER BY ordinal"),
         "prepare",
     )?;
     let rows = sql(
@@ -1328,6 +1427,7 @@ pub(crate) fn source_digest(conn: &Connection, source: SourceRow) -> Result<Sour
                     quote: row.get(2)?,
                     start: row.get::<_, i64>(3)?.max(0) as u64,
                     topics: Vec::new(),
+                    page: page_from_row(row, 4)?,
                 },
             ))
         }),
@@ -1405,7 +1505,7 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool
 
     let mut stmt = sql(
         conn.prepare(&format!(
-            "SELECT c.id, c.text, c.quote, c.start, {SOURCE_COLUMNS}
+            "SELECT c.id, c.text, c.quote, c.start, c.page, {SOURCE_COLUMNS}
              FROM claims_fts
              JOIN claims c ON c.id = claims_fts.rowid
              JOIN sources s ON s.id = c.source_id
@@ -1424,8 +1524,9 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool
                 text: row.get(1)?,
                 quote: row.get(2)?,
                 start: row.get::<_, i64>(3)?.max(0) as u64,
+                page: page_from_row(row, 4)?,
                 topics: Vec::new(),
-                source: source_from_row(row, 4)?,
+                source: source_from_row(row, 5)?,
             },
         ))
     });
@@ -1445,6 +1546,51 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool
         hits.push(claim);
     }
     Ok(hits)
+}
+
+/// Every claim: its row id and its text. Row ids last until the claim's
+/// source is written again, so they are only good inside one use of the
+/// database.
+pub(crate) fn claim_texts(conn: &Connection) -> Result<Vec<(i64, String)>, String> {
+    let mut stmt = sql(conn.prepare_cached("SELECT id, text FROM claims ORDER BY id"), "prepare")?;
+    let rows = sql(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))), "query")?;
+    sql(rows.collect(), "rows")
+}
+
+/// The claims with these row ids, each with its id, in the order asked for.
+/// An id that is not a claim (any more) is left out.
+pub(crate) fn claims_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<(i64, ClaimRow)>, String> {
+    let mut stmt = sql(
+        conn.prepare_cached(&format!(
+            "SELECT c.text, c.quote, c.start, c.page, {SOURCE_COLUMNS}
+             FROM claims c
+             JOIN sources s ON s.id = c.source_id
+             WHERE c.id = ?1"
+        )),
+        "prepare",
+    )?;
+    let mut claims = Vec::with_capacity(ids.len());
+    for id in ids {
+        let found = stmt.query_row([id], |row| {
+            Ok(ClaimRow {
+                text: row.get(0)?,
+                quote: row.get(1)?,
+                start: row.get::<_, i64>(2)?.max(0) as u64,
+                page: page_from_row(row, 3)?,
+                topics: Vec::new(),
+                source: source_from_row(row, 4)?,
+            })
+        });
+        match found {
+            Ok(mut claim) => {
+                claim.topics = claim_topic_names(conn, *id)?;
+                claims.push((*id, claim));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(format!("Knowledge database (claim): {e}")),
+        }
+    }
+    Ok(claims)
 }
 
 // ---- Remembered file hashes ----
@@ -1518,7 +1664,7 @@ pub(crate) fn all_sources(conn: &Connection) -> Result<Vec<(SourceRow, u32)>, St
         "prepare",
     )?;
     let rows = sql(
-        stmt.query_map([], |row| Ok((source_from_row(row, 0)?, row.get::<_, u32>(10)?))),
+        stmt.query_map([], |row| Ok((source_from_row(row, 0)?, row.get::<_, u32>(11)?))),
         "query sources",
     )?;
     sql(rows.collect(), "read sources")
@@ -1645,7 +1791,9 @@ CREATE TABLE sources (
     digested_at TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
-    dropped INTEGER NOT NULL DEFAULT 0
+    dropped INTEGER NOT NULL DEFAULT 0,
+    -- 1 when the text was recognised in pictures of the pages (a scan).
+    recognized INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_sources_abs_path ON sources(abs_path);
 CREATE INDEX idx_sources_digested ON sources(digested_at);
@@ -1668,7 +1816,10 @@ CREATE TABLE claims (
     text TEXT NOT NULL,
     quote TEXT NOT NULL,
     -- Character offset (Unicode scalar index) of the quote in the source text.
-    start INTEGER NOT NULL DEFAULT 0
+    start INTEGER NOT NULL DEFAULT 0,
+    -- The page the quote is on (1-based); NULL when the source has no pages
+    -- or its record does not say.
+    page INTEGER
 );
 CREATE INDEX idx_claims_source ON claims(source_id, ordinal);
 
@@ -1764,10 +1915,12 @@ pub(crate) mod tests {
                     quote: format!("quote for {}", text),
                     start: i as u64 * 10,
                     topics: topics.iter().map(|t| t.to_string()).collect(),
+                    page: None,
                 })
                 .collect(),
             dropped: 0,
             skipped: None,
+            recognized: false,
         }
     }
 
@@ -1918,6 +2071,7 @@ pub(crate) mod tests {
             quote,
             start: 0,
             topics: (0..records::MAX_CLAIM_TOPICS + 4).map(|t| format!("Claim topic {}", t)).collect(),
+            page: None,
         };
         record.claims = vec![
             claim("x".repeat(records::MAX_CLAIM_TEXT_CHARS + 1), "a quote that is fine".to_string()),

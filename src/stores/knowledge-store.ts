@@ -18,6 +18,7 @@ import {
   type HealthReport,
   type KnowledgeOverview,
   type SourceBrief,
+  type TopicMap,
   type TopicPage,
   type TopicSummary,
 } from "@/lib/knowledge/types";
@@ -39,8 +40,14 @@ export const TOPIC_LIST_LIMIT = 500;
 
 const EMPTY_OVERVIEW: KnowledgeOverview = { sources: 0, topics: 0, claims: 0 };
 
+/** Topics drawn on the map at most. Past this the ring is too fine to read;
+ *  the map says how many it leaves out, and the list has them all. */
+export const MAP_TOPIC_LIMIT = 150;
+/** Links drawn at most, strongest first. */
+export const MAP_LINK_LIMIT = 1500;
+
 /** What the column shows while no topic is open. */
-export type KnowledgeListView = "topics" | "review";
+export type KnowledgeListView = "topics" | "map" | "review";
 
 /** How asking where a topic's documents disagree ended. */
 export type CheckOutcome =
@@ -89,6 +96,9 @@ interface KnowledgeStore {
   /** What needs looking at; `null` until it has been asked for. */
   health: HealthReport | null;
   healthLoading: boolean;
+  /** What the map is drawn from; `null` until it has been asked for. */
+  map: TopicMap | null;
+  mapLoading: boolean;
   /** The topic a contradiction check is running for. */
   checking: string | null;
 
@@ -106,6 +116,7 @@ interface KnowledgeStore {
 
   showView: (view: KnowledgeListView) => void;
   loadHealth: () => Promise<void>;
+  loadMap: () => Promise<void>;
   /**
    * Make the topic `from` part of `into`. Resolves with the name of the
    * topic it is part of afterwards. Rejects when the backend refuses.
@@ -132,6 +143,7 @@ interface KnowledgeStore {
 
 /** A newer answer about what needs looking at replaces an older one. */
 let healthRequest = 0;
+let mapRequest = 0;
 
 /** Topic names are one name whatever their case. */
 function sameTopic(a: string, b: string): boolean {
@@ -157,6 +169,8 @@ export const useKnowledgeStore = create<KnowledgeStore>((set, get) => ({
   view: "topics",
   health: null,
   healthLoading: false,
+  map: null,
+  mapLoading: false,
   checking: null,
 
   openKnowledge: (topic = null) => {
@@ -219,6 +233,7 @@ export const useKnowledgeStore = create<KnowledgeStore>((set, get) => ({
       const topic = get().topic;
       if (topic !== null) get().showTopic(topic);
       else if (get().view === "review" && get().open) void get().loadHealth();
+      else if (get().view === "map" && get().open) void get().loadMap();
     } catch (error) {
       if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) return;
       log.warn("knowledge", "Could not load knowledge", error);
@@ -257,6 +272,27 @@ export const useKnowledgeStore = create<KnowledgeStore>((set, get) => ({
     set({ view });
     if (get().topic !== null) get().showTopic(null);
     if (view === "review") void get().loadHealth();
+    if (view === "map") void get().loadMap();
+  },
+
+  loadMap: async () => {
+    const request = ++mapRequest;
+    set({ mapLoading: true });
+    try {
+      const map = await tauriApi.knowledgeTopicMap(MAP_TOPIC_LIMIT, MAP_LINK_LIMIT);
+      if (request !== mapRequest) return;
+      // While documents are being read the map is asked for again after
+      // every one of them, and most of them change nothing on it. The same
+      // map stays the same object, so nothing is laid out or drawn again.
+      const same = JSON.stringify(map) === JSON.stringify(get().map);
+      set(same ? { error: null } : { map, error: null });
+    } catch (error) {
+      if (isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) return;
+      log.warn("knowledge", "Could not load the map of topics", error);
+      if (request === mapRequest) set({ error: message(error) });
+    } finally {
+      if (request === mapRequest) set({ mapLoading: false });
+    }
   },
 
   loadHealth: async () => {

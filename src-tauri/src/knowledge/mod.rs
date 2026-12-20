@@ -25,6 +25,9 @@ mod aliases;
 mod checks;
 mod db;
 mod duplicates;
+/// Search by meaning. Not on iOS: it runs a model, and the phone runs none.
+#[cfg(not(target_os = "ios"))]
+pub(crate) mod meaning;
 mod records;
 mod text;
 mod verify;
@@ -40,7 +43,7 @@ use crate::index::fs_access::{FileAccess, RealFs};
 use crate::index::{run_blocking, DbHandle, IndexState};
 
 pub use checks::{CheckedClaim, Contradiction};
-pub use db::{KnowledgeOverview, RelatedTopic, SourceBrief, TopicSummary};
+pub use db::{KnowledgeOverview, RelatedTopic, SourceBrief, TopicMap, TopicSummary};
 pub use duplicates::DuplicatePair;
 pub use records::{ClaimRecord, TopicEntry};
 
@@ -71,6 +74,11 @@ const MAX_DOWNLOAD_REQUESTS: usize = 200;
 const MAX_HEALTH_ROWS: usize = 200;
 /// A health report suggests at most this many pairs of topics to merge.
 const MAX_DUPLICATE_PAIRS: usize = 50;
+/// The map draws at most this many topics: past it the ring is a blur, and
+/// the list with its filter is the way in.
+const MAX_MAP_TOPICS: u32 = 400;
+/// And at most this many links between them.
+const MAX_MAP_LINKS: u32 = 4000;
 
 // ---- Managed state ----
 
@@ -466,6 +474,10 @@ pub struct SourceRef {
     pub stale: bool,
     /// No file has this content any more and nothing is at the recorded path.
     pub missing: bool,
+    /// The text was recognised in pictures of the pages (a scanned PDF), so
+    /// a quote is what was recognised and not necessarily letter for letter
+    /// what the page says.
+    pub recognized: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -475,6 +487,9 @@ pub struct ClaimView {
     pub quote: String,
     /// Character offset (Unicode scalar index) of `quote` in the source text.
     pub start: u64,
+    /// The page the quote is on (1-based), when the source has pages and the
+    /// page was noted when it was read.
+    pub page: Option<u32>,
     pub source: SourceRef,
 }
 
@@ -642,6 +657,8 @@ pub struct ClaimHit {
     pub text: String,
     pub quote: String,
     pub start: u64,
+    /// The page the quote is on (1-based), for a document that has pages.
+    pub page: Option<u32>,
     pub topics: Vec<String>,
     pub source: SourceRef,
 }
@@ -666,6 +683,7 @@ fn source_ref(source: &SourceRow, resolution: Resolution) -> SourceRef {
         path: resolution.path,
         stale: resolution.stale,
         missing: resolution.missing,
+        recognized: source.recognized,
     }
 }
 
@@ -947,7 +965,15 @@ fn clean_topics(topics: Vec<TopicInput>) -> Vec<TopicEntry> {
 /// Verify and clamp the claims of a submitted digest against the text the
 /// source was digested from. Returns the claims that are kept, with `start`
 /// and `quote` taken from the source, and how many were dropped.
-fn verify_claims(source_text: &str, claims: Vec<ClaimInput>) -> (Vec<ClaimRecord>, u32) {
+///
+/// `page_starts` is where the pages after the first begin in `source_text`,
+/// for a source that has pages; each kept claim then says which page its
+/// quote is on.
+fn verify_claims(
+    source_text: &str,
+    page_starts: Option<&[u32]>,
+    claims: Vec<ClaimInput>,
+) -> (Vec<ClaimRecord>, u32) {
     let index = verify::QuoteIndex::new(source_text);
     let submitted = claims.len();
     let mut kept: Vec<ClaimRecord> = Vec::new();
@@ -966,6 +992,7 @@ fn verify_claims(source_text: &str, claims: Vec<ClaimInput>) -> (Vec<ClaimRecord
             quote: found.quote,
             start: found.start as u64,
             topics: clean_topic_names(claim.topics, MAX_CLAIM_TOPICS),
+            page: page_starts.map(|starts| text::page_of(starts, found.start as u64)),
         });
     }
     let dropped = (submitted - kept.len()) as u32;
@@ -1508,12 +1535,26 @@ impl Ctx<'_> {
     /// window (a PDF): the text the digest was made from, which is what its
     /// quotes are verified against. The file is still hashed here, so the
     /// digest is stored for the content it was made from or not at all.
+    #[cfg(test)]
     pub(crate) fn save_digest(
         &self,
         path: &str,
         id: &str,
         digest: DigestInput,
         supplied: Option<&str>,
+    ) -> Result<SavedDigest, String> {
+        self.save_digest_as(path, id, digest, supplied, false)
+    }
+
+    /// [`Self::save_digest`], saying whether the supplied text was recognised
+    /// in pictures of the pages (a scan) rather than read from the file.
+    pub(crate) fn save_digest_as(
+        &self,
+        path: &str,
+        id: &str,
+        digest: DigestInput,
+        supplied: Option<&str>,
+        recognized: bool,
     ) -> Result<SavedDigest, String> {
         // The text is extracted again here: quotes are verified against what
         // the file says now, not against what the frontend was given.
@@ -1526,7 +1567,8 @@ impl Ctx<'_> {
         }
         let extracted = text::extract(path, loaded.kind, &loaded.content, supplied);
 
-        let (claims, dropped) = verify_claims(&extracted.text, digest.claims);
+        let (claims, dropped) =
+            verify_claims(&extracted.text, extracted.page_starts.as_deref(), digest.claims);
         let topics = clean_topics(digest.topics);
         let kept = claims.len() as u32;
 
@@ -1544,6 +1586,7 @@ impl Ctx<'_> {
             claims,
             dropped,
             skipped: None,
+            recognized: recognized && loaded.kind.needs_text(),
         };
         self.store(path, record, true)?;
         Ok(SavedDigest { id: loaded.id, kept, dropped })
@@ -1576,6 +1619,7 @@ impl Ctx<'_> {
             claims: Vec::new(),
             dropped: 0,
             skipped: Some(if reason.is_empty() { "skipped".to_string() } else { reason }),
+            recognized: false,
         };
         // A digest of an earlier version of the document is left in place.
         Ok(self.store(path, record, false)? == Stored::KeptExisting { ingested: true })
@@ -1601,6 +1645,15 @@ impl Ctx<'_> {
     /// `knowledge_topics`.
     pub(crate) fn topics(&self, query: Option<&str>, limit: u32) -> Result<Vec<TopicSummary>, String> {
         self.state.with_db(&self.roots, |conn| db::topics(conn, query, limit))
+    }
+
+    /// `knowledge_topic_map`: the most used topics and the links between
+    /// them, for the picture on the screen. For the user's own eyes, so
+    /// nothing is held back.
+    pub(crate) fn topic_map(&self, max_topics: u32, max_links: u32) -> Result<TopicMap, String> {
+        let topics = max_topics.clamp(1, MAX_MAP_TOPICS);
+        let links = max_links.min(MAX_MAP_LINKS);
+        self.state.with_db(&self.roots, |conn| db::topic_map(conn, topics, links))
     }
 
     /// `knowledge_topic_names`: topic names, most used first.
@@ -1655,6 +1708,7 @@ impl Ctx<'_> {
                 text: claim.text.clone(),
                 quote: claim.quote.clone(),
                 start: claim.start,
+                page: claim.page,
                 source: Self::resolved_ref(&resolved, &claim.source),
             })
             .collect();
@@ -2146,22 +2200,76 @@ impl Ctx<'_> {
             return Ok(Vec::new());
         }
         let hits = self.state.with_db(&self.roots, |conn| db::search(conn, query, limit, match_any))?;
+        Ok(self.claim_hits(hits, audience))
+    }
+
+    /// Found claims as a search returns them: each with where its document
+    /// is now, and without those `audience` must not be given.
+    fn claim_hits(&self, hits: Vec<db::ClaimRow>, audience: Option<&Audience>) -> Vec<ClaimHit> {
         let resolved = self.resolve(hits.iter().map(|hit| &hit.source));
         let withheld = match audience {
             Some(audience) => self.withheld(hits.iter().map(|hit| &hit.source), &resolved, audience),
             None => HashSet::new(),
         };
-        Ok(hits
-            .into_iter()
+        hits.into_iter()
             .filter(|hit| !withheld.contains(&hit.source.id))
             .map(|hit| ClaimHit {
                 source: Self::resolved_ref(&resolved, &hit.source),
                 text: hit.text,
                 quote: hit.quote,
                 start: hit.start,
+                page: hit.page,
                 topics: hit.topics,
             })
+            .collect()
+    }
+
+    /// The digested sources whose document is inside `folder`: where it is
+    /// now, or, for a document that cannot be found, where it was when it
+    /// was read.
+    fn sources_in(&self, folder: &str) -> Result<Vec<String>, String> {
+        let folder = Path::new(folder.trim_end_matches('/'));
+        if !folder.is_absolute() || folder.parent().is_none() {
+            return Err(format!("Not a folder to look in: {}", folder.display()));
+        }
+        let sources: Vec<SourceRow> =
+            self.state.with_db(&self.roots, db::all_sources)?.into_iter().map(|(source, _)| source).collect();
+        let resolved = self.resolve(sources.iter());
+        Ok(sources
+            .into_iter()
+            .filter(|source| {
+                let now = resolved.get(&source.id).and_then(|resolution| resolution.path.as_deref());
+                now.or(source.abs_path.as_deref()).is_some_and(|path| Path::new(path).starts_with(folder))
+            })
+            .map(|source| source.id)
             .collect())
+    }
+
+    /// `knowledge_folder_sources`: how many documents in `folder` have been
+    /// read. Asked when a folder is taken out of the reading, to offer to
+    /// forget them.
+    pub(crate) fn folder_sources(&self, folder: &str) -> Result<u32, String> {
+        Ok(self.sources_in(folder)?.len() as u32)
+    }
+
+    /// `knowledge_forget_folder`: forget what was learned from every
+    /// document in `folder`. Returns how many were forgotten.
+    ///
+    /// Returns how many were forgotten and, when one could not be, why (the
+    /// first reason). Both, because the ones that were forgotten are gone
+    /// whatever happened to the others, and the caller has to say so.
+    pub(crate) fn forget_folder(&self, folder: &str) -> Result<(u32, Option<String>), String> {
+        let mut forgotten = 0;
+        let mut failed: Option<String> = None;
+        for id in self.sources_in(folder)? {
+            match self.forget_source(&id) {
+                Ok(()) => forgotten += 1,
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        Ok((forgotten, failed))
     }
 
     /// `knowledge_forget_source`: delete the record with this id under every
@@ -2238,6 +2346,9 @@ fn request_record_downloads(files: &[PathBuf]) {
 
 fn emit_changed(app: &AppHandle, source_id: Option<&str>) {
     let _ = app.emit(EVENT_CHANGED, serde_json::json!({ "sourceId": source_id }));
+    // New claims have to be made findable by meaning (when that is in use).
+    #[cfg(not(target_os = "ios"))]
+    meaning::kick(app);
 }
 
 /// Documents under `folders` (recursively) that can be digested and have no
@@ -2280,10 +2391,14 @@ pub async fn knowledge_save_digest(
     id: String,
     digest: DigestInput,
     text: Option<String>,
+    recognized: Option<bool>,
 ) -> Result<SavedDigest, String> {
     let emitter = app.clone();
-    let saved =
-        run_blocking(move || with_ctx(&app, |ctx| ctx.save_digest(&path, &id, digest, text.as_deref()))).await?;
+    let recognized = recognized.unwrap_or(false);
+    let saved = run_blocking(move || {
+        with_ctx(&app, |ctx| ctx.save_digest_as(&path, &id, digest, text.as_deref(), recognized))
+    })
+    .await?;
     emit_changed(&emitter, Some(&saved.id));
     Ok(saved)
 }
@@ -2462,9 +2577,57 @@ pub async fn knowledge_health(app: AppHandle) -> Result<HealthReport, String> {
 pub async fn knowledge_forget_source(app: AppHandle, id: String) -> Result<(), String> {
     let emitter = app.clone();
     let forgotten = id.clone();
-    run_blocking(move || with_ctx(&app, |ctx| ctx.forget_source(&id))).await?;
+    run_blocking(move || with_ctx(&app, |ctx| forgetting_vectors(ctx, || ctx.forget_source(&id)))).await?;
     emit_changed(&emitter, Some(&forgotten));
     Ok(())
+}
+
+/// Run `action`, which forgets documents, and delete what search by meaning
+/// kept of their claims (see `meaning::forgetting`).
+fn forgetting_vectors<T>(ctx: &Ctx<'_>, action: impl FnOnce() -> T) -> T {
+    #[cfg(not(target_os = "ios"))]
+    {
+        meaning::forgetting(meaning::global(), ctx, action)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = ctx;
+        action()
+    }
+}
+
+/// The most used topics and which of them share documents: what the map on
+/// the Knowledge screen is drawn from. At most `max_topics` topics (400 at
+/// the very most) and `max_links` links (4000); the totals say what was left
+/// out.
+#[tauri::command]
+pub async fn knowledge_topic_map(app: AppHandle, max_topics: u32, max_links: u32) -> Result<TopicMap, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.topic_map(max_topics, max_links))).await
+}
+
+/// How many documents inside `folder` (an absolute path) have been read.
+#[tauri::command]
+pub async fn knowledge_folder_sources(app: AppHandle, folder: String) -> Result<u32, String> {
+    run_blocking(move || with_ctx(&app, |ctx| ctx.folder_sources(&folder))).await
+}
+
+/// Forget what was learned from every document inside `folder` (an absolute
+/// path). Returns how many documents were forgotten. They are candidates
+/// again afterwards, unless the folder is left out of the reading.
+#[tauri::command]
+pub async fn knowledge_forget_folder(app: AppHandle, folder: String) -> Result<u32, String> {
+    let emitter = app.clone();
+    let (forgotten, failed) =
+        run_blocking(move || with_ctx(&app, |ctx| forgetting_vectors(ctx, || ctx.forget_folder(&folder)))).await?;
+    // Also when one could not be forgotten: the others are gone, and the
+    // screen has to stop showing them.
+    if forgotten > 0 {
+        emit_changed(&emitter, None);
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(forgotten),
+    }
 }
 
 #[cfg(test)]

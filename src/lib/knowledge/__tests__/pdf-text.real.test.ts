@@ -50,7 +50,7 @@ vi.mock("@/lib/pdfjs-worker", () => ({
 
 vi.stubGlobal("DOMMatrix", class DOMMatrixStandIn {});
 
-import { PdfTextError, readPdfText } from "../pdf-text";
+import { PdfTextError, readPdfText, withoutPageBreaks } from "../pdf-text";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const fixture = (name: string) => join(FIXTURES, name);
@@ -66,9 +66,9 @@ async function failure(promise: Promise<unknown>): Promise<PdfTextError> {
 }
 
 describe("readPdfText — real pdf.js, real files", () => {
-  it("extracts the text of a real PDF: pages in order, lines joined with spaces, a blank line between pages", async () => {
+  it("extracts the text of a real PDF: pages in order, lines joined with spaces, a page mark and a blank line between pages", async () => {
     expect(await readPdfText(fixture("two-pages.pdf"))).toBe(
-      "Solar panels in winter In the north, production fell by half in December.\n\n" +
+      "Solar panels in winter In the north, production fell by half in December.\f\n\n" +
         "Spring brought it back. The array covers the house again.",
     );
   });
@@ -77,8 +77,9 @@ describe("readPdfText — real pdf.js, real files", () => {
     expect(await readPdfText(fixture("two-pages.pdf"), { maxChars: 22 })).toBe("Solar panels in winter");
   });
 
-  it("resolves to an empty string for a PDF with no text layer", async () => {
-    expect(await readPdfText(fixture("no-text.pdf"))).toBe("");
+  it("resolves to no text for a PDF with no text layer", async () => {
+    // Nothing but the marks between its pages.
+    expect(withoutPageBreaks(await readPdfText(fixture("no-text.pdf")))).toBe("");
   });
 
   it("rejects as encrypted for a real password-protected PDF", async () => {

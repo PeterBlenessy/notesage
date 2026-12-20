@@ -1,8 +1,6 @@
-import { useCallback } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowLeft, ExternalLink, FileText } from "lucide-react";
 import { toast } from "sonner";
-import { useFileOperations } from "@/hooks/useFileOperations";
 import { log } from "@/lib/logger";
 import { t, type MessageKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -11,39 +9,10 @@ import { quoteLink, siteName, webUrl } from "@/lib/knowledge/quote-link";
 import type { ClaimView, ContradictionView, SourceRef, TopicCheck, TopicKind, TopicPage } from "@/lib/knowledge/types";
 import { TopicMenu } from "./TopicMenu";
 import { runTopicCheck } from "./topicActions";
+import { useOpenSource, type OpenSource } from "./useOpenSource";
 
 export function kindLabel(kind: TopicKind): string {
   return t(`knowledge.kind.${kind}` as MessageKey);
-}
-
-/** Opens a source, at a quote when there is one. */
-type OpenSource = (source: SourceRef, quote?: string) => void;
-
-/**
- * Open a source where a quote is. The quote rides along as the text to scroll
- * to, which both the editor and the HTML viewer honour.
- *
- * Through `openFile` directly rather than the `notesage:open-file` event,
- * because that event's listener drops a failure on the floor — and a source
- * that cannot be read (evicted by iCloud, removed a moment ago) is the one
- * failure this screen has to be honest about.
- */
-function useOpenSource(): OpenSource {
-  const { openFile } = useFileOperations();
-  return useCallback(
-    (source, quote) => {
-      const path = source.path;
-      if (!path) return;
-      const fileName = path.slice(path.lastIndexOf("/") + 1);
-      openFile(path, fileName, undefined, quote).catch((error: unknown) => {
-        log.warn("knowledge", "Could not open a source", { path, error });
-        toast.error(t("knowledge.openFailed", { title: source.title }));
-        // Where it is now, or that it is gone, is worth asking again.
-        useKnowledgeStore.getState().refresh().catch(() => {});
-      });
-    },
-    [openFile],
-  );
 }
 
 /** Open a page in the browser. `url` is one `webUrl` or `quoteLink` made. */
@@ -85,6 +54,7 @@ function SourceHeading({ source, onOpen }: { source: SourceRef; onOpen: OpenSour
   const site = siteName(source.url);
   const read = readDate(source.digestedAt);
   const note = source.missing ? t("knowledge.sourceMissing") : source.stale ? t("knowledge.sourceStale") : null;
+  const recognized = source.recognized ? t("knowledge.sourceRecognized") : null;
   return (
     <div className="flex items-start gap-2">
       <FileText className="mt-[3px] h-3.5 w-3.5 shrink-0 text-muted-foreground/70" strokeWidth={1.5} aria-hidden="true" />
@@ -103,7 +73,7 @@ function SourceHeading({ source, onOpen }: { source: SourceRef; onOpen: OpenSour
         >
           {source.title}
         </button>
-        {(site || read || note) && (
+        {(site || read || recognized || note) && (
           <p className="flex flex-wrap items-center gap-x-1.5 text-[12px] text-muted-foreground">
             {original && site && (
               // The page the capture was made from. Still there when the
@@ -119,7 +89,7 @@ function SourceHeading({ source, onOpen }: { source: SourceRef; onOpen: OpenSour
                 <ExternalLink className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
               </button>
             )}
-            {[read, note]
+            {[read, recognized, note]
               .filter((part): part is string => Boolean(part))
               .map((part, index) => (
                 <span key={part}>
@@ -142,7 +112,7 @@ function Claim({ claim, onOpen }: { claim: ClaimView; onOpen: OpenSource }) {
       <button
         type="button"
         disabled={!openable}
-        onClick={() => onOpen(claim.source, claim.quote)}
+        onClick={() => onOpen(claim.source, claim.quote, claim.page)}
         aria-label={`${claim.text} — ${t("knowledge.openSource", { title: claim.source.title })}`}
         className={cn(
           "w-full rounded-md py-2 pl-3 text-left",
@@ -155,6 +125,12 @@ function Claim({ claim, onOpen }: { claim: ClaimView; onOpen: OpenSource }) {
         <span className="block text-[14px] leading-snug text-foreground">{claim.text}</span>
         <span className="mt-1 block border-l-2 border-border pl-2 text-[12.5px] italic leading-snug text-muted-foreground">
           {claim.quote}
+          {claim.page ? (
+            <span className="not-italic text-muted-foreground/80" data-testid="knowledge-claim-page">
+              {" · "}
+              {t("knowledge.page", { page: claim.page })}
+            </span>
+          ) : null}
         </span>
       </button>
       {passage && (
@@ -183,7 +159,7 @@ function Side({ claim, onOpen }: { claim: ClaimView; onOpen: OpenSource }) {
     <button
       type="button"
       disabled={!openable}
-      onClick={() => onOpen(claim.source, claim.quote)}
+      onClick={() => onOpen(claim.source, claim.quote, claim.page)}
       aria-label={`${claim.text} — ${t("knowledge.openSource", { title: claim.source.title })}`}
       className={cn(
         "w-full rounded-md px-2 py-1.5 text-left",
@@ -193,7 +169,10 @@ function Side({ claim, onOpen }: { claim: ClaimView; onOpen: OpenSource }) {
       data-testid="knowledge-disagreement-side"
     >
       <span className="block text-[14px] leading-snug text-foreground">{claim.text}</span>
-      <span className="mt-0.5 block text-[12px] text-muted-foreground">{claim.source.title}</span>
+      <span className="mt-0.5 block text-[12px] text-muted-foreground">
+        {claim.source.title}
+        {claim.page ? ` · ${t("knowledge.page", { page: claim.page })}` : ""}
+      </span>
     </button>
   );
 }
@@ -322,7 +301,7 @@ export function TopicPageView({ page }: { page: TopicPage }) {
         data-testid="knowledge-back"
       >
         <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
-        {view === "review" ? t("knowledge.backToReview") : t("knowledge.back")}
+        {view === "review" ? t("knowledge.backToReview") : view === "map" ? t("knowledge.backToMap") : t("knowledge.back")}
       </button>
 
       <header className="mt-4">

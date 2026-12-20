@@ -5,6 +5,8 @@ import { useFlag } from "@/stores/flag-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { RETRY_AFTER_MS, useKnowledgeDigestStore, WIDE_SCOPE_POLL_MS } from "@/stores/knowledge-digest-store";
+import { useKnowledgeMeaningStore } from "@/stores/knowledge-meaning-store";
+import type { MeaningDownloadProgress, MeaningProgress } from "@/lib/knowledge/types";
 
 /**
  * useKnowledgeDigest — what makes Inbox captures turn into knowledge without
@@ -28,6 +30,10 @@ import { RETRY_AFTER_MS, useKnowledgeDigestStore, WIDE_SCOPE_POLL_MS } from "@/s
  * 4. After the connection stopped answering: try again later.
  * 5. While more than the Inbox is read (recordings, the whole library): look
  *    again every so often, since nothing announces a note that has settled.
+ * 6. Search by meaning: hear how its preparation and its download are going,
+ *    and at launch let it catch up with claims that arrived while the model
+ *    was not there. Nothing happens here without the model, which only the
+ *    user downloads.
  */
 
 /** A share writes the file and its sidecar, and several shares arrive
@@ -45,6 +51,14 @@ const REFRESH_DEBOUNCE_MS = 400;
 
 function warn(what: string) {
   return (error: unknown) => log.warn("knowledge", what, error);
+}
+
+/** For a listener that could not be set up: say so, and leave nothing to undo. */
+function warnAndNothing(what: string) {
+  return (error: unknown): undefined => {
+    log.warn("knowledge", what, error);
+    return undefined;
+  };
 }
 
 function loadBriefs(): Promise<void> {
@@ -151,4 +165,28 @@ export function useKnowledgeDigest(): void {
       window.clearInterval(timer);
     };
   }, [enabled, dir, ready, wideScope]);
+
+  // 6. Search by meaning.
+  useEffect(() => {
+    if (!enabled || !ready) return;
+    let cancelled = false;
+    // Each is given its handler for a failure here, where it is made: one
+    // that could not be set up must not reject with nobody listening.
+    const progress = listen<MeaningProgress>("knowledge-meaning-progress", (event) => {
+      if (!cancelled) useKnowledgeMeaningStore.getState().onProgress(event.payload);
+    }).catch(warnAndNothing("Could not listen for search by meaning getting ready"));
+    const download = listen<MeaningDownloadProgress>("knowledge-meaning-download-progress", (event) => {
+      if (!cancelled) useKnowledgeMeaningStore.getState().onDownloadProgress(event.payload);
+    }).catch(warnAndNothing("Could not listen for the search by meaning download"));
+    // Started once both are listening, so no progress is told to nobody —
+    // and not at all if Knowledge was switched off in the meantime.
+    void Promise.all([progress, download]).then(() => {
+      if (cancelled) return;
+      useKnowledgeMeaningStore.getState().start().catch(warn("Could not start search by meaning"));
+    });
+    return () => {
+      cancelled = true;
+      for (const unlisten of [progress, download]) void unlisten.then((fn) => fn?.());
+    };
+  }, [enabled, ready]);
 }

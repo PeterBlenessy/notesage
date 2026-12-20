@@ -65,12 +65,16 @@ export interface DigestScope {
   includeLibrary: boolean;
   /** PDFs, wherever documents are read. */
   includePdfs: boolean;
+  /** Scanned PDFs (no text of their own), read by text recognition on this
+   *  Mac. Only means something where the system can do that, and with PDFs on. */
+  includeScans: boolean;
 }
 
 export const DEFAULT_SCOPE: DigestScope = {
   includeTranscripts: false,
   includeLibrary: false,
   includePdfs: true,
+  includeScans: true,
 };
 
 /**
@@ -80,12 +84,14 @@ export const DEFAULT_SCOPE: DigestScope = {
  * those are the user's own notes rather than things they sent here to be
  * read, so nothing outside the Inbox reaches a model until they say so.
  * `connectionId` is the connection the text will be sent to — the backend
- * leaves out every project locked to a different one.
+ * leaves out every project locked to a different one. `exclude` are folders
+ * the user has taken out of the reading: nothing in them is listed.
  */
 export function digestScope(
   inbox: string,
   scope: DigestScope,
   connectionId: string | null,
+  exclude: readonly string[] = [],
 ): { folders: ScopeFolder[]; options: CandidateOptions } {
   const folders: ScopeFolder[] = [{ path: inbox }];
   const root = libraryRootOfInbox(inbox);
@@ -100,10 +106,50 @@ export function digestScope(
     options: {
       transcripts: scope.includeTranscripts,
       pdfs: scope.includePdfs,
-      exclude: [],
+      exclude: [...exclude],
       connection: connectionId,
     },
   };
+}
+
+/** At most this many folders can be left out; a list longer than this is a
+ *  sign the switch should be off instead. */
+export const MAX_EXCLUDED_FOLDERS = 50;
+
+/** A folder path as it is compared: no trailing slash. */
+function folderKey(path: string): string {
+  const trimmed = path.trim().replace(/\/+$/, "");
+  return trimmed === "" && path.trim().startsWith("/") ? "/" : trimmed;
+}
+
+/** True when `path` is `folder` or lies inside it. */
+export function isInsideFolder(path: string, folder: string): boolean {
+  const inner = folderKey(path);
+  const outer = folderKey(folder);
+  if (outer === "" || inner === "") return false;
+  return inner === outer || inner.startsWith(outer === "/" ? "/" : `${outer}/`);
+}
+
+/**
+ * Why a folder cannot be left out of the reading, or `null` when it can.
+ *
+ * - `outside`: it is not in the library, so nothing in it is read anyway;
+ * - `everything`: it is the Inbox, or holds it — leaving it out would stop
+ *   all reading, and the switch above the list is the honest way to do that;
+ * - `listed`: it is already left out, itself or through a folder above it;
+ * - `full`: the list is as long as it gets.
+ */
+export type ExcludeProblem = "outside" | "everything" | "listed" | "full";
+
+export function excludeProblem(folder: string, inbox: string, listed: readonly string[]): ExcludeProblem | null {
+  const key = folderKey(folder);
+  const root = libraryRootOfInbox(inbox);
+  if (key === "" || !key.startsWith("/")) return "outside";
+  if (isInsideFolder(inbox, key)) return "everything";
+  if (!isInsideFolder(key, root ?? inbox)) return "outside";
+  if (listed.some((entry) => isInsideFolder(key, entry))) return "listed";
+  if (listed.length >= MAX_EXCLUDED_FOLDERS) return "full";
+  return null;
 }
 
 /** How often to look again while more than the Inbox is being read: nothing
@@ -135,6 +181,11 @@ interface KnowledgeDigestStore extends DigestScope {
   /** Documents sent to the model per day, at most. Persisted. */
   dailyLimit: number;
   usage: DailyUsage;
+  /**
+   * Folders (absolute paths) that are never read, whatever the switches
+   * say. Persisted, per device: a path is where the library is on this Mac.
+   */
+  excludedFolders: string[];
 
   status: DigestStatus;
   /** Title of the document being read right now. */
@@ -153,11 +204,33 @@ interface KnowledgeDigestStore extends DigestScope {
   lastError: string | null;
   /** Not before this time (ms) unless the user asks. */
   retryAt: number;
+  /** Whether this system can recognise text in a picture of a page. Null
+   *  until asked; not persisted (it is a fact about the build). */
+  ocrAvailable: boolean | null;
+  /** The scans set aside before they could be read have been offered again.
+   *  Persisted: it is done once, and again when the switch is turned on. */
+  scansRetried: boolean;
 
   setAutoProcess: (on: boolean) => void;
   setDailyLimit: (limit: number) => void;
   /** Change what is read beyond the Inbox. */
   setScope: (scope: Partial<DigestScope>) => void;
+  /**
+   * Leave a folder out of the reading. Resolves why not, or `null` when it
+   * was added. A folder inside it that was listed before is dropped: the new
+   * entry covers it.
+   */
+  excludeFolder: (folder: string) => ExcludeProblem | null;
+  /** Read a folder again. */
+  includeFolder: (folder: string) => void;
+  /** Ask the system whether it can recognise text (once per launch). */
+  checkOcr: () => Promise<boolean>;
+  /**
+   * Offer the PDFs that were set aside as scans again. Resolves with how
+   * many that was. They are only read if scans are being read now; one with
+   * nothing to recognise is set aside again.
+   */
+  retryScans: () => Promise<number>;
   usedToday: () => number;
   /**
    * Work through the Inbox. `manual` is the user pressing "Process now": it
@@ -211,12 +284,22 @@ async function readPdfText(path: string): Promise<string> {
   return read(path);
 }
 
+/** The same, for a PDF that is pictures of pages. */
+async function readScannedPdfText(path: string, stopped: () => boolean): Promise<string> {
+  const { readScannedPdfText: read } = await import("@/lib/knowledge/pdf-ocr");
+  return read(path, { stopped });
+}
+
+/** The reason a scan was set aside under, before scans could be read. */
+const NO_TEXT_REASON = "no-text";
+
 export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
   persist(
     (set, get) => ({
       autoProcess: true,
       dailyLimit: DEFAULT_DAILY_LIMIT,
       usage: { day: localDay(), count: 0 },
+      excludedFolders: [],
       ...DEFAULT_SCOPE,
 
       status: "idle",
@@ -226,6 +309,8 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
       gaveUp: 0,
       lastError: null,
       retryAt: 0,
+      ocrAvailable: null,
+      scansRetried: false,
 
       setAutoProcess: (on) => {
         set({ autoProcess: on });
@@ -238,7 +323,66 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
       },
 
       setScope: (scope) => {
-        set(scope);
+        // Turning scans on is a reason to look at the ones set aside while
+        // they were off.
+        set(scope.includeScans ? { ...scope, scansRetried: false } : scope);
+        // Switched on while a pass is running: the pass asks whether scans
+        // can be read here before its next scan, so find out now.
+        if (scope.includeScans) void get().checkOcr();
+        void get().refreshPending();
+      },
+
+      checkOcr: async () => {
+        const known = get().ocrAvailable;
+        if (known !== null) return known;
+        let available = false;
+        try {
+          available = (await tauriApi.ocrAvailable()) === true;
+        } catch (error) {
+          log.warn("knowledge", "Could not ask about text recognition", error);
+        }
+        set({ ocrAvailable: available });
+        return available;
+      },
+
+      retryScans: async () => {
+        let offered = 0;
+        try {
+          const health = await tauriApi.knowledgeHealth();
+          for (const skipped of health.skipped) {
+            if (skipped.reason !== NO_TEXT_REASON) continue;
+            try {
+              await tauriApi.knowledgeForgetSource(skipped.id);
+              offered += 1;
+            } catch (error) {
+              log.warn("knowledge", `Could not offer "${skipped.title}" again`, error);
+            }
+          }
+          set({ scansRetried: true });
+        } catch (error) {
+          // Not marked done: tried again on the next pass.
+          if (!isKnowledgeError(error, KNOWLEDGE_ERRORS.notReady)) {
+            log.warn("knowledge", "Could not look for scans that were set aside", error);
+          }
+        }
+        return offered;
+      },
+
+      excludeFolder: (folder) => {
+        const inbox = useInboxStore.getState().dir;
+        if (!inbox) return "outside";
+        const listed = get().excludedFolders;
+        const problem = excludeProblem(folder, inbox, listed);
+        if (problem) return problem;
+        const key = folderKey(folder);
+        set({ excludedFolders: [...listed.filter((entry) => !isInsideFolder(entry, key)), key].sort() });
+        void get().refreshPending();
+        return null;
+      },
+
+      includeFolder: (folder) => {
+        const key = folderKey(folder);
+        set({ excludedFolders: get().excludedFolders.filter((entry) => folderKey(entry) !== key) });
         void get().refreshPending();
       },
 
@@ -258,7 +402,12 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
           return;
         }
         try {
-          const { folders, options } = digestScope(dir, get(), digestRoute()?.connection.id ?? null);
+          const { folders, options } = digestScope(
+            dir,
+            get(),
+            digestRoute()?.connection.id ?? null,
+            get().excludedFolders,
+          );
           const waiting = await tauriApi.knowledgeCandidates(folders, options, PENDING_COUNT_CAP);
           set({ pending: waiting.length });
         } catch (error) {
@@ -298,6 +447,13 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         }
         set({ status: "running", lastError: null, gaveUp: countGaveUp() });
         try {
+          // Asked for every scan, not once per pass: the user may switch
+          // scans off (or on) while the pass is running. Whether this Mac
+          // can recognise text is only asked when scans are wanted at all.
+          const scansSwitchedOn = () => get().includePdfs && get().includeScans;
+          const scansWanted = () => scansSwitchedOn() && get().ocrAvailable === true;
+          if (scansSwitchedOn()) await get().checkOcr();
+          if (scansWanted() && !get().scansRetried) await get().retryScans();
           const result = await runDigestQueue({
             api: tauriApi,
             complete: (prompt) => completeOnce(prompt, connection, { workDir: dir, model }),
@@ -306,9 +462,11 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
             unreadable,
             failures,
             readPdfText,
+            readScannedPdfText,
+            scansWanted,
             // Asked for afresh each time: the switches may change mid-pass.
             candidates: (limit) => {
-              const { folders, options } = digestScope(dir, get(), connection.id);
+              const { folders, options } = digestScope(dir, get(), connection.id, get().excludedFolders);
               return tauriApi.knowledgeCandidates(folders, options, limit);
             },
             callsLeft: () => get().dailyLimit - get().usedToday(),
@@ -364,6 +522,9 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         includeTranscripts: state.includeTranscripts,
         includeLibrary: state.includeLibrary,
         includePdfs: state.includePdfs,
+        includeScans: state.includeScans,
+        scansRetried: state.scansRetried,
+        excludedFolders: state.excludedFolders,
       }),
     },
   ),

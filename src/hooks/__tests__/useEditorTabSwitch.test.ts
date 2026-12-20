@@ -64,6 +64,14 @@ vi.mock("@/components/editor/extensions", () => ({
   setSuggestion: vi.fn(),
 }));
 
+// Going to a passage walks the real document; the editor here is a stand-in
+// without one. What matters to these tests is that the hook asks for it.
+const scrollToTextInEditorMock = vi.hoisted(() => vi.fn<(editor: unknown, text: string) => void>());
+vi.mock("@/components/editor/editor-utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/editor/editor-utils")>()),
+  scrollToTextInEditor: (editor: unknown, text: string) => scrollToTextInEditorMock(editor, text),
+}));
+
 type Props = Parameters<typeof useEditorTabSwitch>[0];
 
 // Over the 50 KB skip-preview threshold so the activation takes the
@@ -193,5 +201,75 @@ describe("useEditorTabSwitch — abort/unmount race conditions", () => {
     unmount();
 
     expect(capturedSignal?.aborted).toBe(true);
+  });
+});
+
+describe("useEditorTabSwitch — a passage a document was opened at", () => {
+  const QUOTE = "production fell by half in December";
+  const pdf: Tab = {
+    id: "tab-pdf",
+    filePath: "/lib/Inbox/report.pdf",
+    fileName: "report.pdf",
+    isDirty: false,
+    content: "",
+    frontmatter: null,
+    fileType: "pdf",
+    contentLoaded: true,
+    scrollToText: `${QUOTE}\0p3`,
+  };
+  const note: Tab = { ...tabB, id: "tab-note", filePath: "/notes/note.md", fileName: "note.md", scrollToText: QUOTE };
+
+  const pending = (id: string) => useEditorStore.getState().openDocuments.find((d) => d.id === id)?.scrollToText;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useEditorStore.setState({ openDocuments: [pdf, note], activeTabId: pdf.id, scrollPositions: {}, externalChanges: {} });
+    useSettingsStore.setState({ instantLoadPreview: true });
+  });
+
+  it("leaves a viewer's document its passage: the viewer takes it once the file has loaded", async () => {
+    const harness = makeHarness();
+    const { rerender } = renderHook((p: Props) => useEditorTabSwitch(p), { initialProps: harness.props(pdf) });
+    await flushAsync();
+    // The PDF is still loading in its viewer at this point. Using the passage
+    // up here is what kept a claim from ever opening a PDF at its quote.
+    expect(pending(pdf.id)).toBe(`${QUOTE}\0p3`);
+
+    // Asked for again in the document that is already open: still the viewer's.
+    act(() => useEditorStore.getState().setScrollToText(pdf.id, "Spring brought it back."));
+    rerender(harness.props({ ...pdf, scrollToText: "Spring brought it back." }));
+    await flushAsync();
+    expect(pending(pdf.id)).toBe("Spring brought it back.");
+  });
+
+  it("leaves a web capture its passage too, and lets go of one nothing will go to", async () => {
+    const capture: Tab = { ...pdf, id: "tab-html", filePath: "/lib/Inbox/page.html", fileName: "page.html", fileType: "other", scrollToText: QUOTE };
+    const word: Tab = { ...pdf, id: "tab-docx", filePath: "/lib/report.docx", fileName: "report.docx", fileType: "docx", scrollToText: QUOTE };
+    useEditorStore.setState({ openDocuments: [capture, word], activeTabId: capture.id });
+    const harness = makeHarness();
+    const { rerender } = renderHook((p: Props) => useEditorTabSwitch(p), { initialProps: harness.props(capture) });
+    await flushAsync();
+    expect(pending(capture.id)).toBe(QUOTE);
+
+    act(() => useEditorStore.setState({ activeTabId: word.id }));
+    rerender(harness.props(word));
+    await flushAsync();
+    // The Word viewer goes to no passage; it is not kept for ever.
+    expect(pending(word.id)).toBeUndefined();
+    expect(pending(capture.id)).toBe(QUOTE);
+  });
+
+  it("takes a note's passage itself, as before", async () => {
+    useEditorStore.setState({ activeTabId: note.id });
+    const harness = makeHarness();
+    renderHook((p: Props) => useEditorTabSwitch(p), { initialProps: harness.props(note) });
+    await flushAsync();
+    expect(pending(note.id)).toBeUndefined();
+    // It goes there once the document has been drawn. Waited for here: a
+    // frame left to fire after the test has ended fails the whole run.
+    await vi.waitFor(() => expect(scrollToTextInEditorMock).toHaveBeenCalledWith(expect.anything(), QUOTE));
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
   });
 });

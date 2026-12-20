@@ -8,11 +8,13 @@ import type {
   KnowledgeAudience,
   KnowledgeCandidate,
   KnowledgeOverview,
+  MeaningStatus,
   SavedDigest,
   ScopeFolder,
   SourceBrief,
   SourceDigest,
   SourceText,
+  TopicMap,
   TopicPage,
   TopicSummary,
 } from "@/lib/knowledge/types";
@@ -1916,9 +1918,22 @@ export const tauriApi = {
   },
 
   /** Verify the digest's quotes against the source and store what survives.
-   *  `text` is the text a PDF's digest was made from. */
-  async knowledgeSaveDigest(path: string, id: string, digest: DigestInput, text?: string): Promise<SavedDigest> {
-    return await invoke<SavedDigest>("knowledge_save_digest", { path, id, digest, text: text ?? null });
+   *  `text` is the text a PDF's digest was made from; `recognized` says that
+   *  text was recognised in pictures of the pages (a scan). */
+  async knowledgeSaveDigest(
+    path: string,
+    id: string,
+    digest: DigestInput,
+    text?: string,
+    recognized?: boolean,
+  ): Promise<SavedDigest> {
+    return await invoke<SavedDigest>("knowledge_save_digest", {
+      path,
+      id,
+      digest,
+      text: text ?? null,
+      recognized: recognized === true,
+    });
   },
 
   /** Record that a source should not be offered again, and why. */
@@ -2005,6 +2020,72 @@ export const tauriApi = {
 
   async knowledgeClearTopicCheck(name: string): Promise<boolean> {
     return await invoke<boolean>("knowledge_clear_topic_check", { name });
+  },
+
+  /**
+   * The statements that say something like `query`, best first, found by
+   * what they mean and not by their words. Empty until the model has been
+   * downloaded (`knowledgeMeaningDownload`). `audience` as for
+   * `knowledgeSearch`.
+   */
+  async knowledgeSearchMeaning(query: string, limit: number, audience?: KnowledgeAudience): Promise<ClaimHit[]> {
+    return await invoke<ClaimHit[]>("knowledge_search_meaning", { query, limit, audience: audience ?? null });
+  },
+
+  /** Which model search by meaning uses, whether it is downloaded, and how
+   *  many statements are ready to be found by it. */
+  async knowledgeMeaningStatus(): Promise<MeaningStatus> {
+    return await invoke<MeaningStatus>("knowledge_meaning_status");
+  },
+
+  /** Download the model. Resolves when it is there; rejects with
+   *  `Download cancelled` when it was cancelled. Progress arrives as
+   *  `knowledge-meaning-download-progress`. */
+  async knowledgeMeaningDownload(): Promise<void> {
+    await invoke("knowledge_meaning_download");
+  },
+
+  /** Stop a running download of the model. Resolves whether one was running. */
+  async knowledgeMeaningCancelDownload(): Promise<boolean> {
+    return await invoke<boolean>("knowledge_meaning_cancel_download");
+  },
+
+  /** Delete the model and everything prepared with it. What is known stays. */
+  async knowledgeMeaningRemove(): Promise<void> {
+    await invoke("knowledge_meaning_remove");
+  },
+
+  /** Make every statement findable by meaning, in the background. Resolves
+   *  whether that is running; `false` without the model. */
+  async knowledgeMeaningPrepare(): Promise<boolean> {
+    return await invoke<boolean>("knowledge_meaning_prepare");
+  },
+
+  /** The most used topics and which of them share documents. */
+  async knowledgeTopicMap(maxTopics: number, maxLinks: number): Promise<TopicMap> {
+    return await invoke<TopicMap>("knowledge_topic_map", { maxTopics, maxLinks });
+  },
+
+  /** How many documents inside `folder` (absolute) have been read. */
+  async knowledgeFolderSources(folder: string): Promise<number> {
+    return await invoke<number>("knowledge_folder_sources", { folder });
+  },
+
+  /** Forget what was learned from every document inside `folder`. Resolves
+   *  how many documents were forgotten. */
+  async knowledgeForgetFolder(folder: string): Promise<number> {
+    return await invoke<number>("knowledge_forget_folder", { folder });
+  },
+
+  /** Whether this system can recognise text in a picture (macOS: Vision). */
+  async ocrAvailable(): Promise<boolean> {
+    return invoke<boolean>("ocr_available");
+  },
+
+  /** The text in one picture of a page, as lines top to bottom. `imageBase64`
+   *  is an encoded PNG or JPEG. On this Mac; nothing is sent anywhere. */
+  async ocrRecognizeImage(imageBase64: string): Promise<string> {
+    return invoke<string>("ocr_recognize_image", { imageBase64 });
   },
 
   /** What in the knowledge needs looking at. */

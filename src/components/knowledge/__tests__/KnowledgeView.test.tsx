@@ -7,6 +7,7 @@ import { KnowledgeView } from "@/components/knowledge/KnowledgeView";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { localDay, resetKnowledgeDigestForTests, useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import { useFlagStore } from "@/stores/flag-store";
+import { useKnowledgeMeaningStore } from "@/stores/knowledge-meaning-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import type { SourceRef, TopicPage, TopicSummary } from "@/lib/knowledge/types";
 import { toast } from "sonner";
@@ -65,6 +66,7 @@ describe("KnowledgeView", () => {
     openFileMock.mockResolvedValue(undefined);
     vi.mocked(toast.error).mockClear();
     useFlagStore.setState({ enabled: ["knowledge"] });
+    useKnowledgeMeaningStore.setState({ status: null, download: null, error: null, removing: false });
     useInboxStore.setState({ dir: "/lib/Inbox", open: false });
     useKnowledgeStore.setState({
       open: true, topic: null, filter: "", topics: [], page: null, error: null, loading: false, briefs: {},
@@ -111,6 +113,41 @@ describe("KnowledgeView", () => {
 
     fireEvent.change(screen.getByTestId("knowledge-filter"), { target: { value: "zzz" } });
     expect((await screen.findByTestId("knowledge-no-match")).textContent).toContain("zzz");
+  });
+
+  it("finds claims as well as topics, and by meaning once the model is there", async () => {
+    setup();
+    const found = {
+      text: "Panels give half as much in December.", quote: "production fell by half in December", start: 120,
+      topics: ["Solar power"], source: ARTICLE,
+    };
+    const alike = { ...found, text: "Winter output is low.", quote: "little is produced in the dark months", start: 900 };
+    setMockInvokeHandler("knowledge_search", () => [found]);
+    setMockInvokeHandler("knowledge_search_meaning", () => [found, alike]);
+    setMockInvokeHandler("knowledge_meaning_status", () => ({
+      model: { id: "m", name: "Test model", sizeBytes: 120_000_000, licence: "Apache-2.0", source: "https://example.org" },
+      installed: true, downloading: false, preparing: false, prepared: 4, total: 4,
+    }));
+    renderWithProviders(<KnowledgeView />);
+    await screen.findAllByTestId("knowledge-topic-row");
+    // The block that offers (and here reports on) the model is on the screen.
+    await waitFor(() =>
+      expect(screen.getByTestId("knowledge-meaning-line").textContent).toBe("Ready. 4 claims can be found by meaning."),
+    );
+    expect(screen.queryByTestId("knowledge-found-list")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("knowledge-filter"), { target: { value: "december" } });
+    const rows = await screen.findAllByTestId("knowledge-found");
+    await waitFor(() => expect(screen.getAllByTestId("knowledge-found")).toHaveLength(2));
+    expect(rows[0].textContent).toContain("Panels give half as much in December.");
+    expect(screen.getAllByTestId("knowledge-found")[1].getAttribute("data-by-meaning")).toBe("true");
+    // No topic is called that, and the claims are found all the same.
+    expect(screen.getByTestId("knowledge-no-match").textContent).toContain("december");
+
+    fireEvent.click(screen.getAllByTestId("knowledge-found")[1]);
+    expect(openFileMock).toHaveBeenCalledWith(
+      "/lib/Inbox/panels.html", "panels.html", undefined, "little is produced in the dark months",
+    );
   });
 
   it("opens a topic: statements under the document each came from", async () => {
