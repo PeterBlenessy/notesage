@@ -147,7 +147,7 @@ Renders `.html` and `.htm` files inline with a DOMPurify-sanitised div (default)
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| **Block external resources** | Off | When on, strips remote `http://` / `https://` URLs from `src`, `href`, and `srcset` attributes. Applied consistently on all render paths (sanitised-div, allowScripts iframe, unsafe-preview iframe) via a shared `stripExternalResources()` utility. The one `href` it leaves is a link's (`<a>`, `<area>`): see [Links](#links-in-an-html-document). |
+| **Block external resources** | Off | When on, strips remote URLs from everything the page would load, submit to or ping by itself: see [What "Block external resources" strips](#what-block-external-resources-strips). Applied consistently on all render paths (sanitised-div, allowScripts iframe, unsafe-preview iframe) via a shared `stripExternalResources()` utility. The one `href` it leaves is a link's (`<a>`, `<area>`): see [Links](#links-in-an-html-document). |
 | **Allow scripts (unsafe)** | Off | When on, renders in a `sandbox="allow-scripts"` iframe (no `allow-same-origin`). Inline and same-directory scripts execute. Forms and event handlers are included. |
 
 **Render paths (in priority order):**
@@ -159,6 +159,45 @@ Renders `.html` and `.htm` files inline with a DOMPurify-sanitised div (default)
 - Source/Rendered toggle in toolbar
 - Find-in-document (Cmd+F) available in rendered mode
 - Zoom controls (Cmd+= / Cmd+- / Cmd+0) in rendered mode
+
+### What "Block external resources" strips
+
+`stripExternalResources()` (`src/lib/html-viewer-sanitise.ts`) removes an
+attribute when its URL is external, and leaves the element in place.
+
+| Where | What is removed |
+| --- | --- |
+| `src` on any element | The attribute. |
+| `href` on any element except `<a>` / `<area>` | The attribute (`<link>`, `<base>`, SVG `<image>` / `<use>`, …). |
+| `xlink:href` on any SVG element except `<a>` | The attribute. It is the older spelling of SVG's `href`, and `<image>`, `<use>` and `<feImage>` load from it all the same. |
+| `srcset`, `imagesrcset` | The external entries; the attribute too if none are left. |
+| `poster`, `formaction`, `ping`, `action`, `data`, `background` | The attribute. |
+| `<meta http-equiv="refresh">` | Its `content`, when the address it refreshes to is external. Matters only in the two iframe paths, where a framed document could otherwise take itself to a remote page. |
+| `style` attributes and `<style>` blocks | An external `url(…)` becomes `url()`. |
+
+**External** means `http:` or `https:`, or a scheme-relative URL (`//host/…`,
+also written with backslashes). The test is made on the address as the URL
+parser reads it, not as it is written: the parser drops leading spaces and
+control characters and every tab and line break, so `" https://…"` is as live
+as `"https://…"`. Scheme-relative URLs go nowhere in the shipped macOS app
+(they resolve against `tauri://`), but they are `http:` under `tauri dev` and
+on any platform whose app origin is `http://tauri.localhost`. Relative paths,
+`data:` and `blob:` are left alone.
+
+**Not covered:**
+
+- CSS that names a remote file without `url(…)`: `@import "https://…"` and
+  `image-set("https://…" 1x)`. On the sanitised-div path the app CSP stops the
+  `@import` (`style-src` has no remote source) but not the image. The two
+  iframe paths are served from `htmlpreview://` with no CSP at all, so both
+  load there.
+- CSS escapes: `url(\68ttps://…)`, an escaped function name (`\75rl(…)`).
+- `url(https://…)` in SVG presentation attributes (`mask`, `fill`, `filter`).
+- Iframe paths only: a nested `<iframe srcdoc>`, SVG animation that sets an
+  `href` (`<set attributeName="href" to="https://…">`), the second and later
+  URLs of a `ping` list, markup that reads as text on the first parse and as
+  an element on the second, and anything a script does once "Allow scripts"
+  is on.
 
 ### Links in an HTML document
 
