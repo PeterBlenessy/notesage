@@ -359,6 +359,37 @@ describe("PdfViewer — opened at a quoted passage", () => {
     expect(scrollTo.mock.calls.length).toBeGreaterThan(scrollsBefore);
   });
 
+  it("goes to the page the passage is on when the text is not in the file — a scan — and marks nothing", async () => {
+    visiblePages = new Set([1]);
+    // Read by text recognition: these words are in no text layer.
+    open(REPORT, "A dividend of four kronor was proposed.\0p3");
+    render(<Shell />);
+
+    await waitFor(() => expect(pendingQuote()).toBeUndefined());
+    await waitFor(() => expect(scrollTo).toHaveBeenCalled());
+    expect(quoteMarks()).toHaveLength(0);
+    // Asked for by number: the page from its top, not a third of the way down.
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: expect.any(Number), behavior: "auto" });
+  });
+
+  it("stays where it is when the page it was given is not in the document", async () => {
+    visiblePages = new Set([1]);
+    open(REPORT, "Nowhere in the file.\0p99");
+    render(<Shell />);
+    await waitFor(() => expect(pendingQuote()).toBeUndefined());
+    await settle();
+    await settle();
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(quoteMarks()).toHaveLength(0);
+  });
+
+  it("marks the passage where it finds it, whatever page came with it", async () => {
+    open(REPORT, "Spring brought it back.\0p1");
+    render(<Shell />);
+    await waitFor(() => expect(quoteMarks().length).toBeGreaterThan(0));
+    expect(pageOf(quoteMarks())).toEqual([3]);
+  });
+
   it("jumps again when another quote is asked for in the document that is already open", async () => {
     open(REPORT, "Spring brought it back.");
     render(<Shell />);

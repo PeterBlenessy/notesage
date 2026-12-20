@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, FolderOpen, Plus, FolderPlus, ArrowDownAZ, Clock, LayoutGrid, List, SlidersHorizontal } from "lucide-react";
+import { BookOpen, ChevronLeft, FolderOpen, Plus, FolderPlus, ArrowDownAZ, Clock, LayoutGrid, List, SlidersHorizontal } from "lucide-react";
 import type { FileEntry } from "@/lib/tauri";
 import { iosListDirectory, iosCreateDirectory, iosEnsureDirectory, iosTextPrompt, iosQuickLook, iosOpenSettings, iosReloadLibraryScreens } from "@/lib/ios-api";
 import { toast } from "sonner";
 import { reportActionError } from "@/lib/mobile-action-report";
 import { useMobileStore, resolveFolderView, screenKeyOf } from "@/stores/mobile-store";
+import { usePhoneKnowledgeStore } from "@/stores/phone-knowledge-store";
+import { libraryKeyOf } from "./KnowledgeTopics";
 import { useNativeLibraryFilter } from "@/components/mobile/useNativeLibrary";
 import { stopSpeech, toggleSpeech } from "@/lib/speech-controller";
 import { presentEntryMenu, type EntryActionContext } from "@/lib/mobile-entry-actions";
@@ -101,6 +103,11 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
   const dismissHomeHint = useMobileStore((s) => s.dismissHomeHint);
   const openHomeEditor = useMobileStore((s) => s.openHomeEditor);
   const openAcknowledgements = useMobileStore((s) => s.openAcknowledgements);
+  const openKnowledge = useMobileStore((s) => s.openKnowledge);
+  // Knowledge is offered only when the library holds some: it is made on the
+  // Mac (and is a Labs feature there), so most phones have nothing to show.
+  const knowledgeAvailable = usePhoneKnowledgeStore((s) => s.available) === true;
+  const libraryKey = useMobileStore(libraryKeyOf);
   const notifications = useMobileStore((s) => s.notifications);
   const refreshNotificationStatus = useMobileStore((s) => s.refreshNotificationStatus);
   const requestNotifications = useMobileStore((s) => s.requestNotifications);
@@ -131,6 +138,11 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
   // "Root listing" and "top of the stack" are therefore two questions.
   const atHome = folderStack.length === 0;
   const isRootListing = currentRelPath === "";
+  // One directory listing each time Home comes up: records arrive over
+  // iCloud whenever the Mac has read something.
+  useEffect(() => {
+    if (atHome) void usePhoneKnowledgeStore.getState().check(libraryKey);
+  }, [atHome, libraryKey]);
   // The key under which this SCREEN remembers its scroll offset and view:
   // Home and All Folders must not share one.
   const screenKey = screenKeyOf(folderStack);
@@ -825,6 +837,11 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
           ...(atHome
             ? [{ id: "edit-home", title: t("menu.editHome"), icon: "slider.horizontal.3", sectionBreak: true }]
             : []),
+          // A screen too, and Home only for the same reason as the others:
+          // it is pushed onto Home and the folder trail is not part of it.
+          ...(atHome && knowledgeAvailable
+            ? [{ id: "knowledge", title: t("knowledge.title"), icon: "book.closed" }]
+            : []),
           // Library (root only): where the library is, as a checked row, and
           // the two ways to change it. "Use a different folder…" is the
           // picker; "Switch to Notesage in iCloud" only when a chosen folder
@@ -946,6 +963,7 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
       "img-original": () => setImageMaxPixel("original"),
       "goto-inbox": () => void openInbox(),
       "edit-home": () => openHomeEditor(),
+      knowledge: () => openKnowledge(),
       acknowledgements: () => openAcknowledgements(),
       "notify-badge": () => void toggleNotification("badge"),
       "notify-new": () => void toggleNotification("newItems"),
@@ -1330,6 +1348,11 @@ export function LibraryBrowser({ nativeContent = false }: { nativeContent?: bool
           {atHome && (
             <ChromeButton label={t("menu.editHome")} onClick={() => openHomeEditor()}>
               <SlidersHorizontal strokeWidth={1.5} className="h-4 w-4" />
+            </ChromeButton>
+          )}
+          {atHome && knowledgeAvailable && (
+            <ChromeButton label={t("knowledge.title")} onClick={() => openKnowledge()}>
+              <BookOpen strokeWidth={1.5} className="h-4 w-4" />
             </ChromeButton>
           )}
         </Island>

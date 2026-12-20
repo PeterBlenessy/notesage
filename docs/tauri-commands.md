@@ -1524,6 +1524,8 @@ Conventions: arguments are camelCase on the frontend side (`matchAny`, `newName`
 }
 ```
 
+Two optional fields, written only when they apply and ignored by a build that does not know them: a claim's `"page"` (the 1-based page its quote is on, for a PDF read since pages were noted; `0` is not a page and is dropped when a record is loaded), and the record's `"recognized": true` (the text was recognised in pictures of a scanned PDF's pages, see `knowledge_save_digest`).
+
 `kind` is `html`, `markdown`, `text` or `pdf`. A topic's `kind` is one of `person`, `organization`, `place`, `concept`, `event`, `work`, `other`; anything else is stored as `other`. `start` is the **character offset** (Unicode scalar index: not bytes, not UTF-16 units) of `quote` in the extracted text. `url` is `null` when the source records none. A record written by `knowledge_mark_skipped` has the same shape plus `"skipped": "<reason>"`, with an empty `summary`, `topics` and `claims`; a record without the key is a digest.
 
 **Reconcile.** The database is brought in line with the record files on the first knowledge command after the library roots are known, whenever the library roots differ from the ones it was last reconciled with, and on `knowledge_sync`. Each record file is statted and read only when its modification time changed; rows of a record that is gone are deleted. That is one `stat` per record when nothing changed. A record file is **never deleted or rewritten** by a reconcile. What happens to one that cannot be taken in:
@@ -1556,7 +1558,7 @@ Every folder above a document is asked, up to the filesystem root, with no limit
 
 | Event | Payload | When |
 | --- | --- | --- |
-| `knowledge-changed` | `{ sourceId: string \| null }` | After `knowledge_save_digest` and `knowledge_forget_source` (`sourceId` is the source), and after a `knowledge_sync` that changed something (`sourceId: null`). Also with `sourceId: null` after `knowledge_merge_topics`, `knowledge_rename_topic` and `knowledge_save_topic_check`, and after a `knowledge_unmerge_topic` or `knowledge_clear_topic_check` that removed something. `knowledge_mark_skipped` emits it only when it found that the source already has a digest this Mac had not read yet (`sourceId` is the source); writing a skip marker changes no query result and emits nothing. |
+| `knowledge-changed` | `{ sourceId: string \| null }` | After `knowledge_save_digest` and `knowledge_forget_source` (`sourceId` is the source), and after a `knowledge_sync` that changed something or a `knowledge_forget_folder` that forgot at least one document (`sourceId: null`). Also with `sourceId: null` after `knowledge_merge_topics`, `knowledge_rename_topic` and `knowledge_save_topic_check`, and after a `knowledge_unmerge_topic` or `knowledge_clear_topic_check` that removed something. `knowledge_mark_skipped` emits it only when it found that the source already has a digest this Mac had not read yet (`sourceId` is the source); writing a skip marker changes no query result and emits nothing. |
 
 ### Error prefixes
 
@@ -1599,7 +1601,7 @@ The text the document at `path` is digested from, for the connection in `audienc
 - **HTML** (`.html`, `.htm`): the visible text (`html_text::visible_text`, whitespace collapsed to single spaces). `url` is the page a capture was clipped from (`notesage_capture::article_source_url`, the "Clipped from" footer every capture format writes); `title` is the capture's `<title>`, else the page's `og:title` / `<title>`.
 - **Markdown** (`.md`, `.markdown`, `.mdx`): the raw markdown below the YAML frontmatter block. `title` is resolved the way the index does (frontmatter `title`, first H1, file name without extension); `url` is frontmatter `source_url`.
 - **Text** (`.txt`): the content as it is.
-- **PDF** (`.pdf`): the backend does not extract a PDF's text. The app window reads it with the engine the viewer shows the file with (pdf.js), so that a quote is later found in the viewer by the same reading of the file it was verified against, and a malformed PDF fails in a sandboxed worker instead of in this process. Without `text` the answer has `needsText: true` and an empty `text` (the `id` and `title` are still right: the title is the file name without extension); called again with `text`, it returns that text as it will be shown to the model and verified against: `\r\n` and `\r` become `\n`, NUL and other control characters except tab and newline are removed, and runs of blank lines are reduced to one. `text` is ignored for every other kind.
+- **PDF** (`.pdf`): the backend does not extract a PDF's text. The app window reads it with the engine the viewer shows the file with (pdf.js), so that a quote is later found in the viewer by the same reading of the file it was verified against, and a malformed PDF fails in a sandboxed worker instead of in this process. Without `text` the answer has `needsText: true` and an empty `text` (the `id` and `title` are still right: the title is the file name without extension); called again with `text`, it returns that text as it will be shown to the model and verified against: `\r\n` and `\r` become `\n`, NUL and other control characters except tab and newline are removed, runs of blank lines are reduced to one, and the ends are trimmed. `text` is ignored for every other kind. A form feed (U+000C) in `text` marks the end of a page: `readPdfText` writes one after every page but the last. It is removed like any control character, so it is not in the returned text; `knowledge_save_digest` uses where the marks were to say which page a quote is on.
 
 An HTML file whose first 4096 bytes contain `<meta name="generator" content="Notesage Knowledge export">` is a topic exported from Knowledge (`topicToHtml` writes that line) and is refused with `knowledge:unsupported`: its claims are already in Knowledge, and read back in they would cite the export instead of the documents.
 
@@ -1608,14 +1610,14 @@ At most 60,000 characters are returned, cut at a word; `truncated` says whether 
 ### knowledge_save_digest
 
 ```rust
-async fn knowledge_save_digest(path: String, id: String, digest: DigestInput, text: Option<String>) -> Result<SavedDigest, String>
+async fn knowledge_save_digest(path: String, id: String, digest: DigestInput, text: Option<String>, recognized: Option<bool>) -> Result<SavedDigest, String>
 ```
 
 `DigestInput`: `{ summary, topics: [{ name, kind }], claims: [{ text, quote, topics: [string] }], model }`. `SavedDigest`: `{ id, kept, dropped }`.
 
-Reads the file again, fails with `knowledge:changed` unless its hash is still `id`, extracts the text again and verifies every claim against it. For a PDF the text is the `text` argument, tidied exactly as `knowledge_source_text` tidies it; it is required (`knowledge:no-text` without it) and ignored for every other kind. The file's hash is still checked, so the text cannot be attached to another document — but that it really is this PDF's text is the app window's word. A claim is kept only if its `quote` occurs in the text. Both sides are compared after: collapsing every run of whitespace (including NBSP, narrow NBSP, the zero-width characters U+200B–U+200D and the BOM) to one space; mapping typographic quotes, apostrophes, primes and guillemets to `'` / `"`; mapping hyphen and dash variants and U+2212 to `-`; mapping `…` to `...`; lowercasing. The quote is trimmed, and one pair of wrapping quotation marks and a leading or trailing ellipsis are disregarded. After that it must be 12 to 600 characters long. The first occurrence wins. No Unicode normalisation is applied.
+Reads the file again, fails with `knowledge:changed` unless its hash is still `id`, extracts the text again and verifies every claim against it. For a PDF the text is the `text` argument, tidied exactly as `knowledge_source_text` tidies it; it is required (`knowledge:no-text` without it) and ignored for every other kind. The file's hash is still checked, so the text cannot be attached to another document — but that it really is this PDF's text is the app window's word. `recognized: true` says that text was not the file's own but recognised in pictures of its pages (a scan, see `ocr_recognize_image`); it is stored on the record as `"recognized": true` and returned as `SourceRef.recognized`. It is kept only for a PDF and is `false` when absent. A claim is kept only if its `quote` occurs in the text. Both sides are compared after: collapsing every run of whitespace (including NBSP, narrow NBSP, the zero-width characters U+200B–U+200D and the BOM) to one space; mapping typographic quotes, apostrophes, primes and guillemets to `'` / `"`; mapping hyphen and dash variants and U+2212 to `-`; mapping `…` to `...`; lowercasing. The quote is trimmed, and one pair of wrapping quotation marks and a leading or trailing ellipsis are disregarded. After that it must be 12 to 600 characters long. The first occurrence wins. No Unicode normalisation is applied.
 
-What is stored is never what was submitted: `start` is the offset found here, and `quote` is the exact substring of the source text the match covers (the source's own case, punctuation and line breaks), so the frontend can find it in the document verbatim.
+What is stored is never what was submitted: `start` is the offset found here, and `quote` is the exact substring of the source text the match covers (the source's own case, punctuation and line breaks), so the frontend can find it in the document verbatim. For a PDF each kept claim also gets `page`: 1 plus the number of page marks in `text` at or before the quote's `start` (so page 1 when the text has no marks). A page that begins after the 60,000-character cut is not counted. Other kinds have no `page`.
 
 Limits: `summary` is cut to 1,200 characters; at most 12 topics, each name 1 to 80 characters; a claim's `text` must be 1 to 400 characters; at most 40 claims are kept; at most 6 topics per claim. `dropped` counts every submitted claim that was not kept, whatever the reason. A digest whose claims were all dropped is still saved.
 
@@ -1668,8 +1670,8 @@ async fn knowledge_topic(name: String, audience: Option<Audience>) -> Result<Opt
 
 `TopicPage`: `{ name, kind, claims: [ClaimView], sources: [SourceRef], related: [{ name, kind, shared }], merged: [string], fingerprint, check: TopicCheck | null }`, or `null` when there is no such topic. The name is matched without regard to case or spacing, and a name that was merged away leads to the topic it is part of.
 
-- `ClaimView`: `{ text, quote, start, source: SourceRef }`. Claims are ordered newest source first, then in the order the source's digest lists them.
-- `SourceRef`: `{ id, title, url, kind, digestedAt, path, stale, missing }`; `url` and `path` are `string | null`, and `path` is the absolute path of the document now (see above).
+- `ClaimView`: `{ text, quote, start, page, source: SourceRef }`. `page` is `number | null`: the 1-based page the quote is on, for a PDF whose record says. Claims are ordered newest source first, then in the order the source's digest lists them.
+- `SourceRef`: `{ id, title, url, kind, digestedAt, path, stale, missing, recognized }`; `url` and `path` are `string | null`, and `path` is the absolute path of the document now (see above). `recognized` is true when the source's text was recognised in pictures of a scanned PDF's pages: a quote is then what was recognised, which can differ from the page by a misread letter.
 - `related`: the topics that share at least one source with this one, most shared sources first, at most 20.
 - `merged`: the names that were merged into this topic, alphabetically.
 - `fingerprint`: lowercase hex SHA-256 over one line per claim (`<source id>:<start>:<text>`), sorted. It identifies this exact set of claims and is what `knowledge_save_topic_check` takes back.
@@ -1691,7 +1693,7 @@ How many of the topic's sources `audience` may not be given. The frontend asks b
 async fn knowledge_for_source(path: String) -> Result<Option<SourceDigest>, String>
 ```
 
-The digest of the document at `path`, or `null`. `SourceDigest`: `{ source: SourceRef, summary, topics: [{ name, kind }], claims: [{ text, quote, start, topics }], dropped, model }`.
+The digest of the document at `path`, or `null`. `SourceDigest`: `{ source: SourceRef, summary, topics: [{ name, kind }], claims: [{ text, quote, start, topics, page? }], dropped, model }` (`page` is present only on a claim that has one).
 
 Looked up by the file's current content hash (from the index when the index row is current for the file, else by hashing it), which finds the digest of a moved or renamed document; then by the path a record was made for, which finds the digest of an earlier version of an edited document (`source.stale` is then `true`). `source.path` is the path that was asked for.
 
@@ -1709,9 +1711,50 @@ The batch form for list rows: an object keyed by the given path, with an entry o
 async fn knowledge_search(query: String, limit: u32, match_any: Option<bool>, audience: Option<Audience>) -> Result<Vec<ClaimHit>, String>
 ```
 
-Full-text search over the claims (their text, their quote and their source's title), best match first (bm25). The query follows the rules of `index_search_content`: every word must match, the last one as a prefix. With `matchAny: true` one word is enough (the first 24 distinct words of two or more characters are used) and claims matching more of them come first, which is what a question asked in a sentence needs. An empty or blank query returns an empty list. `ClaimHit`: `{ text, quote, start, topics: [string], source: SourceRef }`; `topics` are the topics as they are after merges.
+Full-text search over the claims (their text, their quote and their source's title), best match first (bm25). The query follows the rules of `index_search_content`: every word must match, the last one as a prefix. With `matchAny: true` one word is enough (the first 24 distinct words of two or more characters are used) and claims matching more of them come first, which is what a question asked in a sentence needs. An empty or blank query returns an empty list. `ClaimHit`: `{ text, quote, start, page, topics: [string], source: SourceRef }`; `page` as in `ClaimView`; `topics` are the topics as they are after merges.
 
 With `audience` (the results are going to a model), claims from documents in a project locked to another connection are left out **after** the search, so fewer than `limit` may come back.
+
+### knowledge_search_meaning
+
+```rust
+async fn knowledge_search_meaning(query: String, limit: u32, audience: Option<Audience>) -> Result<Vec<ClaimHit>, String>
+```
+
+The claims that say something like `query`, most alike first: found by comparing vectors a model on this machine makes of the query and of each claim's text, not by shared words (docs/features/knowledge.md § "Search by meaning"). Defined in `knowledge::meaning`, desktop only. Returns an empty list while the model is not downloaded, for a blank query, and for claims that have not been prepared yet. A claim is a result when it is at least the model's floor like the query (0.35) and at least half as alike as the best result. `limit` is capped at 50. `ClaimHit` and `audience` are as in `knowledge_search`, with one difference: with an `audience`, claims from locked projects are dropped **before** the results are chosen (from the best 500 over the floor), so a withheld claim decides neither the "half as alike as the best" cut nor the limit. The first call after a pause loads the model (about a second); it is unloaded after five minutes without use.
+
+### knowledge_meaning_status
+
+```rust
+async fn knowledge_meaning_status() -> Result<MeaningStatus, String>
+```
+
+`MeaningStatus`: `{ model: { id, name, sizeBytes, licence, source }, installed, downloading, preparing, prepared, total }`. `installed` is true when each of the model's files is on disk with its catalogue size. `prepared` / `total` count distinct claim texts that have a vector / that exist; both are 0 before the library is known, and `prepared` is 0 without the model. Reads no model and loads nothing.
+
+### knowledge_meaning_download / knowledge_meaning_cancel_download
+
+```rust
+async fn knowledge_meaning_download() -> Result<(), String>
+async fn knowledge_meaning_cancel_download() -> Result<bool, String>
+```
+
+Downloads the files of the model that are missing, into `~/.notesage/knowledge-models/<model id>/`, from the pinned Hugging Face revision in the catalogue. Each file is resumed if a partial one is there, and accepted only with the catalogue's size and SHA-256. The request is sent through the Hugging Face account plumbing (`hf_account`), so a signed-in user's token goes to Hugging Face's own host and nowhere else. Emits `knowledge-meaning-download-progress` (`{ downloaded, total }`, bytes over all files). Resolves when the model is complete and then starts preparing the claims. A second call while one is running is refused. Cancelling makes the running call reject with `Download cancelled`; `knowledge_meaning_cancel_download` returns whether there was a download to cancel.
+
+### knowledge_meaning_prepare
+
+```rust
+async fn knowledge_meaning_prepare() -> Result<bool, String>
+```
+
+Makes sure every claim has a vector, on a background thread; returns whether a preparation is running afterwards (`false` without the model). Also started by the backend after every `knowledge-changed` and after a download, so the app calls it once, at launch. Only texts without a vector are run, 16 at a time, each batch saved as it is made. Emits `knowledge-meaning-progress` (`{ preparing, prepared, total }`) per batch and once at the end with `preparing: false`. A claim the model fails on is skipped, counted in the log (never its text), and tried again on the next pass.
+
+### knowledge_meaning_remove
+
+```rust
+async fn knowledge_meaning_remove() -> Result<(), String>
+```
+
+Deletes the model's files, partial downloads and the vector store (`~/.notesage/knowledge-vectors.db`), after stopping a running preparation: it waits up to 20 s for the batch in hand, and is refused with a plain message if that has not ended by then. Refused while a download is running. While it runs, `knowledge_search_meaning` answers with an empty list, and `knowledge_meaning_download` and `knowledge_meaning_prepare` do not start (the download is refused with "The model is in use…"; prepare returns `false`). Emits `knowledge-meaning-progress` with zeros. Nothing in the library or in `knowledge.db` is touched.
 
 ### knowledge_forget_source
 
@@ -1719,7 +1762,34 @@ With `audience` (the results are going to a model), claims from documents in a p
 async fn knowledge_forget_source(id: String) -> Result<(), String>
 ```
 
-Deletes the record file with this id under every library root, and its rows; topics left without a source are deleted. Works on a skip marker and on an unreadable record like on any other. The source is a candidate again afterwards. Emits `knowledge-changed`.
+Deletes the record file with this id under every library root, and its rows; topics left without a source are deleted. Works on a skip marker and on an unreadable record like on any other. On the desktop it also deletes, in the same call, the search-by-meaning vectors of the source's claim texts that no other source still has. The source is a candidate again afterwards. Emits `knowledge-changed`.
+
+### knowledge_folder_sources / knowledge_forget_folder
+
+```rust
+async fn knowledge_folder_sources(folder: String) -> Result<u32, String>
+async fn knowledge_forget_folder(folder: String) -> Result<u32, String>
+```
+
+For a folder the user leaves out of the reading (`CandidateOptions.exclude`). `folder` is an absolute path; a trailing slash is ignored. A path that is not absolute, or is the filesystem root, is refused with a plain message.
+
+`knowledge_folder_sources` returns how many digested sources have their document inside `folder` (at any depth): judged by where the document is **now** (so a capture filed into the folder after it was read counts), or, for a document that cannot be found, by the absolute path it had when it was read. A folder beside it whose name merely begins the same (`Diary-notes` for `Diary`) does not count. Skip markers are not counted.
+
+`knowledge_forget_folder` forgets each of those sources as `knowledge_forget_source` does and returns how many were forgotten. If one fails the others are still forgotten (their vectors too) and the call returns that error. Emits `knowledge-changed` (`sourceId: null`) when at least one was forgotten, also when the call then returns an error. The documents are candidates again afterwards unless the folder is in `exclude`.
+
+### knowledge_topic_map
+
+```rust
+async fn knowledge_topic_map(max_topics: u32, max_links: u32) -> Result<TopicMap, String>
+```
+
+What the map on the Knowledge screen is drawn from. Frontend arguments: `maxTopics`, `maxLinks`. `TopicMap`: `{ topics: [TopicSummary], links: [{ a, b, shared }], totalTopics, totalLinks }`.
+
+- `topics`: the `max_topics` most used topics, in the order of `knowledge_topics`. `max_topics` is clamped to 1–400.
+- `links`: among those topics, every pair that shares at least one source; `shared` is how many. Most shared first, then by the two topics' positions in `topics`; at most `max_links` (4,000 at the very most). `a` is the more used topic of the two.
+- `totalTopics`: how many topics there are in all. `totalLinks`: how many links there are among the listed `topics` (not among all topics). Both are there so the picture can say what it leaves out.
+
+No model is involved and nothing is inferred: a link is two topics filed under the same source. It takes no `audience`: it is for the user's screen and nothing is held back.
 
 ### knowledge_merge_topics / knowledge_unmerge_topic
 
@@ -1773,6 +1843,30 @@ What in the knowledge needs looking at. Reads no document: where a source is now
 - `duplicates`: `[{ keep, merge, reason }]`, at most 50: topics that are probably one thing under two names, among the 1,500 most used. `keep` is the more used of the two. Nothing is merged by this; it is a list to show a person. `reason` is the rule that matched: `spelling` (the same letters and digits once case, accents, spaces and punctuation are ignored, or one or two letters apart in a long name), `plural` (a final "s" or "es"), `word-order`, or `acronym` (one name is the initials of the other).
 - `merges`: `[{ name, into }]`: the merges that were made.
 - `disagreements`: `[{ topic, count, checkedAt, outdated }]`: topics whose stored check has at least one pair still standing, or is out of date; most pairs first.
+
+## Text Recognition (scanned pages)
+
+Located in `src-tauri/src/commands/ocr.rs`. Registered in the desktop handler list only. Used by Knowledge to read a scanned PDF: the app window draws each page with pdf.js (`src/lib/knowledge/pdf-ocr.ts`) and hands the picture over.
+
+### ocr_available
+
+```rust
+fn ocr_available() -> bool
+```
+
+Whether this build can recognise text in an image: `true` on macOS, `false` elsewhere. The frontend asks once per launch and shows the "Scanned PDFs" switch only when it is `true`.
+
+### ocr_recognize_image
+
+```rust
+async fn ocr_recognize_image(image_base64: String) -> Result<String, String>
+```
+
+The text in one image, as lines top to bottom joined with `\n` (each trimmed, blank ones left out). Empty when the picture has no text. Frontend argument: `imageBase64`, the base64 of an **encoded image file** (PNG or JPEG), not raw pixels.
+
+- macOS: Apple's Vision framework (`VNRecognizeTextRequest`, accurate level, language correction on, language detected automatically), the best candidate of each line. It runs on the Mac with the recogniser that ships with macOS; nothing is downloaded or sent anywhere. Runs on a blocking thread.
+- Other systems: `Err("Text recognition is only available on macOS")`.
+- Refused before or after decoding: base64 that is not valid, an empty image, and an image file larger than 24 MiB (`"The image is too large for text recognition"`). An image Vision cannot read is an error (`"Text recognition failed: …"`), not a crash.
 
 ## Meeting Recording Operations
 

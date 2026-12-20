@@ -27,6 +27,11 @@ links and documents. PRD:
   ~10 s on a 113-page PDF; base64 with native `Uint8Array.fromBase64` decoding
   brings a 10 MB PDF to ~0.5 s. EPUB/DOCX/PPTX show an "open on your Mac"
   state in v1.
+- **Read what the Mac has noted (Knowledge).** When the library holds
+  Knowledge records — written by the desktop app's Labs feature — Home's `…`
+  menu offers "Knowledge": the topics, and for each topic what the documents
+  say about it, with the quoted passage and the document. Read-only; see
+  "Knowledge: the Mac's notes, read on the phone" below.
 - **Listen to a saved article** (#833). "Lyssna"/"Listen" in the reader's
   overflow menu reads the article aloud with `AVSpeechSynthesizer`, with a
   transport (back / play-pause / forward / speed / stop) and a paragraph
@@ -560,6 +565,78 @@ precondition and nothing checks the UI honours it.
 : [])`.** If a future screen genuinely needs to be reachable from a folder, the
 fix is to make `deriveNavStack` preserve the trail under it — not to offer it
 and hope.
+
+Knowledge is a third screen of this kind (`atHome && knowledgeAvailable`), with
+one difference: things nest inside it. See the next section.
+
+## Knowledge: the Mac's notes, read on the phone
+
+The desktop app's Knowledge feature (Labs — `docs/features/knowledge.md`)
+reads documents and writes what they say as record files inside the library.
+The phone shows those records. It reads no document for Knowledge, calls no
+model, and writes nothing under `.notesage/knowledge/`.
+
+**Reached from Home, only when there is something to show.** Each time Home
+comes up, `phone-knowledge-store.check` lists
+`.notesage/knowledge/sources/` once; with at least one record file
+(`<64 hex>.json`) the `…` menu gets a "Knowledge" row (and the web-fallback
+chrome a button). There is no flag on the phone: the feature is switched on
+on the Mac, and a library no Mac has read in shows no row.
+
+**No database.** The Mac keeps a derived SQLite database; the phone builds the
+same topics in memory from the files (`buildKnowledge` in
+`src/lib/knowledge/phone-knowledge.ts`, pure and unit-tested against the
+backend's rules):
+
+- a topic is its name without regard to case or spacing;
+- merges (`.notesage/knowledge/aliases/`) are followed, chains and rings
+  included, and a spelling the user chose is the one shown;
+- every record is held to a digest's limits before anything is taken from it
+  (12 topics, 40 claims, the length caps) — records arrive from another
+  device and are not trusted to fit;
+- a record this build does not understand — not JSON, an `id` that is not
+  the file's name, a newer `version` — is left out and counted, never
+  guessed at. A record that only marks a document as set aside adds nothing.
+
+**Reading the files** (`src/stores/phone-knowledge-store.ts`). Six files at a
+time over the native bridge (`iosReadFile`). A file that was read is
+remembered for as long as its modification time stays the same, so coming
+back to the screen costs two directory listings. A file that is still in
+iCloud has its download asked for (`iosEnsureDownloaded`) and is counted as
+waiting; it is tried again on the next load. Everything remembered is dropped
+when the library changes (`libraryKeyOf`), so one library's records are never
+shown for another.
+
+**The two screens** are web-rendered with the native back/title chrome, like
+Edit Home (`KnowledgeTopics.tsx`, `KnowledgeTopicPage.tsx`):
+
+- *Topics*: most used first — by documents, then claims, then name — each
+  with its kind and counts. The search field narrows the list by name. Above
+  it: how many documents this comes from, how many record files are still
+  downloading, and how many could not be read on this phone.
+- *A topic*: its claims, each with its quote ("p. N" after it for a PDF) and
+  a link to the document; the documents, newest first; "Also called" for
+  merged names; and up to 20 topics found in the same documents.
+
+**A document opens from its beginning.** The reader cannot be sent to a
+passage, which is why the passage is printed on the topic page. Only a
+recorded path that is relative and has no `..` is followed
+(`confinedPath`); any other is shown as "Not in this library" and is not a
+button.
+
+**Navigation.** `deriveNavStack` pushes `/knowledge` onto Home in place of
+the folder trail, a topic as `/knowledge/<name>` above it, and a document
+opened from a topic above that. Back goes document → topic → list → Home.
+Going from one topic to a related one replaces the topic page, so Back
+returns to the list, not through every topic visited. Entering a folder from
+anywhere else, or changing the library, leaves Knowledge
+(`mobile-store.ts`). The list remembers its scroll position for the session
+when a topic is opened from the unfiltered list.
+
+**Not on the phone:** the Review list, the map, merging or renaming topics,
+stored disagreement checks (`checks/` is not read), a search over claims,
+the reading switches and limits, and whether a document has changed or moved
+since it was read.
 
 ## Long-press actions (#680)
 
@@ -1641,6 +1718,8 @@ bad voice" and falls back — selection is verifiable, audible output is not.
   code and the mobile reader mounts no node-views. Mermaid DOES render (see
   above); callouts, tables, task lists and syntax highlighting render too.
 - No editing, no AI, no SQLite index, no Android. See the PRD's "Out of Scope".
+- Knowledge is read-only and opens a document from its beginning, not at the
+  quoted passage. See "Knowledge: the Mac's notes, read on the phone".
 
 ## Key files
 
@@ -1649,6 +1728,10 @@ bad voice" and falls back — selection is verifiable, audible output is not.
 | `src/lib/platform.ts` | `isIos()` / `isMobile()` root-shell selection |
 | `src/MobileApp.tsx` | iOS root — grant-gated screen switch |
 | `src/components/mobile/Onboarding.tsx` | One-time permission / re-grant screen |
+| `src/components/mobile/KnowledgeTopics.tsx`, `KnowledgeTopicPage.tsx` | Knowledge on the phone: the topics, and one topic's claims, documents and related topics |
+| `src/lib/knowledge/phone-knowledge.ts` | Record and merge files into topics, in memory, by the desktop backend's rules (pure) |
+| `src/stores/phone-knowledge-store.ts` | Reads the record files over the bridge; remembers them by modification time; never writes |
+| `src/components/mobile/nav-stack.ts` | The native navigation stack derived from store state, Knowledge's two screens included |
 | `src/lib/home-file.ts` | `.notesage/home.json`: the folders Home shows (format, defaults, compaction, `HOME_KEY`) |
 | `src/components/mobile/HomeFolders.tsx` | Edit Home — a switch per root folder |
 | `src/components/mobile/LibraryBrowser.tsx` + `useNativeLibrary.ts` | Home's last row ("All folders", pushes the full root listing as a level) and the one-time hint under a not-yet-curated Home — both now rendered here; the former `AllFoldersRow.tsx` / `HomeHint.tsx` components are gone |

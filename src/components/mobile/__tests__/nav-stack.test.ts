@@ -3,6 +3,8 @@ import { describe, it, expect } from "vitest";
 
 import { HOME_EDITOR_KEY,
   ACKNOWLEDGEMENTS_KEY,
+  KNOWLEDGE_KEY,
+  knowledgeTopicScreenId,
   deriveNavStack,
   diffNavStack,
   documentScreenId,
@@ -24,6 +26,9 @@ const ROOT = {
   rootTitle: "Notesage",
   homeEditorTitle: "Edit Home",
   acknowledgementsTitle: "Acknowledgements",
+  knowledgeTitle: "Knowledge",
+  knowledgeOpen: false,
+  knowledgeTopic: null,
 };
 const base = {
   folderStack: [],
@@ -162,6 +167,8 @@ describe("storeStateForScreen", () => {
       closesDoc: true,
       closesHomeEditor: true,
       closesAcknowledgements: true,
+      closesKnowledge: true,
+      closesKnowledgeTopic: true,
     });
   });
 
@@ -172,6 +179,8 @@ describe("storeStateForScreen", () => {
       closesDoc: true,
       closesHomeEditor: true,
       closesAcknowledgements: true,
+      closesKnowledge: true,
+      closesKnowledgeTopic: true,
     });
   });
 
@@ -183,6 +192,8 @@ describe("storeStateForScreen", () => {
       closesDoc: false,
       closesHomeEditor: true,
       closesAcknowledgements: true,
+      closesKnowledge: true,
+      closesKnowledgeTopic: true,
     });
   });
 
@@ -210,6 +221,9 @@ describe("a saved article's screen title", () => {
       rootTitle: "Notesage",
       homeEditorTitle: "Edit Home",
       acknowledgementsTitle: "Acknowledgements",
+      knowledgeTitle: "Knowledge",
+      knowledgeOpen: false,
+      knowledgeTopic: null,
     });
     expect(screens[screens.length - 1].title).toBe("Reading on purpose");
   });
@@ -224,6 +238,9 @@ describe("a saved article's screen title", () => {
       rootTitle: "Notesage",
       homeEditorTitle: "Edit Home",
       acknowledgementsTitle: "Acknowledgements",
+      knowledgeTitle: "Knowledge",
+      knowledgeOpen: false,
+      knowledgeTopic: null,
     });
     expect(screens[screens.length - 1].title).toBe("Alpha.md");
   });
@@ -244,6 +261,9 @@ describe("Home and All Folders are both the root, and must not share an id", () 
       rootTitle: "Notesage",
       homeEditorTitle: "Edit Home",
       acknowledgementsTitle: "Acknowledgements",
+      knowledgeTitle: "Knowledge",
+      knowledgeOpen: false,
+      knowledgeTopic: null,
     });
     expect(screens.map((s) => s.id)).toEqual([HOME_KEY, ""]);
     expect(HOME_KEY.startsWith("/")).toBe(true);
@@ -295,9 +315,100 @@ describe("Home and All Folders are both the root, and must not share an id", () 
       rootTitle: "Notesage",
       homeEditorTitle: "Edit Home",
       acknowledgementsTitle: "Acknowledgements",
+      knowledgeTitle: "Knowledge",
+      knowledgeOpen: false,
+      knowledgeTopic: null,
     });
     expect(storeStateForScreen(screens, HOME_KEY)?.folderDepth).toBe(0);
     expect(storeStateForScreen(screens, "")?.folderDepth).toBe(1);
   });
 });
 
+
+describe("Knowledge, and what nests inside it", () => {
+  const topic = knowledgeTopicScreenId("Solar power");
+  const doc = { relPath: "Inbox/sun.html", name: "sun.html", title: "The sun" };
+
+  it("is pushed from Home, with a topic above it and a document above that", () => {
+    expect(deriveNavStack({ ...base, knowledgeOpen: true })).toEqual([
+      { id: HOME_KEY, title: "Notesage" },
+      { id: KNOWLEDGE_KEY, title: "Knowledge" },
+    ]);
+    expect(deriveNavStack({ ...base, knowledgeOpen: true, knowledgeTopic: "Solar power", openDoc: doc })).toEqual([
+      { id: HOME_KEY, title: "Notesage" },
+      { id: KNOWLEDGE_KEY, title: "Knowledge" },
+      { id: topic, title: "Solar power" },
+      { id: documentScreenId(doc.relPath), title: "The sun" },
+    ]);
+  });
+
+  it("takes the place of the folder trail rather than sitting on it", () => {
+    const screens = deriveNavStack({ ...base, knowledgeOpen: true, folderStack: [folder("Inbox")] });
+    expect(screens.map((s) => s.id)).toEqual([HOME_KEY, KNOWLEDGE_KEY]);
+  });
+
+  it("goes from one topic to another as one pop and one push", () => {
+    const from = deriveNavStack({ ...base, knowledgeOpen: true, knowledgeTopic: "Solar power" });
+    const to = deriveNavStack({ ...base, knowledgeOpen: true, knowledgeTopic: "Wind power" });
+    expect(diffNavStack(from, to)).toEqual({
+      pops: 1,
+      pushes: [{ id: knowledgeTopicScreenId("Wind power"), title: "Wind power" }],
+    });
+  });
+
+  it("keeps a topic named like a screen apart from that screen", () => {
+    // No name can produce the list's own id: the name is behind a second slash.
+    expect(knowledgeTopicScreenId("")).not.toBe(KNOWLEDGE_KEY);
+    expect(knowledgeTopicScreenId("home")).not.toBe(HOME_KEY);
+  });
+
+  const full = deriveNavStack({ ...base, knowledgeOpen: true, knowledgeTopic: "Solar power", openDoc: doc });
+
+  it("returns from a document to the topic it was opened from", () => {
+    expect(storeStateForScreen(full, topic)).toMatchObject({
+      closesDoc: true,
+      closesKnowledge: false,
+      closesKnowledgeTopic: false,
+      folderDepth: 0,
+    });
+  });
+
+  it("returns from a topic to the list, and from the list to Home", () => {
+    expect(storeStateForScreen(full, KNOWLEDGE_KEY)).toMatchObject({
+      closesDoc: true,
+      closesKnowledge: false,
+      closesKnowledgeTopic: true,
+      folderDepth: 0,
+    });
+    expect(storeStateForScreen(full, HOME_KEY)).toMatchObject({
+      closesDoc: true,
+      closesKnowledge: true,
+      closesKnowledgeTopic: true,
+      folderDepth: 0,
+    });
+  });
+
+  it("does not count its screens as folder levels", () => {
+    const linked = deriveNavStack({
+      ...base,
+      knowledgeOpen: true,
+      knowledgeTopic: "Solar power",
+      docStack: [doc],
+      openDoc: { relPath: "Notes/wind.md", name: "wind.md" },
+    });
+    expect(storeStateForScreen(linked, documentScreenId(doc.relPath))).toMatchObject({
+      folderDepth: 0,
+      docTrail: 0,
+      closesDoc: false,
+      closesKnowledge: false,
+      closesKnowledgeTopic: false,
+    });
+  });
+
+  it("says nothing is to be shut in Knowledge when it was never open", () => {
+    const plain = deriveNavStack({ ...base, folderStack: [folder("Inbox")] });
+    // Both are true and harmless: the hook only acts on them when the store
+    // has Knowledge open.
+    expect(storeStateForScreen(plain, "Inbox")).toMatchObject({ folderDepth: 1, closesKnowledge: true });
+  });
+});

@@ -84,6 +84,9 @@ pub mod constants;
 pub mod credentials;
 pub mod web_search;
 pub mod fonts;
+/// Text recognition for scanned pages (Vision, macOS).
+#[cfg(desktop)]
+pub mod ocr;
 pub mod link_preview;
 pub mod net_guard;
 pub mod process_guard;

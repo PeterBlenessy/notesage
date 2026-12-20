@@ -49,6 +49,8 @@ export function useNativeNavShell(active: boolean): void {
   const openDoc = useMobileStore((s) => s.openDoc);
   const homeEditorOpen = useMobileStore((s) => s.homeEditorOpen);
   const acknowledgementsOpen = useMobileStore((s) => s.acknowledgementsOpen);
+  const knowledgeOpen = useMobileStore((s) => s.knowledgeOpen);
+  const knowledgeTopic = useMobileStore((s) => s.knowledgeTopic);
   // The root's title is the library's own name — what the breadcrumb shows
   // today, so the bar reads the same as the chrome it replaces.
   const rootTitle = useMobileStore((s) => s.libraryName) || "Notesage";
@@ -141,6 +143,8 @@ export function useNativeNavShell(active: boolean): void {
       openDoc,
       homeEditorOpen,
       acknowledgementsOpen,
+      knowledgeOpen,
+      knowledgeTopic,
       rootTitle,
       // `home.editTitle`, not `menu.editHome`: the MENU row ends in an
       // ellipsis because it opens something, and a screen you have already
@@ -148,6 +152,7 @@ export function useNativeNavShell(active: boolean): void {
       // screen that draws itself uses the same key.
       homeEditorTitle: t("home.editTitle"),
       acknowledgementsTitle: t("acknowledgements.title"),
+      knowledgeTitle: t("knowledge.title"),
     });
     if (reconciling.current) {
       rerun.current = true;
@@ -198,6 +203,8 @@ export function useNativeNavShell(active: boolean): void {
     openDoc,
     homeEditorOpen,
     acknowledgementsOpen,
+    knowledgeOpen,
+    knowledgeTopic,
     rootTitle,
     reconcileTick,
   ]);
@@ -226,6 +233,7 @@ export function useNativeNavShell(active: boolean): void {
           if (store.openDoc) store.closeDocument();
           if (store.homeEditorOpen) store.closeHomeEditor();
           if (store.acknowledgementsOpen) store.closeAcknowledgements();
+          if (store.knowledgeOpen) store.closeKnowledge();
           store.goToDepth(0);
         } finally {
           applyingPop.current = false;
@@ -250,6 +258,8 @@ export function useNativeNavShell(active: boolean): void {
           if (store.acknowledgementsOpen && target.closesAcknowledgements) {
             store.closeAcknowledgements();
           }
+          if (store.knowledgeOpen && target.closesKnowledge) store.closeKnowledge();
+          else if (store.knowledgeTopic !== null && target.closesKnowledgeTopic) store.closeKnowledgeTopic();
           store.goToDepth(target.folderDepth);
         } else {
           // Back to a document in the link trail. `goBack` walks it one step

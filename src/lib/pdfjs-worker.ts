@@ -8,8 +8,9 @@
  * whole UI (spinner included) for the entire parse of a large document.
  * Fetching the bundled worker script and handing pdf.js a blob: URL sidesteps
  * the scheme restriction (`worker-src blob:` is already in the CSP). Falls
- * back to the direct URL where fetch fails (dev server, tests) — those
- * contexts spawn workers from http(s) fine.
+ * back to the direct URL where fetch fails, and where what is fetched cannot
+ * run from a blob (the dev server's rewritten script) — those contexts spawn
+ * workers from http(s) fine.
  *
  * This module does NOT import pdf.js: the caller passes the library it
  * loaded, so a module that only loads pdf.js on demand can depend on this one
@@ -17,6 +18,10 @@
  * is an asset reference (a string), not an import.
  */
 const pdfWorkerUrl = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
+
+/** A script that begins by importing something by absolute path. */
+const IMPORTS_BY_PATH = /^\s*import\b[^;]*?["']\//;
+const HEAD_BYTES = 512;
 
 /** The part of the pdf.js module this needs. */
 export interface PdfjsWorkerHost {
@@ -38,6 +43,13 @@ export function ensurePdfWorker(pdfjs: PdfjsWorkerHost): Promise<void> {
     .then(async (res) => {
       if (!res.ok) return;
       const blob = await res.blob();
+      // The dev server hands the script over rewritten, importing its own
+      // client by path ("/@vite/client"). A blob: URL has no base to resolve
+      // a path against, so that script cannot run from one — and pdf.js's
+      // fallback imports the same URL and fails the same way, leaving no PDF
+      // openable at all. Keep the direct URL: the dev server is http, where
+      // a worker spawns from it fine. The bundled script imports nothing.
+      if (IMPORTS_BY_PATH.test(await blob.slice(0, HEAD_BYTES).text())) return;
       workerSrc = URL.createObjectURL(new Blob([blob], { type: "text/javascript" }));
     })
     .catch(() => {});

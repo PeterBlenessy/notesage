@@ -18,11 +18,19 @@ vi.mock("@/lib/knowledge/pdf-text", () => ({
   readPdfText: (path: string) => readPdfText(path),
 }));
 
+const readScannedPdfText = vi.fn<(path: string) => Promise<string>>();
+vi.mock("@/lib/knowledge/pdf-ocr", () => ({
+  readScannedPdfText: (path: string) => readScannedPdfText(path),
+}));
+
 import {
   DEFAULT_DAILY_LIMIT,
   DEFAULT_SCOPE,
   digestScope,
+  excludeProblem,
+  isInsideFolder,
   localDay,
+  MAX_EXCLUDED_FOLDERS,
   MAX_DAILY_LIMIT,
   NOT_READY_RETRY_MS,
   NOTE_SETTLE_SECS,
@@ -91,9 +99,10 @@ describe("knowledge-digest-store", () => {
     useKnowledgeDigestStore.setState({
       autoProcess: true, dailyLimit: DEFAULT_DAILY_LIMIT, usage: { day: localDay(), count: 0 },
       status: "idle", current: null, pending: 0, savedThisSession: 0, lastError: null, retryAt: 0,
-      gaveUp: 0, ...DEFAULT_SCOPE,
+      gaveUp: 0, excludedFolders: [], ocrAvailable: null, scansRetried: false, ...DEFAULT_SCOPE,
     });
     readPdfText.mockReset();
+    readScannedPdfText.mockReset();
     useFlagStore.setState({ enabled: ["knowledge"] });
     useInboxStore.setState({ dir: DIR });
     route(connection);
@@ -304,7 +313,7 @@ describe("knowledge-digest-store", () => {
     });
 
     it("adds the recordings and the library around the Inbox when switched on", () => {
-      const everything = digestScope(DIR, { includeTranscripts: true, includeLibrary: true, includePdfs: false }, "c1");
+      const everything = digestScope(DIR, { ...DEFAULT_SCOPE, includeTranscripts: true, includeLibrary: true, includePdfs: false }, "c1");
       expect(everything.folders).toEqual([
         { path: DIR },
         { path: "/lib/Recordings", onlyTranscripts: true, settleSecs: TRANSCRIPT_SETTLE_SECS },
@@ -318,7 +327,7 @@ describe("knowledge-digest-store", () => {
       expect(transcripts.options.connection).toBeNull();
 
       // A folder that is not an Inbox has no library to widen to.
-      const odd = digestScope("/somewhere/else", { includeTranscripts: true, includeLibrary: true, includePdfs: true }, "c1");
+      const odd = digestScope("/somewhere/else", { ...DEFAULT_SCOPE, includeTranscripts: true, includeLibrary: true, includePdfs: true }, "c1");
       expect(odd.folders).toEqual([{ path: "/somewhere/else" }]);
     });
 
@@ -357,6 +366,245 @@ describe("knowledge-digest-store", () => {
       expect(saved).toHaveLength(1);
       expect(saved[0]?.text).toBe(TEXT);
       expect(completeOnce.mock.calls[0][0]).toContain(QUOTE);
+      // It had text of its own.
+      expect(saved[0]?.recognized).toBe(false);
+      expect(readScannedPdfText).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("scanned PDFs", () => {
+    const scan: KnowledgeCandidate = { path: `${DIR}/scan.pdf`, title: "scan", kind: "pdf", id: "hash-scan", size: 9, modifiedMs: 1 };
+
+    /** A backend with one scan waiting; `ocr` is what the system says it can do. */
+    function scanBackend(ocr: boolean | "broken") {
+      let waiting = [scan];
+      const saved: Array<Record<string, unknown> | undefined> = [];
+      const skipped: unknown[] = [];
+      const asked: string[] = [];
+      setMockInvokeHandler("ocr_available", () => {
+        asked.push("ocr_available");
+        if (ocr === "broken") throw new Error("no such command");
+        return ocr;
+      });
+      setMockInvokeHandler("knowledge_health", () => {
+        asked.push("knowledge_health");
+        return { withoutClaims: [], skipped: [], duplicates: [], merges: [], disagreements: [] };
+      });
+      setMockInvokeHandler("knowledge_candidates", () => waiting);
+      setMockInvokeHandler("knowledge_topic_names", () => []);
+      setMockInvokeHandler("knowledge_source_text", (args) => ({
+        id: scan.id, path: scan.path, title: "scan", url: null, kind: "pdf",
+        text: typeof args?.text === "string" ? args.text.replace(/\f/g, "") : "",
+        truncated: false, needsText: typeof args?.text !== "string",
+      }));
+      setMockInvokeHandler("knowledge_save_digest", (args) => {
+        saved.push(args);
+        waiting = [];
+        return { id: scan.id, kept: 1, dropped: 0 };
+      });
+      setMockInvokeHandler("knowledge_mark_skipped", (args) => {
+        skipped.push(args?.reason);
+        waiting = [];
+        return undefined;
+      });
+      // No text layer: page marks only.
+      readPdfText.mockResolvedValue("\f\f");
+      return { saved, skipped, asked };
+    }
+
+    it("reads a scan by text recognition where the system can, and says so with the digest", async () => {
+      const { saved, skipped } = scanBackend(true);
+      const recognised = `${TEXT}\f\n\nSecond page.`;
+      readScannedPdfText.mockResolvedValue(recognised);
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(readScannedPdfText).toHaveBeenCalledWith(scan.path);
+      expect(skipped).toEqual([]);
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ text: recognised, recognized: true });
+      expect(completeOnce.mock.calls[0][0]).toContain(QUOTE);
+      expect(useKnowledgeDigestStore.getState().ocrAvailable).toBe(true);
+    });
+
+    it("sets a scan aside where the system cannot recognise text, or cannot say", async () => {
+      for (const ocr of [false, "broken"] as const) {
+        useKnowledgeDigestStore.setState({ ocrAvailable: null });
+        const { saved, skipped } = scanBackend(ocr);
+        await useKnowledgeDigestStore.getState().run();
+        expect(skipped).toEqual(["no-text"]);
+        expect(saved).toEqual([]);
+        expect(useKnowledgeDigestStore.getState().ocrAvailable).toBe(false);
+      }
+      expect(readScannedPdfText).not.toHaveBeenCalled();
+      expect(completeOnce).not.toHaveBeenCalled();
+    });
+
+    it("leaves scans alone when they are switched off, without even asking the system", async () => {
+      const { skipped, asked } = scanBackend(true);
+      useKnowledgeDigestStore.setState({ includeScans: false });
+      await useKnowledgeDigestStore.getState().run();
+      expect(skipped).toEqual(["no-text"]);
+      expect(asked).toEqual([]);
+      expect(readScannedPdfText).not.toHaveBeenCalled();
+    });
+
+    it("leaves the next scan alone when scans are switched off while a pass is running", async () => {
+      const { saved, skipped } = scanBackend(true);
+      const second = { ...scan, path: `${DIR}/scan-2.pdf`, id: "hash-scan-2" };
+      let waiting = [scan, second];
+      setMockInvokeHandler("knowledge_candidates", () => waiting);
+      setMockInvokeHandler("knowledge_source_text", (args) => {
+        const which = args?.path === second.path ? second : scan;
+        return {
+          id: which.id, path: which.path, title: "scan", url: null, kind: "pdf",
+          text: typeof args?.text === "string" ? args.text.replace(/\f/g, "") : "",
+          truncated: false, needsText: typeof args?.text !== "string",
+        };
+      });
+      setMockInvokeHandler("knowledge_save_digest", (args) => {
+        saved.push(args);
+        waiting = waiting.filter((c) => c.id !== args?.id);
+        return { id: String(args?.id), kept: 1, dropped: 0 };
+      });
+      setMockInvokeHandler("knowledge_mark_skipped", (args) => {
+        skipped.push(args?.reason);
+        waiting = waiting.filter((c) => c.id !== args?.id);
+        return undefined;
+      });
+      // The user switches scans off while the first one is being read.
+      readScannedPdfText.mockImplementation(async () => {
+        useKnowledgeDigestStore.setState({ includeScans: false });
+        return TEXT;
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(readScannedPdfText).toHaveBeenCalledTimes(1);
+      expect(saved).toHaveLength(1);
+      expect(skipped).toEqual(["no-text"]);
+    });
+
+    it("asks the system once, not for every pass", async () => {
+      const { asked } = scanBackend(true);
+      readScannedPdfText.mockResolvedValue(TEXT);
+      await useKnowledgeDigestStore.getState().run();
+      await useKnowledgeDigestStore.getState().run();
+      expect(asked.filter((command) => command === "ocr_available")).toHaveLength(1);
+    });
+
+    it("offers the scans that were set aside before again, once, and nothing set aside for another reason", async () => {
+      const { asked } = scanBackend(true);
+      const forgotten: unknown[] = [];
+      setMockInvokeHandler("knowledge_candidates", () => []);
+      setMockInvokeHandler("knowledge_health", () => {
+        asked.push("knowledge_health");
+        return {
+          withoutClaims: [], duplicates: [], merges: [], disagreements: [],
+          skipped: [
+            { id: "a".repeat(64), title: "Old scan", reason: "no-text", skippedAt: "", path: null },
+            { id: "b".repeat(64), title: "A stub", reason: "too-short", skippedAt: "", path: null },
+            { id: "c".repeat(64), title: "Another scan", reason: "no-text", skippedAt: "", path: null },
+          ],
+        };
+      });
+      setMockInvokeHandler("knowledge_forget_source", (args) => {
+        forgotten.push(args?.id);
+        return undefined;
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+      expect(forgotten).toEqual(["a".repeat(64), "c".repeat(64)]);
+      expect(useKnowledgeDigestStore.getState().scansRetried).toBe(true);
+
+      // Done once: a scan with nothing to recognise is not offered for ever.
+      await useKnowledgeDigestStore.getState().run();
+      expect(asked.filter((command) => command === "knowledge_health")).toHaveLength(1);
+
+      // Until scans are switched off and on again.
+      useKnowledgeDigestStore.getState().setScope({ includeScans: false });
+      expect(useKnowledgeDigestStore.getState().scansRetried).toBe(true);
+      useKnowledgeDigestStore.getState().setScope({ includeScans: true });
+      expect(useKnowledgeDigestStore.getState().scansRetried).toBe(false);
+    });
+
+    it("tries the offer again on the next pass when the list could not be read", async () => {
+      scanBackend(true);
+      setMockInvokeHandler("knowledge_candidates", () => []);
+      setMockInvokeHandler("knowledge_health", () => {
+        throw new Error("disk says no");
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(useKnowledgeDigestStore.getState().scansRetried).toBe(false);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+
+    it("remembers the switch and that the offer was made", () => {
+      useKnowledgeDigestStore.setState({ includeScans: false, scansRetried: true, ocrAvailable: true });
+      const stored = JSON.parse(localStorage.getItem(useKnowledgeDigestStore.persist.getOptions().name ?? "") ?? "{}");
+      expect(stored.state).toMatchObject({ includeScans: false, scansRetried: true });
+      // What the system can do is asked each launch, not remembered.
+      expect(stored.state).not.toHaveProperty("ocrAvailable");
+    });
+  });
+
+  describe("folders that are never read", () => {
+    it("hands the left-out folders to the walk, for the count and for the pass", async () => {
+      const asked: Array<{ exclude?: string[] }> = [];
+      setMockInvokeHandler("knowledge_candidates", (args) => {
+        asked.push(args?.options as { exclude?: string[] });
+        return [];
+      });
+      useKnowledgeDigestStore.setState({ includeLibrary: true });
+
+      expect(useKnowledgeDigestStore.getState().excludeFolder("/lib/Diary/")).toBeNull();
+      await vi.waitFor(() => expect(asked).toHaveLength(1));
+      expect(asked[0].exclude).toEqual(["/lib/Diary"]);
+
+      await useKnowledgeDigestStore.getState().run();
+      expect(asked.length).toBeGreaterThan(1);
+      for (const options of asked) expect(options.exclude).toEqual(["/lib/Diary"]);
+      expect(digestScope(DIR, DEFAULT_SCOPE, "c1").options.exclude).toEqual([]);
+    });
+
+    it("keeps one entry for a folder and what lies inside it", () => {
+      const store = useKnowledgeDigestStore.getState();
+      expect(store.excludeFolder("/lib/Clients/Acme")).toBeNull();
+      expect(store.excludeFolder("/lib/Diary")).toBeNull();
+      // Already covered, itself or from above.
+      expect(store.excludeFolder("/lib/Diary")).toBe("listed");
+      expect(store.excludeFolder("/lib/Diary/2026")).toBe("listed");
+      // The folder above takes over from the one inside it.
+      expect(store.excludeFolder("/lib/Clients")).toBeNull();
+      expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual(["/lib/Clients", "/lib/Diary"]);
+
+      useKnowledgeDigestStore.getState().includeFolder("/lib/Clients/");
+      expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual(["/lib/Diary"]);
+    });
+
+    it("refuses a folder that would stop everything, or that is not read anyway", () => {
+      expect(excludeProblem("/lib/Inbox", DIR, [])).toBe("everything");
+      expect(excludeProblem("/lib", DIR, [])).toBe("everything");
+      expect(excludeProblem("/", DIR, [])).toBe("everything");
+      expect(excludeProblem("/elsewhere/Notes", DIR, [])).toBe("outside");
+      expect(excludeProblem("/library/Notes", DIR, [])).toBe("outside");
+      expect(excludeProblem("", DIR, [])).toBe("outside");
+      expect(excludeProblem("Diary", DIR, [])).toBe("outside");
+      // A folder inside the Inbox can be left out; so can one beside it.
+      expect(excludeProblem("/lib/Inbox/Receipts", DIR, [])).toBeNull();
+      expect(excludeProblem("/lib/Inbox-old", DIR, [])).toBeNull();
+      const many = Array.from({ length: MAX_EXCLUDED_FOLDERS }, (_, i) => `/lib/f${i}`);
+      expect(excludeProblem("/lib/one-more", DIR, many)).toBe("full");
+
+      expect(useKnowledgeDigestStore.getState().excludeFolder("/lib")).toBe("everything");
+      expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual([]);
+    });
+
+    it("tells a folder from one whose name merely starts the same", () => {
+      expect(isInsideFolder("/lib/app/notes", "/lib/app")).toBe(true);
+      expect(isInsideFolder("/lib/app", "/lib/app/")).toBe(true);
+      expect(isInsideFolder("/lib/app-notes", "/lib/app")).toBe(false);
+      expect(isInsideFolder("/lib/app", "")).toBe(false);
     });
   });
 

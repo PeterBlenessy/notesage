@@ -7,12 +7,15 @@ import { useKnowledgeStore, type KnowledgeListView } from "@/stores/knowledge-st
 import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import type { TopicSummary } from "@/lib/knowledge/types";
 import { DigestStatus } from "./DigestStatus";
+import { FoundStatements } from "./FoundStatements";
 import { ReviewView } from "./ReviewView";
+import { TopicMapView } from "./TopicMapView";
 import { kindLabel, TopicPageView } from "./TopicPageView";
 
 function ViewSwitch({ view }: { view: KnowledgeListView }) {
   const entries: { id: KnowledgeListView; label: string }[] = [
     { id: "topics", label: t("knowledge.view.topics") },
+    { id: "map", label: t("knowledge.view.map") },
     { id: "review", label: t("knowledge.view.review") },
   ];
   return (
@@ -111,7 +114,7 @@ export function KnowledgeView() {
       }
       event.preventDefault();
       if (store.topic !== null) store.showTopic(null);
-      else if (store.view === "review") store.showView("topics");
+      else if (store.view !== "topics") store.showView("topics");
       else store.closeKnowledge();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -161,6 +164,8 @@ export function KnowledgeView() {
 
               {view === "review" ? (
                 <ReviewView />
+              ) : view === "map" ? (
+                <TopicMapView />
               ) : empty && !loading && !error ? (
                 <div className="mt-16 text-center" data-testid="knowledge-empty">
                   <p className="font-serif text-[17px] text-foreground">{t("knowledge.empty")}</p>
@@ -192,6 +197,7 @@ export function KnowledgeView() {
                         ))}
                       </ul>
                     )}
+                    <FoundStatements query={filter} />
                   </>
                 )
               )}

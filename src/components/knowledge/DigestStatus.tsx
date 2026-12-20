@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -12,6 +12,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { t } from "@/lib/i18n";
+import { OCR_MAX_PAGES } from "@/lib/knowledge/pdf-ocr";
 import {
   digestRoute,
   MAX_DAILY_LIMIT,
@@ -20,6 +21,8 @@ import {
   type DigestScope,
   type DigestStatus as Status,
 } from "@/stores/knowledge-digest-store";
+import { ExcludedFolders } from "./ExcludedFolders";
+import { MeaningSearch } from "./MeaningSearch";
 
 interface LineState {
   current: string | null;
@@ -93,6 +96,13 @@ function ScopeSwitches() {
   const includeTranscripts = useKnowledgeDigestStore((s) => s.includeTranscripts);
   const includeLibrary = useKnowledgeDigestStore((s) => s.includeLibrary);
   const includePdfs = useKnowledgeDigestStore((s) => s.includePdfs);
+  const includeScans = useKnowledgeDigestStore((s) => s.includeScans);
+  // Only where the system can recognise text: elsewhere there is nothing
+  // for the switch to switch.
+  const ocrAvailable = useKnowledgeDigestStore((s) => s.ocrAvailable);
+  useEffect(() => {
+    void useKnowledgeDigestStore.getState().checkOcr();
+  }, []);
   // Which switch is being confirmed, and whether the question is up. Two
   // pieces of state so the words do not change while the dialog fades out.
   const [confirming, setConfirming] = useState<keyof DigestScope>("includeLibrary");
@@ -138,6 +148,16 @@ function ScopeSwitches() {
         hint={t("knowledge.scope.pdfsHint")}
         testId="knowledge-scope-pdfs"
       />
+      {ocrAvailable && includePdfs && (
+        <ScopeSwitch
+          checked={includeScans}
+          onChange={(on) => apply({ includeScans: on })}
+          label={t("knowledge.scope.scans")}
+          hint={t("knowledge.scope.scansHint", { pages: OCR_MAX_PAGES })}
+          testId="knowledge-scope-scans"
+        />
+      )}
+      <ExcludedFolders />
 
       <AlertDialog open={asking} onOpenChange={setAsking}>
         <AlertDialogContent>
@@ -269,6 +289,7 @@ export function DigestStatus() {
       </div>
 
       <ScopeSwitches />
+      <MeaningSearch />
     </section>
   );
 }

@@ -75,6 +75,11 @@ pub struct ClaimRecord {
     pub start: u64,
     #[serde(default)]
     pub topics: Vec<String>,
+    /// The page the quote is on (1-based), for a source that has pages: a
+    /// PDF. Absent for everything else, and on a record written before pages
+    /// were noted. A build that does not know the field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
 }
 
 /// The record of one digested source.
@@ -113,6 +118,15 @@ pub struct SourceRecord {
     /// part of what the knowledge queries return. Absent on a digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// The text was not the file's own: it was recognised in pictures of a
+    /// scanned PDF's pages. Quotes are word for word what was recognised,
+    /// which can differ from the page by a misread letter. Absent when not.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recognized: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Why a record file was not loaded.
@@ -427,12 +441,15 @@ pub(crate) fn clamped(record: &SourceRecord) -> SourceRecord {
                     quote: claim.quote.clone(),
                     start: claim.start,
                     topics: clean_topic_names(claim.topics.iter().cloned(), MAX_CLAIM_TOPICS),
+                    // Page 0 is not a page.
+                    page: claim.page.filter(|page| *page > 0),
                 })
             })
             .take(MAX_CLAIMS)
             .collect(),
         dropped: record.dropped,
         skipped: record.skipped.as_deref().map(|reason| clamp_label(reason, MAX_LABEL_CHARS)),
+        recognized: record.recognized,
     }
 }
 
@@ -528,9 +545,11 @@ pub(crate) mod tests {
                 quote: "lämnar räntan oförändrad".to_string(),
                 start: 1234,
                 topics: vec!["Riksbanken".to_string()],
+                page: None,
             }],
             dropped: 1,
             skipped: None,
+            recognized: false,
         }
     }
 

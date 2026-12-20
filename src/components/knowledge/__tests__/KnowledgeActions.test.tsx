@@ -142,7 +142,8 @@ beforeEach(() => {
   useKnowledgeDigestStore.setState({
     autoProcess: false, dailyLimit: 30, usage: { day: localDay(), count: 0 },
     status: "idle", current: null, pending: 0, savedThisSession: 0, lastError: null, retryAt: 0,
-    gaveUp: 0, includeTranscripts: false, includeLibrary: false, includePdfs: true,
+    gaveUp: 0, includeTranscripts: false, includeLibrary: false, includePdfs: true, excludedFolders: [],
+    includeScans: true, scansRetried: false, ocrAvailable: null,
   });
 
   const overview = { sources: 2, topics: 3, claims: 9 };
@@ -681,6 +682,118 @@ describe("what is read", () => {
     expect(state.includeTranscripts).toBe(true);
   });
 
+  it("has no switch for scanned PDFs where the system cannot recognise text", async () => {
+    record("ocr_available", () => false);
+    await mountList();
+    await waitFor(() => expect(calls("ocr_available")).toHaveLength(1));
+    expect(screen.queryByTestId("knowledge-scope-scans")).toBeNull();
+  });
+
+  it("offers scanned PDFs where it can, on to begin with, and only while PDFs are read at all", async () => {
+    record("ocr_available", () => true);
+    await mountList();
+
+    const scans = await screen.findByTestId("knowledge-scope-scans");
+    expect(scans.getAttribute("aria-checked")).toBe("true");
+    // It says where the reading happens and what it costs.
+    expect(screen.getByTestId("knowledge-scope").textContent).toContain("turned into text on this Mac, up to 40 pages");
+    // Where the recognised text goes next is said where the switch is.
+    expect(screen.getByTestId("knowledge-scope").textContent).toContain("That text then goes to your AI connection");
+
+    fireEvent.click(scans);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(useKnowledgeDigestStore.getState().includeScans).toBe(false);
+    expect(toggle("knowledge-scope-scans").getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.click(toggle("knowledge-scope-pdfs"));
+    expect(screen.queryByTestId("knowledge-scope-scans")).toBeNull();
+  });
+
+  it("leaves a folder out of the reading, and reads it again when asked", async () => {
+    setMockInvokeHandler("open_folder_dialog", () => "/lib/Diary");
+    record("knowledge_folder_sources", () => 0);
+    await mountList();
+    expect(screen.queryByTestId("knowledge-excluded-folder")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("knowledge-exclude-add"));
+
+    const row = await screen.findByTestId("knowledge-excluded-folder");
+    // Named by its place in the library, not on the disk.
+    expect(row.textContent).toContain("Diary");
+    expect(row.textContent).not.toContain("/lib");
+    expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual(["/lib/Diary"]);
+    await waitFor(() => expect(vi.mocked(toast.success)).toHaveBeenCalledWith("“Diary” is no longer read."));
+    // Nothing was read there, so there is nothing to ask about.
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() =>
+      expect(calls("knowledge_candidates").some((args) => (args?.options as { exclude: string[] }).exclude[0] === "/lib/Diary")).toBe(true),
+    );
+
+    fireEvent.click(within(row).getByRole("button", { name: "Read “Diary” again" }));
+    await waitFor(() => expect(screen.queryByTestId("knowledge-excluded-folder")).toBeNull());
+    expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual([]);
+  });
+
+  it("offers to forget what was already read in a folder that is left out", async () => {
+    setMockInvokeHandler("open_folder_dialog", () => "/lib/Clients/Acme/");
+    record("knowledge_folder_sources", () => 4);
+    record("knowledge_forget_folder", () => 4);
+    await mountList();
+
+    fireEvent.click(screen.getByTestId("knowledge-exclude-add"));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("Forget what was read in “Clients/Acme”?");
+    expect(dialog.textContent).toContain("4 documents in this folder were read before.");
+    // Left out already: the question is only about what was learned.
+    expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual(["/lib/Clients/Acme"]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(calls("knowledge_forget_folder")).toHaveLength(0);
+    expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual(["/lib/Clients/Acme"]);
+  });
+
+  it("forgets a left-out folder's documents when told to", async () => {
+    setMockInvokeHandler("open_folder_dialog", () => "/lib/Diary");
+    record("knowledge_folder_sources", () => 1);
+    record("knowledge_forget_folder", () => 1);
+    await mountList();
+
+    fireEvent.click(screen.getByTestId("knowledge-exclude-add"));
+    fireEvent.click(await screen.findByTestId("knowledge-exclude-forget"));
+
+    await waitFor(() => expect(calls("knowledge_forget_folder")).toEqual([{ folder: "/lib/Diary" }]));
+    await waitFor(() => expect(vi.mocked(toast.success)).toHaveBeenCalledWith("Forgot 1 document."));
+  });
+
+  it("says why a folder cannot be left out, and lists nothing", async () => {
+    let chosen: string | null = "/lib";
+    setMockInvokeHandler("open_folder_dialog", () => chosen);
+    record("knowledge_folder_sources", () => 0);
+    await mountList();
+    const add = screen.getByTestId("knowledge-exclude-add");
+
+    fireEvent.click(add);
+    await waitFor(() => expect(vi.mocked(toast.info)).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(toast.info).mock.calls[0][0]).toContain("holds the Inbox");
+
+    chosen = "/elsewhere";
+    await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(add);
+    await waitFor(() => expect(vi.mocked(toast.info)).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(toast.info).mock.calls[1][0]).toContain("not in the library");
+
+    // Closing the folder dialog is not an answer.
+    chosen = null;
+    await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(add);
+    await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
+
+    expect(useKnowledgeDigestStore.getState().excludedFolders).toEqual([]);
+    expect(calls("knowledge_folder_sources")).toHaveLength(0);
+    expect(screen.queryByTestId("knowledge-excluded-folder")).toBeNull();
+  });
+
   it("words the status for more than the Inbox, and says when documents were left alone", async () => {
     useKnowledgeDigestStore.setState({ includeLibrary: true, autoProcess: true });
     record("knowledge_candidates", () =>
@@ -701,5 +814,48 @@ describe("what is read", () => {
     expect(screen.getByTestId("knowledge-gave-up").textContent).toBe(
       "2 documents keep failing with this AI connection and are left for now.",
     );
+  });
+});
+
+describe("a claim from a PDF", () => {
+  const SCAN: SourceRef = {
+    id: "h3", title: "Annual report 1998", url: null, kind: "pdf",
+    digestedAt: "2026-12-12T09:00:00Z", path: "/lib/Inbox/report-1998.pdf", stale: false, missing: false,
+    recognized: true,
+  };
+  const SCANNED: TopicPage = {
+    ...PAGE,
+    claims: [
+      { text: "A dividend of 4 kronor was proposed.", quote: "proposes a dividend of 4 kronor", start: 900, page: 7, source: SCAN },
+      PAGE.claims[1],
+    ],
+    sources: [SCAN, NOTE],
+  };
+
+  it("says which page the quote is on, and that a scan was read by text recognition", async () => {
+    await mountTopic(SCANNED);
+    const claims = screen.getAllByTestId("knowledge-claim");
+    expect(within(claims[0]).getByTestId("knowledge-claim-page").textContent).toBe(" · p. 7");
+    // A note has no pages.
+    expect(within(claims[1]).queryByTestId("knowledge-claim-page")).toBeNull();
+
+    const topic = screen.getByTestId("knowledge-topic");
+    expect(topic.textContent).toContain("Read with text recognition");
+    // Said once, for the scan — not for the note beside it.
+    expect(topic.textContent?.split("Read with text recognition")).toHaveLength(2);
+  });
+
+  it("opens the PDF with the quote and the page, so a scan can be opened at the page", async () => {
+    await mountTopic(SCANNED);
+    fireEvent.click(screen.getAllByTestId("knowledge-claim")[0]);
+    expect(openFileMock).toHaveBeenCalledWith(
+      "/lib/Inbox/report-1998.pdf",
+      "report-1998.pdf",
+      undefined,
+      "proposes a dividend of 4 kronor\0p7",
+    );
+    // A claim without a page travels as before.
+    fireEvent.click(screen.getAllByTestId("knowledge-claim")[1]);
+    expect(openFileMock).toHaveBeenLastCalledWith("/lib/Projects/roof.md", "roof.md", undefined, "no drop was measured in December");
   });
 });

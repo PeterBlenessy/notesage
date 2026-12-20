@@ -16,7 +16,7 @@ import { useKnowledgeStore } from "@/stores/knowledge-store";
 import { useRoutingStore } from "@/stores/routing-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useRecordingsStore } from "@/stores/recordings-store";
-import type { HealthReport, SourceRef, TopicPage, TopicSummary } from "@/lib/knowledge/types";
+import type { HealthReport, SourceRef, TopicMap, TopicPage, TopicSummary } from "@/lib/knowledge/types";
 
 const TOPICS: TopicSummary[] = [
   { name: "Solar power", kind: "concept", claimCount: 4, sourceCount: 2, lastSeen: "2026-12-01T10:00:00Z" },
@@ -32,7 +32,7 @@ describe("knowledge-store", () => {
     useKnowledgeStore.setState({
       open: false, topic: null, filter: "", topics: [], page: null, error: null, loading: false, briefs: {}, ready: false,
       overview: { sources: 0, topics: 0, claims: 0 },
-      view: "topics", health: null, healthLoading: false, checking: null,
+      view: "topics", health: null, healthLoading: false, checking: null, map: null, mapLoading: false,
     });
     completeOnce.mockReset();
     useInboxStore.setState({ open: false });
@@ -398,6 +398,58 @@ describe("knowledge-store", () => {
       });
       await useKnowledgeStore.getState().clearCheck();
       expect(cleared).toEqual(["Harbour"]);
+    });
+  });
+
+  describe("the map", () => {
+    const MAP: TopicMap = {
+      topics: TOPICS,
+      links: [{ a: "Solar power", b: "Ada Lovelace", shared: 1 }],
+      totalTopics: 2,
+      totalLinks: 1,
+    };
+
+    it("loads when the map is shown, with a limit on what is asked for", async () => {
+      const asked: unknown[] = [];
+      setMockInvokeHandler("knowledge_topic_map", (args) => {
+        asked.push(args);
+        return MAP;
+      });
+      useKnowledgeStore.setState({ open: true });
+
+      useKnowledgeStore.getState().showView("map");
+
+      expect(useKnowledgeStore.getState().view).toBe("map");
+      await vi.waitFor(() => expect(useKnowledgeStore.getState().map).toEqual(MAP));
+      expect(useKnowledgeStore.getState().mapLoading).toBe(false);
+      expect(asked).toEqual([{ maxTopics: 150, maxLinks: 1500 }]);
+    });
+
+    it("is drawn again after anything changes while it is on screen, and not otherwise", async () => {
+      let asked = 0;
+      setMockInvokeHandler("knowledge_topic_map", () => {
+        asked += 1;
+        return MAP;
+      });
+      useKnowledgeStore.setState({ open: true, view: "map" });
+      await useKnowledgeStore.getState().refresh();
+      await vi.waitFor(() => expect(asked).toBe(1));
+
+      useKnowledgeStore.setState({ view: "topics" });
+      await useKnowledgeStore.getState().refresh();
+      expect(asked).toBe(1);
+    });
+
+    it("keeps the last map and stops waiting when it cannot be read", async () => {
+      setMockInvokeHandler("knowledge_topic_map", () => {
+        throw new Error("locked");
+      });
+      useKnowledgeStore.setState({ open: true, view: "map", map: MAP });
+
+      await useKnowledgeStore.getState().loadMap();
+
+      expect(useKnowledgeStore.getState().map).toEqual(MAP);
+      expect(useKnowledgeStore.getState().mapLoading).toBe(false);
     });
   });
 

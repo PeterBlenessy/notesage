@@ -12,6 +12,7 @@
  * importing this module costs nothing until a PDF is actually read.
  */
 import { tauriApi } from "@/lib/tauri";
+import type { PDFPageProxy } from "pdfjs-dist";
 import { extractPageText } from "@/lib/pdf-page-text";
 import { ensurePdfWorker } from "@/lib/pdfjs-worker";
 
@@ -21,12 +22,50 @@ export const READ_PDF_TEXT_MAX_CHARS = 200_000;
 export const READ_PDF_TEXT_TIMEOUT_MS = 60_000;
 /** Pages are joined with a blank line. */
 export const PDF_PAGE_SEPARATOR = "\n\n";
+/**
+ * Where a page ends: a form feed, as text taken from paged documents has
+ * always marked it. One after every page but the last, whether or not the
+ * page had any text, so the Nth mark is the end of page N. The backend takes
+ * the marks out of the text (a model never sees them, and quotes are verified
+ * without them) and uses them to say which page a claim's quote is on.
+ */
+export const PDF_PAGE_BREAK = "\f";
 
 export interface ReadPdfTextOptions {
   /** Stop reading pages once this much text is in hand; the result is never longer. Default 200,000. */
   maxChars?: number;
   /** Reject after this long. Default 60,000 ms. */
   timeoutMs?: number;
+  /** Read at most this many pages. Default: all of them. */
+  maxPages?: number;
+}
+
+/** How one page's text is got: from its text layer, or by recognising the
+ *  text in a picture of it. `abandoned` turns true when the caller has its
+ *  answer and the rest of the work is wasted. */
+export type PageTextReader = (page: PDFPageProxy, abandoned: () => boolean) => Promise<string>;
+
+/**
+ * The pages' texts as one text: pages that have text separated by a blank
+ * line, and a page break after every page but the last. With the breaks
+ * taken out it is exactly the pages that have text, joined by blank lines.
+ */
+export function joinPdfPages(pages: readonly string[]): string {
+  let out = "";
+  let any = false;
+  pages.forEach((text, index) => {
+    if (index > 0) out += PDF_PAGE_BREAK;
+    if (!text) return;
+    if (any) out += PDF_PAGE_SEPARATOR;
+    out += text;
+    any = true;
+  });
+  return out;
+}
+
+/** `text` without its page breaks: what a model is shown. */
+export function withoutPageBreaks(text: string): string {
+  return text.split(PDF_PAGE_BREAK).join("");
 }
 
 /**
@@ -74,18 +113,34 @@ function toPdfTextError(error: unknown): PdfTextError {
 
 /**
  * Read the text of the PDF at absolute `path`: each page's text in order, in
- * the viewer's own join, pages separated by a blank line. Pages without text
- * are left out, so a scan (no text layer at all) resolves to `""` — that is
- * not an error.
+ * the viewer's own join, pages separated by a blank line and marked with
+ * `PDF_PAGE_BREAK` (see `joinPdfPages`). A page without text contributes
+ * nothing but its mark, so a scan (no text layer at all) resolves to marks
+ * only — no text, and not an error.
  *
  * Rejects with a `PdfTextError` — never anything else, never an unhandled
  * rejection, and never later than `timeoutMs` — for a password-protected,
  * damaged or unreadable file. The pdf.js document and its worker are destroyed
  * before this settles, or as it rejects on a timeout.
  */
-export async function readPdfText(path: string, options: ReadPdfTextOptions = {}): Promise<string> {
+export function readPdfText(path: string, options: ReadPdfTextOptions = {}): Promise<string> {
+  return readPdfPages(path, options, (page) => extractPageText(page));
+}
+
+/**
+ * `readPdfText` with the way a page's text is got left to the caller: the
+ * loading, the limits, the timeout and the clean-up are the same for a text
+ * layer and for text recognition. Rejects with a `PdfTextError` only; an
+ * error thrown by `textOf` is `unreadable`.
+ */
+export async function readPdfPages(
+  path: string,
+  options: ReadPdfTextOptions,
+  textOf: PageTextReader,
+): Promise<string> {
   const maxChars = options.maxChars ?? READ_PDF_TEXT_MAX_CHARS;
   const timeoutMs = options.timeoutMs ?? READ_PDF_TEXT_TIMEOUT_MS;
+  const maxPages = options.maxPages ?? Number.POSITIVE_INFINITY;
 
   // Set once the caller has its answer; a read still in flight then stops.
   let abandoned = false;
@@ -130,13 +185,21 @@ export async function readPdfText(path: string, options: ReadPdfTextOptions = {}
       const doc = await loadingTask.promise;
       const pages: string[] = [];
       let length = 0;
-      for (let pageNum = 1; pageNum <= doc.numPages && length < maxChars && !abandoned; pageNum++) {
-        const text = (await extractPageText(await doc.getPage(pageNum))).trim();
-        if (!text) continue;
-        length += text.length + (pages.length > 0 ? PDF_PAGE_SEPARATOR.length : 0);
+      const last = Math.min(doc.numPages, maxPages);
+      for (let pageNum = 1; pageNum <= last && length < maxChars && !abandoned; pageNum++) {
+        const text = (await textOf(await doc.getPage(pageNum), () => abandoned)).trim();
+        if (text) length += text.length + (length > 0 ? PDF_PAGE_SEPARATOR.length : 0);
         pages.push(text);
       }
-      return pages.join(PDF_PAGE_SEPARATOR).slice(0, Math.max(0, maxChars));
+      // The limit is on the text; the page marks are not text. Cut what is
+      // over it from the last page that has any.
+      let over = length - Math.max(0, maxChars);
+      for (let index = pages.length - 1; index >= 0 && over > 0; index--) {
+        const cut = Math.min(over, pages[index].length);
+        pages[index] = pages[index].slice(0, pages[index].length - cut);
+        over -= cut + (pages[index] ? 0 : PDF_PAGE_SEPARATOR.length);
+      }
+      return joinPdfPages(pages);
     } finally {
       await release();
     }

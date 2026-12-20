@@ -20,6 +20,14 @@ import { useActiveProject } from "@/hooks/useActiveProject";
 import { flushPendingSerialize } from "@/lib/pending-serialize";
 import { toast } from "sonner";
 import { log } from "@/lib/logger";
+import { isHtmlViewerFile } from "@/lib/codemirror-languages";
+
+/** Whether the passage a document was opened at is its viewer's to go to: a
+ *  PDF's and a web capture's are, and those viewers take it themselves once
+ *  the file has loaded. */
+function viewerTakesPassage(tab: Pick<Tab, "fileType" | "fileName">): boolean {
+  return tab.fileType === "pdf" || isHtmlViewerFile(tab.fileName);
+}
 
 /**
  * Reconstruct the side-channel Maps that the worker serialised as entries
@@ -279,7 +287,11 @@ export function useEditorTabSwitch({
             if (scrollAreaRef.current) scrollAreaRef.current.style.opacity = '1';
             log.debug("perf:doc-switch", "Doc visible", { file: fileName, scroll: "tag", totalMs: +(performance.now() - switchT0).toFixed(1) });
           }); });
-        } else if (activeTab.scrollToText) {
+        } else if (activeTab.scrollToText && activeTab.fileType === "markdown") {
+          // Only a document the editor shows. Anything else is a viewer's
+          // (a PDF, a web capture), and the viewer takes its passage when it
+          // has loaded — which is after this runs. Using it up here left
+          // the viewer nothing to go to.
           const text = activeTab.scrollToText;
           setScrollToText(activeTab.id, undefined);
           requestAnimationFrame(() => { requestAnimationFrame(() => {
@@ -779,6 +791,14 @@ export function useEditorTabSwitch({
   // Scroll to text when scrollToText is set on the already-active tab (same-tab jump)
   useEffect(() => {
     if (!editor || !activeTab || !activeTab.scrollToText) return;
+    if (activeTab.fileType !== "markdown") {
+      // A viewer's document: the passage is the viewer's to take (see
+      // above). What is shown by something that goes to no passage (a Word
+      // file, a picture, code) has it let go of here, as it always was,
+      // instead of carrying it for as long as the document is open.
+      if (!viewerTakesPassage(activeTab)) setScrollToText(activeTab.id, undefined);
+      return;
+    }
     if (activeTab.id !== lastLoadedTabId.current) return;
     const text = activeTab.scrollToText;
     setScrollToText(activeTab.id, undefined);
@@ -786,7 +806,7 @@ export function useEditorTabSwitch({
     requestAnimationFrame(() => {
       scrollToTextInEditor(editor, text, scrollAreaRef.current, isProgrammaticScroll);
     });
-  }, [editor, activeTab?.scrollToText, activeTab?.id, setScrollToText]);
+  }, [editor, activeTab?.scrollToText, activeTab?.id, activeTab?.fileType, activeTab?.fileName, setScrollToText]);
 
   // Invalidate the parsed-doc cache (and schedule a viewport capture) when the
   // user makes a real edit (transaction.docChanged AND NOT a bulk-load

@@ -34,7 +34,7 @@ const GOOD_ANSWER = JSON.stringify({
 const AUDIENCE = { connection: "conn-test" };
 
 interface FakeApi extends DigestApi {
-  saved: Array<{ path: string; id: string; digest: DigestInput; text?: string }>;
+  saved: Array<{ path: string; id: string; digest: DigestInput; text?: string; recognized?: boolean }>;
   skipped: Array<{ id: string; reason: string }>;
 }
 
@@ -45,8 +45,8 @@ function fakeApi(overrides: Partial<DigestApi> = {}): FakeApi {
     knowledgeSourceText: async (path) =>
       sourceFor(candidate(path.replace("/lib/Inbox/", "").replace(".html", ""))),
     knowledgeTopicNames: async () => ["Riksbanken"],
-    knowledgeSaveDigest: async (path, id, digest, text) => {
-      api.saved.push({ path, id, digest, text });
+    knowledgeSaveDigest: async (path, id, digest, text, recognized) => {
+      api.saved.push({ path, id, digest, text, recognized });
       return { id, kept: digest.claims.length, dropped: 0 };
     },
     knowledgeMarkSkipped: async (_path, id, reason) => {
@@ -301,6 +301,136 @@ describe("digestOne with a PDF", () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  it("does not take page marks for text: forty empty pages are still a scan", async () => {
+    const { api } = pdfApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const marks = "\f".repeat(MIN_SOURCE_CHARS + 50);
+    const outcome = await digestOne(pdf, { ...deps(api, complete), readPdfText: async () => marks });
+    expect(outcome).toEqual({ status: "skipped", reason: "no-text" });
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("reads a scan with text recognition where that can be done, and says so with the digest", async () => {
+    const { api, asked } = pdfApi();
+    const complete = vi.fn(async (_prompt: string) => GOOD_ANSWER);
+    const recognised = `${LONG}\f\n\nA second page.`;
+    const readScannedPdfText = vi.fn(async () => recognised);
+
+    const outcome = await digestOne(pdf, {
+      ...deps(api, complete),
+      readPdfText: async () => "\f",
+      readScannedPdfText,
+    });
+
+    expect(outcome).toEqual({ status: "saved", kept: 1, dropped: 0 });
+    expect(readScannedPdfText).toHaveBeenCalledWith(pdf.path, expect.any(Function));
+    // The backend is asked with what was recognised, and gets it back with the digest.
+    expect(asked).toEqual([undefined, recognised]);
+    expect(api.saved[0]).toMatchObject({ text: recognised, recognized: true });
+  });
+
+  it("leaves text recognition alone for a PDF with text of its own", async () => {
+    const { api } = pdfApi();
+    const readScannedPdfText = vi.fn(async () => LONG);
+    const outcome = await digestOne(pdf, {
+      ...deps(api, async () => GOOD_ANSWER),
+      readPdfText: async () => LONG,
+      readScannedPdfText,
+    });
+    expect(outcome.status).toBe("saved");
+    expect(readScannedPdfText).not.toHaveBeenCalled();
+    expect(api.saved[0].recognized).toBeUndefined();
+  });
+
+  it("sets a scan aside when nothing is recognised in it", async () => {
+    const { api } = pdfApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const outcome = await digestOne(pdf, {
+      ...deps(api, complete),
+      readPdfText: async () => "",
+      readScannedPdfText: async () => "\f \f",
+    });
+    expect(outcome).toEqual({ status: "skipped", reason: "no-text" });
+    expect(api.skipped).toEqual([{ id: pdf.id, reason: "no-text" }]);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("tries a scan whose recognition fails once more, then sets it aside", async () => {
+    const { api } = pdfApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const shared = {
+      ...deps(api, complete),
+      readPdfText: async () => "",
+      readScannedPdfText: async (): Promise<string> => {
+        throw new Error("The PDF took too long to read");
+      },
+    };
+    for (let attempt = 1; attempt < MAX_PDF_ATTEMPTS; attempt += 1) {
+      expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "changed" });
+    }
+    expect(api.skipped).toEqual([]);
+    expect(await digestOne(pdf, shared)).toEqual({ status: "skipped", reason: "no-text" });
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("asks before every scan whether scans are still wanted", async () => {
+    const { api } = pdfApi();
+    let wanted = false;
+    const readScannedPdfText = vi.fn(async () => LONG);
+    const shared = {
+      ...deps(api, async () => GOOD_ANSWER),
+      readPdfText: async () => "",
+      readScannedPdfText,
+      scansWanted: () => wanted,
+    };
+    // Switched off (perhaps a moment ago, mid-pass): set aside, not read.
+    expect(await digestOne(pdf, shared)).toEqual({ status: "skipped", reason: "no-text" });
+    expect(readScannedPdfText).not.toHaveBeenCalled();
+    wanted = true;
+    expect((await digestOne(pdf, shared)).status).toBe("saved");
+    expect(readScannedPdfText).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count a scan the user stopped half-way as one that could not be read", async () => {
+    const { api } = pdfApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    let stopped = false;
+    const shared = {
+      ...deps(api, complete),
+      readPdfText: async () => "",
+      readScannedPdfText: async (_path: string, isStopped: () => boolean): Promise<string> => {
+        stopped = true;
+        if (isStopped()) throw new Error("Reading the scan was stopped");
+        return LONG;
+      },
+      stopped: () => stopped,
+    };
+    // However often it is stopped, it is never set aside for it.
+    for (let attempt = 0; attempt < MAX_PDF_ATTEMPTS + 1; attempt += 1) {
+      expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "changed" });
+    }
+    expect(shared.unreadable.size).toBe(0);
+    expect(api.skipped).toEqual([]);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("forgets a scan's earlier failures once it is read", async () => {
+    const { api } = pdfApi();
+    let fail = true;
+    const shared = {
+      ...deps(api, async () => GOOD_ANSWER),
+      readPdfText: async () => "",
+      readScannedPdfText: async () => {
+        if (fail) throw new Error("not now");
+        return LONG;
+      },
+    };
+    expect((await digestOne(pdf, shared)).status).toBe("deferred");
+    fail = false;
+    expect((await digestOne(pdf, shared)).status).toBe("saved");
+    expect(shared.unreadable.size).toBe(0);
+  });
+
   it("tries a PDF that will not open once more, then sets it aside", async () => {
     const { api } = pdfApi();
     const complete = vi.fn(async () => GOOD_ANSWER);
@@ -437,6 +567,37 @@ describe("runDigestQueue", () => {
       },
     });
     expect(await runDigestQueue(queueDeps)).toEqual({ end: "stopped", saved: 1, skipped: 0 });
+  });
+
+  it("tells a scan being read that the user has stopped", async () => {
+    const scan: KnowledgeCandidate = {
+      path: "/lib/Inbox/scan.pdf", title: "scan", kind: "pdf", id: "id-scan", size: 10, modifiedMs: 1,
+    };
+    let go = true;
+    const seen: boolean[] = [];
+    const api = fakeApi({
+      knowledgeSourceText: async (path) => ({
+        id: scan.id, path, title: "scan", url: null, kind: "pdf", text: "", truncated: false, needsText: true,
+      }),
+    });
+    const result = await runDigestQueue({
+      ...deps(api, async () => GOOD_ANSWER),
+      failures: new Map(),
+      candidates: async () => [scan],
+      callsLeft: () => 10,
+      shouldContinue: () => go,
+      readPdfText: async () => "",
+      readScannedPdfText: async (_path, stopped) => {
+        seen.push(stopped());
+        go = false;
+        seen.push(stopped());
+        throw new Error("Reading the scan was stopped");
+      },
+    });
+    expect(seen).toEqual([false, true]);
+    // Left waiting: neither saved nor set aside.
+    expect(result).toMatchObject({ saved: 0, skipped: 0 });
+    expect(api.skipped).toEqual([]);
   });
 
   it("gives up for now after two failures in a row", async () => {

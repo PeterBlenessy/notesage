@@ -41,7 +41,10 @@ import {
   PdfTextError,
   READ_PDF_TEXT_MAX_CHARS,
   READ_PDF_TEXT_TIMEOUT_MS,
+  joinPdfPages,
+  readPdfPages,
   readPdfText,
+  withoutPageBreaks,
 } from "../pdf-text";
 
 /** A document whose pages are lists of text items. */
@@ -119,7 +122,7 @@ describe("readPdfText", () => {
     expect(Array.from(source.data)).toEqual([37, 80, 68, 70]);
   });
 
-  it("returns the pages in order, each in the viewer's join, with a blank line between", async () => {
+  it("returns the pages in order, each in the viewer's join, with a blank line and a page mark between", async () => {
     const doc = fakeDoc([
       ["Solar  panels", "in winter"],
       ["produce", "", "less."],
@@ -127,21 +130,35 @@ describe("readPdfText", () => {
     ]);
     serve(doc);
 
-    expect(await readPdfText("/lib/a.pdf")).toBe(
-      "Solar panels in winter\n\nproduce less.\n\nSpring brought it back.",
-    );
+    const text = await readPdfText("/lib/a.pdf");
+    // A form feed where each page ends; the text without them is the pages
+    // joined by blank lines, which is what a model is shown.
+    expect(text).toBe("Solar panels in winter\f\n\nproduce less.\f\n\nSpring brought it back.");
+    expect(withoutPageBreaks(text)).toBe("Solar panels in winter\n\nproduce less.\n\nSpring brought it back.");
     expect(doc.getPage.mock.calls.map(([pageNum]) => pageNum)).toEqual([1, 2, 3]);
   });
 
-  it("leaves out pages that have no text, without doubling the blank line", async () => {
+  it("leaves out pages that have no text, without doubling the blank line — but still marks them", async () => {
     serve(fakeDoc([["First."], [], [" ", ""], ["Last."]]));
-    expect(await readPdfText("/lib/a.pdf")).toBe("First.\n\nLast.");
+    const text = await readPdfText("/lib/a.pdf");
+    // Three marks: "Last." is on page four.
+    expect(text).toBe("First.\f\f\f\n\nLast.");
+    expect(withoutPageBreaks(text)).toBe("First.\n\nLast.");
   });
 
-  it("resolves to an empty string for a scan — no text layer is not an error", async () => {
+  it("resolves to page marks and no text for a scan — no text layer is not an error", async () => {
     const task = serve(fakeDoc([[], [], []]));
-    expect(await readPdfText("/lib/scan.pdf")).toBe("");
+    const text = await readPdfText("/lib/scan.pdf");
+    expect(text).toBe("\f\f");
+    expect(withoutPageBreaks(text)).toBe("");
     expect(task.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads no more pages than it is told to", async () => {
+    const doc = fakeDoc([["one"], ["two"], ["three"]]);
+    serve(doc);
+    expect(await readPdfText("/lib/a.pdf", { maxPages: 2 })).toBe("one\f\n\ntwo");
+    expect(doc.getPage).toHaveBeenCalledTimes(2);
   });
 
   it("stops reading pages once maxChars is reached", async () => {
@@ -154,14 +171,15 @@ describe("readPdfText", () => {
     // 40 after page one, 82 after page two: the third is never asked for.
     expect(doc.getPage).toHaveBeenCalledTimes(2);
     // And what comes back is never longer than was asked for.
-    expect(text).toBe(`${page}\n\n${"x".repeat(18)}`);
-    expect(text).toHaveLength(60);
+    // The limit is on the text; a page mark is not text.
+    expect(text).toBe(`${page}\f\n\n${"x".repeat(18)}`);
+    expect(withoutPageBreaks(text)).toHaveLength(60);
   });
 
   it("reads everything when the document is shorter than maxChars", async () => {
     const doc = fakeDoc([["one"], ["two"]]);
     serve(doc);
-    expect(await readPdfText("/lib/short.pdf", { maxChars: 1000 })).toBe("one\n\ntwo");
+    expect(await readPdfText("/lib/short.pdf", { maxChars: 1000 })).toBe("one\f\n\ntwo");
     expect(doc.getPage).toHaveBeenCalledTimes(2);
   });
 
@@ -313,5 +331,44 @@ describe("readPdfText", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("joinPdfPages", () => {
+  it("marks the end of every page but the last, text or no text", () => {
+    expect(joinPdfPages([])).toBe("");
+    expect(joinPdfPages(["only"])).toBe("only");
+    expect(joinPdfPages(["", ""])).toBe("\f");
+    expect(joinPdfPages(["a", "", "b"])).toBe("a\f\f\n\nb");
+    // No blank line before the first page that has text.
+    expect(joinPdfPages(["", "b"])).toBe("\fb");
+  });
+
+  it("is the pages that have text joined by blank lines once the marks are out", () => {
+    expect(withoutPageBreaks(joinPdfPages(["a", "", "b", "c", ""]))).toBe("a\n\nb\n\nc");
+  });
+});
+
+describe("readPdfPages", () => {
+  it("gets each page's text the caller's way, and tells it when the caller has stopped waiting", async () => {
+    serve(fakeDoc([["ignored"], ["ignored"]]));
+    const seen: boolean[] = [];
+    const text = await readPdfPages("/lib/a.pdf", {}, async (_page, abandoned) => {
+      seen.push(abandoned());
+      return `page ${seen.length}`;
+    });
+    expect(text).toBe("page 1\f\n\npage 2");
+    expect(seen).toEqual([false, false]);
+  });
+
+  it("turns a failure of the caller's reader into one PdfTextError, and still cleans up", async () => {
+    const task = serve(fakeDoc([["x"]]));
+    const error = await failure(
+      readPdfPages("/lib/a.pdf", {}, async () => {
+        throw new Error("recognition failed");
+      }),
+    );
+    expect(error.reason).toBe("unreadable");
+    expect(task.destroy).toHaveBeenCalledTimes(1);
   });
 });

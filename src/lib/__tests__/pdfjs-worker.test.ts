@@ -58,6 +58,25 @@ describe("ensurePdfWorker", () => {
     }
   });
 
+  it("keeps the direct URL when the script it gets imports by path — the dev server's — which a blob cannot run", async () => {
+    const rewritten = 'import { injectQuery as __vite__injectQuery } from "/@vite/client";/* worker */';
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob([rewritten]) })));
+    const { ensurePdfWorker } = await freshModule();
+    const pdfjs = host();
+    await ensurePdfWorker(pdfjs);
+    expect(pdfjs.GlobalWorkerOptions.workerSrc).toContain("pdf.worker.min.mjs");
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("still makes a blob of a script that only mentions imports further in", async () => {
+    const bundled = '/** licence */const load=()=>import("./x.js");export{load};';
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob([bundled]) })));
+    const { ensurePdfWorker } = await freshModule();
+    const pdfjs = host();
+    await ensurePdfWorker(pdfjs);
+    expect(pdfjs.GlobalWorkerOptions.workerSrc).toBe("blob:worker-script");
+  });
+
   it("keeps the direct URL when the script cannot be fetched", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false })));
     const { ensurePdfWorker } = await freshModule();

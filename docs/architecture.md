@@ -104,6 +104,7 @@ note-sage/
 │   │   │   │   └── binary_resolution.rs # llama-server binary resolution & diagnostics
 │   │   │   ├── thinking_tags.rs # Thinking tag detection from llama-server Jinja2 chat templates
 │   │   │   ├── fonts.rs    # System font enumeration (font-kit crate)
+│   │   │   ├── ocr.rs      # Text recognition for scanned PDF pages (`ocr_available`, `ocr_recognize_image`; Apple Vision via objc2-vision, macOS only)
 │   │   │   └── theme.rs    # `get_system_accent_color` (macOS NSColor → oklch for accent picker)
 │   │   ├── library_marker.rs # `<library root>/.notesage/library.json` — the marker that makes a synced library self-describing
 │   │   ├── tray.rs         # System tray icon, menu (no global Quick Capture shortcut yet), close-to-tray
@@ -174,7 +175,7 @@ note-sage/
 │   │   ├── automations/    # MissedRunsDialog.tsx (the builder lives in settings/v2/automations/)
 │   │   ├── git/            # CommitDialog.tsx, BranchComparePopover.tsx
 │   │   ├── recordings/     # RecordingsView.tsx (the Recordings place)
-│   │   ├── knowledge/      # KnowledgeView.tsx, TopicPageView.tsx, DigestStatus.tsx (Labs — docs/features/knowledge.md)
+│   │   ├── knowledge/      # KnowledgeView.tsx, TopicPageView.tsx, TopicMapView.tsx, DigestStatus.tsx, ExcludedFolders.tsx, MeaningSearch.tsx, FoundStatements.tsx (Labs — docs/features/knowledge.md)
 │   │   ├── editor/viewers/ # EpubViewer, PdfViewer, DocxViewer, PlainTextViewer, CodeEditor, PptxViewer (+ PptxSlideRenderer, PptxChartRenderer, PptxSearchBar, PptxZoomControls)
 │   │   └── ui/             # shadcn/ui components (auto-generated)
 │   ├── hooks/              # React hooks (useEditor, useEditorAutoSave (the 1 s debounced auto-save, extracted from Editor.tsx), useEditorTabContentLoader, useAIOperations, useAcpLifecycle, useAppLifecycle, useScrollPersistence, useEditorResize, useTrayEvents, useTraySync, useFadeOnType, useFocusMode, useWindowFocus, useReducedMotion, useGlobalShortcuts (absorbed useCommandBarShortcuts + useDoubleTapCmd), useRecentDocumentCycle, useTranscriptionJob + useRecordingsInbox (the recording → transcript pipeline and the `<library root>/Recordings` scanner for phone bundles — docs/features/ai-workflows.md § Meeting Recording), etc.)
@@ -319,7 +320,9 @@ All state stores use Zustand with the persist middleware for localStorage:
 | `recordings-store` | The Recordings place: the `<library root>/Recordings` bundle listing with each bundle's manifest/transcript state, for `RecordingsSection` / `RecordingsView` | None (the folder and its manifests are the truth) |
 | `knowledge-store` | The Knowledge screen (docs/features/knowledge.md): the document-column mode flag, the topic list and filter, the open topic's page, and the digest summaries Inbox rows show | None (the records in the library and the database derived from them are the truth) |
 | `hf-account-store` | Who is signed in to Hugging Face for model downloads (docs/features/ai-providers.md §Hugging Face account), whether a sign-in is waiting in the browser, and the toast that turns an account-related download failure into its fix | None (the backend holds the account; the token stays in the Keychain and never reaches the frontend) |
-| `knowledge-digest-store` | The background reading of Inbox items: whether it runs by itself, the documents-per-day limit and today's count; volatile status (reading / limit / no connection / failing), what is waiting, and the retry time after an outage | `autoProcess`, `dailyLimit`, `usage` |
+| `knowledge-digest-store` | The background reading of Inbox items: whether it runs by itself, the documents-per-day limit and today's count; volatile status (reading / limit / no connection / failing), what is waiting, and the retry time after an outage | `autoProcess`, `dailyLimit`, `usage`, `includeTranscripts`, `includeLibrary`, `includePdfs`, `includeScans`, `scansRetried`, `excludedFolders` |
+| `knowledge-meaning-store` | Search by meaning on the Knowledge screen: whether its model is downloaded, the download's and the preparation's progress, the last error | None (the backend knows what is on disk) |
+| `phone-knowledge-store` | Knowledge on the iPhone: the topics built from the record files in the library, and the open topic | None (read from the library each time) |
 | `automation-store` | Automation registry — cache of the on-disk YAML automations (the files are authoritative; `useAutomationDiscovery` repopulates on startup) + durable per-automation run history (`runsByAutomation`, capped + TTL-pruned) | Partial (`runsByAutomation` only — definitions re-scanned from disk) |
 | `cmd-bar-summon-store` | Durable "open the command bar" summon intent (prefix / drilldown + nonce), written by the always-mounted `useGlobalShortcuts` dispatcher so a summon survives a command-bar crash/remount | None |
 | `domain-request-store` | Pending network-domain approval requests from the agent network proxy — hoisted out of `ChatMessageList` so approvals work while the command bar is collapsed | None |

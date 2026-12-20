@@ -32,7 +32,8 @@ export const MAX_PDF_ATTEMPTS = 2;
 /**
  * Why a source will not be offered again. Stored on its record.
  *
- * - `no-text`: a PDF with no text in it — a scan, pictures of pages.
+ * - `no-text`: a PDF with no text in it — a scan, pictures of pages — that
+ *   text recognition was not asked to read, or found nothing in.
  * - `unreadable-document`: a PDF that could not be opened (damaged, or
  *   protected by a password).
  */
@@ -68,7 +69,13 @@ export type DigestOutcome =
 export interface DigestApi {
   knowledgeSourceText(path: string, audience: KnowledgeAudience, text?: string): Promise<SourceText>;
   knowledgeTopicNames(limit: number, audience: KnowledgeAudience): Promise<string[]>;
-  knowledgeSaveDigest(path: string, id: string, digest: DigestInput, text?: string): Promise<SavedDigest>;
+  knowledgeSaveDigest(
+    path: string,
+    id: string,
+    digest: DigestInput,
+    text?: string,
+    recognized?: boolean,
+  ): Promise<SavedDigest>;
   knowledgeMarkSkipped(path: string, id: string, reason: string): Promise<void>;
 }
 
@@ -92,12 +99,39 @@ export interface DigestDeps {
    * against this text is one the viewer can find. Without it PDFs wait.
    */
   readPdfText?: (path: string) => Promise<string>;
+  /**
+   * The text of a PDF that has none of its own — a scan — by recognising it
+   * in pictures of the pages. Absent where the system cannot do that, or the
+   * user has switched it off: a scan is then set aside (`no-text`).
+   */
+  readScannedPdfText?: (path: string, stopped: () => boolean) => Promise<string>;
+  /**
+   * Whether scans are to be read, asked for each scan: the user may switch
+   * it off while a pass is running, and the next scan must then be left
+   * alone. Absent means yes, wherever `readScannedPdfText` is given.
+   */
+  scansWanted?: () => boolean;
+  /**
+   * True once the user has paused, or the feature is switched off. Reading
+   * a scan takes minutes: it is handed to the reader so the reading stops,
+   * and a scan given up on because of it is not counted as one that failed.
+   * The reader rejects when it stops early; it never hands back the pages
+   * it had as if they were the document.
+   */
+  stopped?: () => boolean;
   /** Unreadable answers so far, per source id. The caller owns the map so the
    *  count survives from one pass to the next. PDFs that would not open are
-   *  counted in it too, under `pdf:<id>`. */
+   *  counted in it too, under `pdf:<id>`, and scans whose text recognition
+   *  failed under `scan:<id>`. */
   unreadable: Map<string, number>;
   /** Called just before the model is asked — the point a call is spent. */
   onModelCall?: () => void;
+}
+
+/** How much text a PDF gave, its page marks (and the space around them) not
+ *  counted: forty empty pages are forty marks and no text. */
+function pdfTextLength(text: string): number {
+  return text.replace(/\f/g, "").trim().length;
 }
 
 function message(error: unknown): string {
@@ -149,6 +183,8 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
   /** The PDF's text as it was read here; handed back with the digest so the
    *  backend verifies quotes against the very text the model saw. */
   let pdfText: string | undefined;
+  /** That text was recognised in pictures of the pages, not read from the file. */
+  let recognized = false;
   if (source.needsText) {
     if (!deps.readPdfText) return { status: "deferred", reason: "changed" };
     const key = `pdf:${source.id}`;
@@ -161,7 +197,26 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
       return { status: "deferred", reason: "changed" };
     }
     deps.unreadable.delete(key);
-    if (pdfText.trim().length < MIN_SOURCE_CHARS) return skip(source.id, "no-text");
+    if (pdfTextLength(pdfText) < MIN_SOURCE_CHARS) {
+      // No text layer worth the name: a scan. Read the pictures instead, if
+      // that can be done here.
+      if (!deps.readScannedPdfText || deps.scansWanted?.() === false) return skip(source.id, "no-text");
+      const scanKey = `scan:${source.id}`;
+      const stopped = () => deps.stopped?.() ?? false;
+      try {
+        pdfText = await deps.readScannedPdfText(candidate.path, stopped);
+      } catch {
+        // Stopped half-way is not a scan that could not be read.
+        if (stopped()) return { status: "deferred", reason: "changed" };
+        const attempts = (deps.unreadable.get(scanKey) ?? 0) + 1;
+        deps.unreadable.set(scanKey, attempts);
+        if (attempts >= MAX_PDF_ATTEMPTS) return skip(source.id, "no-text");
+        return { status: "deferred", reason: "changed" };
+      }
+      deps.unreadable.delete(scanKey);
+      if (pdfTextLength(pdfText) < MIN_SOURCE_CHARS) return skip(source.id, "no-text");
+      recognized = true;
+    }
     const id = source.id;
     try {
       // Asked again with the text: what comes back is that text as the
@@ -206,12 +261,10 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
   if (isEmptyDigest(parsed)) return skip(source.id, "no-content");
 
   try {
-    const saved = await api.knowledgeSaveDigest(
-      candidate.path,
-      source.id,
-      { ...parsed, model: deps.modelLabel },
-      pdfText,
-    );
+    const digest = { ...parsed, model: deps.modelLabel };
+    const saved = recognized
+      ? await api.knowledgeSaveDigest(candidate.path, source.id, digest, pdfText, true)
+      : await api.knowledgeSaveDigest(candidate.path, source.id, digest, pdfText);
     return { status: "saved", kept: saved.kept, dropped: saved.dropped };
   } catch (error) {
     const deferred = deferral(error);
@@ -312,7 +365,7 @@ export async function runDigestQueue(deps: QueueDeps): Promise<QueueResult> {
       if (deps.callsLeft() <= 0) return { ...result, end: "limit" };
 
       deps.onStart?.(candidate);
-      const outcome = await digestOne(candidate, deps);
+      const outcome = await digestOne(candidate, { ...deps, stopped: () => !deps.shouldContinue() });
       deps.onOutcome?.(candidate, outcome);
 
       if (outcome.status === "saved") result.saved += 1;
