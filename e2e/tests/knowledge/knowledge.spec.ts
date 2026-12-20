@@ -462,18 +462,27 @@ test.describe('Knowledge', () => {
     const map = page.getByTestId('knowledge-map');
     await expect(map).toBeVisible();
     await expect(page.getByTestId('knowledge-map-node')).toHaveCount(3);
-    // Every name on the ring is inside the picture.
+    // Every name on the ring is inside the picture. Measured by the page
+    // itself: Playwright's own boundingBox() puts a rotated, end-anchored
+    // SVG name about 145 px too far left in WebKit, where the page (and a
+    // screenshot) has it in the same place as Chromium does.
     const ring = page.getByTestId('knowledge-map-ring');
-    const box = await ring.boundingBox();
-    expect(box).not.toBeNull();
-    for (const label of await ring.locator('text').all()) {
-      const at = await label.boundingBox();
-      expect(at).not.toBeNull();
-      expect(at!.x).toBeGreaterThanOrEqual(box!.x - 1);
-      expect(at!.x + at!.width).toBeLessThanOrEqual(box!.x + box!.width + 1);
-      expect(at!.y).toBeGreaterThanOrEqual(box!.y - 1);
-      expect(at!.y + at!.height).toBeLessThanOrEqual(box!.y + box!.height + 1);
-    }
+    const outside = await ring.evaluate((svg) => {
+      const box = svg.getBoundingClientRect();
+      return Array.from(svg.querySelectorAll('text'))
+        .map((label) => ({ name: label.textContent, at: label.getBoundingClientRect() }))
+        .filter(
+          ({ at }) =>
+            at.width === 0 ||
+            at.left < box.left - 1 ||
+            at.right > box.right + 1 ||
+            at.top < box.top - 1 ||
+            at.bottom > box.bottom + 1,
+        )
+        .map(({ name }) => name);
+    });
+    expect(outside).toEqual([]);
+    await expect(ring.locator('text')).toHaveCount(3);
     await shot(page, '5-map');
 
     await page.locator('[data-testid="knowledge-map-node"][data-name="Solar power"]').click();
