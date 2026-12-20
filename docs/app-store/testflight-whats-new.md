@@ -25,19 +25,16 @@ screen; the sender warns past that.
 Rewrite it for each release. Stale notes are worse than none — they send
 people testing something that already shipped.
 -->
-Recordings: they show up at once, and you can play them.
+Knowledge: read on the phone what your Mac has noted from your documents.
 
 NEW
-• Play any recording or audio file: scrubber, skip 15 s, speed up to 2×.
-Works from the lock screen.
-• Open a transcript and tap Play to listen while you read. Tap a paragraph
-to jump there.
-
-FIXED
-• A new recording did not appear in the list until you left and came back.
-• Long posts shared from X were saved as X's login page.
+• Knowledge, in Home's … menu: the topics your documents are about. Open one
+to see what they say, each claim with its quoted passage and its document.
+• Search the topics by name, and go from a topic to related ones.
 
 TRY
-• Record 10 seconds inside Recordings, stop: it should appear right away.
-• Play it, drag the scrubber, lock the phone, pause from the lock screen.
-• Start a recording while one is playing: playback should stop.
+• On the Mac: Settings → Labs → Knowledge, and let it read the Inbox. Then
+on the phone: Home → … → Knowledge.
+• Open a topic, then a document from it. Back should go document → topic →
+list → Home.
+• No Knowledge in the menu means the library has no records yet.

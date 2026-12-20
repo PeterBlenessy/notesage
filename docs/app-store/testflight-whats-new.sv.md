@@ -24,19 +24,16 @@ sektion som är tom. Ungefär 600 tecken ryms på en skärm; skriptet varnar
 Skriv om den för varje släpp. Gammal text är sämre än ingen alls: den skickar
 folk att testa sådant som redan är ute.
 -->
-Inspelningar: de dyker upp direkt, och du kan spela upp dem.
+Kunskap: läs i telefonen vad din Mac har noterat från dina dokument.
 
 NYTT
-• Spela upp en inspelning eller ljudfil: tidslinje, hoppa 15 s, upp till 2×
-hastighet. Fungerar från låsskärmen.
-• Öppna en transkribering och tryck Spela för att lyssna medan du läser.
-Tryck på ett stycke för att hoppa dit.
-
-RÄTTAT
-• En ny inspelning syntes inte i listan förrän du gick ut och in igen.
-• Långa inlägg delade från X sparades som X:s inloggningssida.
+• Kunskap, i Hems …-meny: ämnena dina dokument handlar om. Öppna ett för att
+se vad de säger, varje påstående med sitt citat och sitt dokument.
+• Sök bland ämnena, och gå från ett ämne till närliggande.
 
 PROVA
-• Spela in 10 sekunder i Inspelningar och stoppa: den ska synas direkt.
-• Spela upp, dra i tidslinjen, lås telefonen, pausa från låsskärmen.
-• Starta en inspelning medan en annan spelas: uppspelningen ska stanna.
+• På Macen: Inställningar → Labb → Kunskap, och låt den läsa Inbox. Sedan i
+telefonen: Hem → … → Kunskap.
+• Öppna ett ämne och sedan ett dokument därifrån. Tillbaka ska gå dokument →
+ämne → lista → Hem.
+• Finns inte Kunskap i menyn har biblioteket inga poster ännu.
