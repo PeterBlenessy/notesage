@@ -7,6 +7,10 @@ Paste the relevant section into TestFlight "What to Test" or App Store
 "What's New". Bullets come from merged PR titles with the commit scope
 stripped; tighten the wording before shipping a public release.
 
+## 0.68.0 — 2026-12-21
+
+- **Read Knowledge on the phone.** Once a Mac has read documents into Knowledge, Home's … menu gets a Knowledge row: the topics, and for each topic its claims with their quotes and documents. Search topics by name and go from a topic to related ones. The phone only reads; it sends nothing to an AI connection.
+
 ## 0.48.0-alpha.36 — 2026-08-15
 
 - Pinning a folder now shows it under Pinned instead of appearing to do nothing.

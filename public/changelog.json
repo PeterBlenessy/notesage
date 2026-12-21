@@ -1,6 +1,35 @@
 {
   "releases": [
     {
+      "version": "0.68.0",
+      "date": "2026-12-21",
+      "previousVersion": "0.67.0",
+      "sections": {
+        "features": [
+          "**Knowledge (Labs).** Turn it on under Settings → Labs, then open Knowledge in the sidebar. New items in the Inbox are read by the AI connection you use for Agent Tasks and kept as topics and claims. The text of each document that is read goes to that connection, up to a daily limit of 30 documents that you can change. With a local connection it stays on your Mac.",
+          "**Every claim leads back to its source.** A claim is kept only with a quote found word for word in the document. Clicking a claim opens the document at that passage, and a saved web page also links to the original page.",
+          "**Read more than the Inbox.** Recording transcripts and the rest of your library can each be switched on, after a confirmation that names the connection the text will go to. PDFs are read too.",
+          "**Scanned PDFs.** Pages that are pictures are turned into text on your Mac, up to 40 pages of each, and then read like any other PDF. No picture of a page is sent anywhere.",
+          "**Leave folders out.** \"Leave out a folder…\" keeps a folder from being read, with the choice to forget what was already learned from it.",
+          "**One thing under two names.** Merge two topics, rename a topic, or take a suggestion when two names look like the same thing. A merge can be undone with \"Separate\".",
+          "**Where your documents disagree.** \"Check for disagreements\" on a topic asks the AI connection to point out claims that contradict each other. It runs only when you ask.",
+          "**Review.** One list of what needs a look: possible duplicate topics, documents that changed or disappeared since they were read, and documents that were set aside, each with the thing to do about it.",
+          "**A map of your topics.** Topics as dots on a ring, joined when they were found in the same document. Works with the keyboard, and says what it leaves out.",
+          "**Search the claims.** The search box lists claims that contain your words. With an optional download (about 480 MB, run on your Mac) it also finds claims that say the same thing in other words or in another language.",
+          "**Take a topic with you.** \"Export as a web page…\" writes a topic as one file that opens in any browser, with every quote and source.",
+          "**Ask it from a chat.** A chat can look claims up in Knowledge, one search at a time, and only after you allow it.",
+          "Once an Inbox item has been read, its row shows a summary and its topics."
+        ],
+        "improvements": [
+          "**Links inside a saved web page work.** They used to do nothing. A web link opens in your browser, a link within the page scrolls to its place, and a link to another file in the same folder opens that file.",
+          "Opening a saved web page from a task, goal or comment now scrolls to the passage and marks it.",
+          "Locking a project to an AI connection is saved at once. If a project's settings cannot be saved, the app says so and offers to try again.",
+          "When a model download is refused or held back by the site it comes from, the message says why.",
+          "Model downloads that were cut off and cannot be continued are cleared away at launch."
+        ]
+      }
+    },
+    {
       "version": "0.67.0",
       "date": "2026-11-28",
       "previousVersion": "0.66.0",

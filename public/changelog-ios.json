@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.68.0",
+      "date": "2026-12-21",
+      "previousVersion": "0.67.0",
+      "sections": {
+        "features": [
+          "**Read Knowledge on the phone.** Once a Mac has read documents into Knowledge, Home's … menu gets a Knowledge row: the topics, and for each topic its claims with their quotes and documents. Search topics by name and go from a topic to related ones. The phone only reads; it sends nothing to an AI connection."
+        ]
+      }
+    },
+    {
       "version": "0.48.0-alpha.36",
       "date": "2026-08-15",
       "previousVersion": "0.48.0-alpha.35",
