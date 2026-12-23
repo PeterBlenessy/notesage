@@ -63,9 +63,6 @@ const STOP_WAIT: Duration = Duration::from_secs(20);
 const KEEP_DAYS: u32 = 30;
 /// A search returns at most this many claims, whatever it is asked for.
 const MAX_RESULTS: usize = 50;
-/// For a search on behalf of a model: how many of the best claims are looked
-/// at to find the ones it may be given.
-const CANDIDATES: usize = 500;
 
 /// Today, in days since 1970.
 fn today() -> u32 {
@@ -85,6 +82,11 @@ struct Engine {
 struct Vectors {
     store: VectorStore,
     by_key: HashMap<Key, Stored>,
+    /// While a preparation is running: the keys that were forgotten since
+    /// it listed its claims. Its list is from before, and what it has not
+    /// written yet of these must not be written, nor kept as "wanted".
+    /// `None` when no preparation is running.
+    forgotten: Option<HashSet<Key>>,
 }
 
 #[derive(Default)]
@@ -294,7 +296,7 @@ impl MeaningState {
         if guard.is_none() {
             let store = VectorStore::open(&self.inner.store_path)?;
             let by_key = store.load(self.inner.model.id, self.inner.model.dim)?;
-            *guard = Some(Vectors { store, by_key });
+            *guard = Some(Vectors { store, by_key, forgotten: None });
         }
         work(guard.as_mut().expect("just set"))
     }
@@ -392,8 +394,12 @@ impl MeaningState {
                     pending.push((key, text));
                 }
             }
+            // From here on, what is forgotten is noted for this pass.
+            vectors.forgotten = Some(HashSet::new());
             Ok(())
         })?;
+        // However the pass ends, the noting ends with it.
+        let _noting = NotingForgotten(self);
         let total = wanted.len() as u32;
         let mut prepared = total - pending.len() as u32;
         let mut failed = 0u32;
@@ -430,8 +436,12 @@ impl MeaningState {
                     }
                 }
             }
-            prepared += made.len() as u32;
             self.with_vectors(|vectors| {
+                // Forgotten while the model was at work on it: not written.
+                if let Some(forgotten) = &vectors.forgotten {
+                    made.retain(|(key, _)| !forgotten.contains(key));
+                }
+                prepared += made.len() as u32;
                 vectors.store.put(model_id, &made, day)?;
                 vectors.by_key.extend(made.into_iter().map(|(key, vector)| (key, Stored { vector, seen: day })));
                 Ok(())
@@ -448,6 +458,11 @@ impl MeaningState {
 
         if !stopped {
             self.with_vectors(|vectors| {
+                // What was forgotten during the pass is not a claim any more,
+                // whatever the list from before it says.
+                if let Some(forgotten) = &vectors.forgotten {
+                    wanted.retain(|key| !forgotten.contains(key));
+                }
                 // Every claim there is was seen today (written once a day).
                 let seen_today: Vec<Key> = wanted
                     .iter()
@@ -484,6 +499,10 @@ impl MeaningState {
     /// are deleted now, except those a claim in `live` still says. Returns
     /// how many went. Forgetting is not "gone for a while": what was noted
     /// from a document the user wants out must not sit in a file for a month.
+    ///
+    /// A preparation that is running listed its claims before this, and may
+    /// have some of `gone` still to do: the keys are noted for it under the
+    /// same lock, so it neither writes their vectors nor keeps them.
     pub(crate) fn forget(&self, gone: &[String], live: &[String]) -> Result<usize, String> {
         if !self.has_vectors() {
             return Ok(0);
@@ -500,6 +519,9 @@ impl MeaningState {
             return Ok(0);
         }
         self.with_vectors(|vectors| {
+            if let Some(forgotten) = &mut vectors.forgotten {
+                forgotten.extend(keys.iter().copied());
+            }
             let removed = vectors.store.remove(&keys)?;
             for key in &keys {
                 vectors.by_key.remove(key);
@@ -639,49 +661,55 @@ impl Ctx<'_> {
         let Some(vector) = meaning.embed_query(query)? else {
             return Ok(Vec::new());
         };
-        let found: Vec<(i64, f32, db::ClaimRow)> = self.state.with_db(&self.roots, |conn| {
-            let claims = db::claim_texts(conn)?;
-            let candidates = match audience {
-                // The user's own screen: nothing is withheld, so the best
-                // are the results.
-                None => meaning.rank(&vector, &claims, limit)?,
-                // For a model: what it may not be given must not decide what
-                // it is given. The claims are chosen among those it may have
-                // (below), from more candidates than it will get.
-                Some(_) => best_candidates(meaning.scored(&vector, &claims)?, meaning.floor(), CANDIDATES),
-            };
-            let alike: HashMap<i64, f32> = candidates.iter().copied().collect();
-            let rows = db::claims_by_ids(conn, &candidates.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-            Ok(rows.into_iter().map(|(id, row)| (id, alike.get(&id).copied().unwrap_or(0.0), row)).collect())
-        })?;
         let Some(audience) = audience else {
-            return Ok(self.claim_hits(found.into_iter().map(|(_, _, row)| row).collect(), None));
+            // The user's own screen: nothing is withheld, so the best are
+            // the results.
+            let rows = self.state.with_db(&self.roots, |conn| {
+                let best = meaning.rank(&vector, &db::claim_texts(conn)?, limit)?;
+                db::claims_by_ids(conn, &best.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+            })?;
+            return Ok(self.claim_hits(rows.into_iter().map(|(_, row)| row).collect(), None));
         };
 
-        // Leave out what this audience may not have, then choose: the best
-        // of what is left, by the same rule as for the screen.
-        let resolved = self.resolve(found.iter().map(|(_, _, row)| &row.source));
-        let withheld = self.withheld(found.iter().map(|(_, _, row)| &row.source), &resolved, audience);
-        let open: Vec<(i64, f32)> = found
-            .iter()
-            .filter(|(_, _, row)| !withheld.contains(&row.source.id))
-            .map(|(id, alike, _)| (*id, *alike))
-            .collect();
-        let chosen = best_matches(open, meaning.floor(), limit);
-        let mut rows: HashMap<i64, db::ClaimRow> = found.into_iter().map(|(id, _, row)| (id, row)).collect();
-        let rows = chosen.iter().filter_map(|(id, _)| rows.remove(id)).collect();
-        Ok(self.claim_hits(rows, Some(audience)))
+        // For a model: what it may not be given must not decide what it is
+        // given, nor take the place of what it may have. So which documents
+        // are withheld is settled first, for all of them (with the database
+        // let go of: that asks the index and reads project settings), and
+        // their claims are left out before the best are chosen, by the same
+        // rule as for the screen.
+        let sources: Vec<db::SourceRow> =
+            self.state.with_db(&self.roots, db::all_sources)?.into_iter().map(|(source, _)| source).collect();
+        let resolved = self.resolve(sources.iter());
+        let withheld = self.withheld(sources.iter(), &resolved, audience);
+        let open: HashSet<&str> =
+            sources.iter().map(|source| source.id.as_str()).filter(|id| !withheld.contains(*id)).collect();
+        let rows = self.state.with_db(&self.roots, |conn| {
+            let claims = db::claim_texts(conn)?;
+            let from = db::claim_sources(conn)?;
+            let mut scored = meaning.scored(&vector, &claims)?;
+            // A document that was read since the sources were listed is not
+            // known to be open: its claims wait for the next search.
+            scored.retain(|(id, _)| from.get(id).is_some_and(|source| open.contains(source.as_str())));
+            let best = best_matches(scored, meaning.floor(), limit);
+            db::claims_by_ids(conn, &best.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        })?;
+        // Asked once more for the few that are returned: a project may have
+        // been locked in the meantime.
+        Ok(self.claim_hits(rows.into_iter().map(|(_, row)| row).collect(), Some(audience)))
     }
 }
 
-/// The `limit` claims most like the question that are over `floor`, best
-/// first: candidates, not yet results (nothing is cut for being far behind
-/// the best one).
-fn best_candidates(mut scored: Vec<(i64, f32)>, floor: f32, limit: usize) -> Vec<(i64, f32)> {
-    scored.retain(|(_, alike)| *alike >= floor);
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored.truncate(limit);
-    scored
+/// Ends the noting of forgotten keys that a preparation pass began, however
+/// the pass ends (an error and a panic included): a set nobody reads must
+/// not grow with everything that is ever forgotten.
+struct NotingForgotten<'a>(&'a MeaningState);
+
+impl Drop for NotingForgotten<'_> {
+    fn drop(&mut self) {
+        if let Some(vectors) = self.0.inner.vectors.lock().as_mut() {
+            vectors.forgotten = None;
+        }
+    }
 }
 
 /// Run `action`, which forgets documents, and delete the vectors of the

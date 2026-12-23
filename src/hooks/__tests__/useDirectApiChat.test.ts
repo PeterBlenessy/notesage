@@ -1521,3 +1521,113 @@ describe('useDirectApiChat — a knowledge search is made as this chat (project 
     }
   });
 });
+
+// A chat on this path searches Knowledge with `search_knowledge`, whose yes
+// is remembered per AI connection. The bundled `ask-knowledge` skill returns
+// the same claims and quotes through `execute_skill_script`, whose approval
+// is per skill and script, for every connection at once.
+describe('useDirectApiChat — the bundled ask-knowledge skill is not run for a chat', () => {
+  let emitToolCall = true;
+  let toolCall: { id: string; name: string; arguments: Record<string, unknown> };
+  /** The messages the continuation was sent, tool results included. */
+  let continuationMessages: Array<{ role: string; content: unknown }> = [];
+
+  const executeCalls = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'execute_skill_script');
+  const pendingRequest = () => Object.values(useToolPermissionStore.getState().pending)[0] ?? null;
+  const toolResults = () => continuationMessages.filter((m) => m.role === 'tool').map((m) => String(m.content));
+
+  const bundled = { name: 'ask-knowledge', description: 'Search the knowledge base', source: 'notesage-global', path: '/home/u/.notesage/skills/ask-knowledge', has_scripts: true, has_references: false, projectRoot: null };
+
+  beforeEach(() => {
+    emitToolCall = true;
+    continuationMessages = [];
+    toolCall = { id: 'call-s', name: 'execute_skill_script', arguments: { skill_name: 'ask-knowledge', script: 'scripts/search.mjs', args: ['policy rate'] } };
+    useSettingsStore.setState({ toolCallingEnabled: true, chatHistoryLimit: 0, requireAllToolConfirmations: false });
+    useSkillStore.setState({ skills: [bundled], skillTools: [], enabledOverrides: {}, agents: [], activeAgentName: 'general-assistant', agentEnabledOverrides: {} });
+    useChatStore.setState({ conversations: [], activeConversationId: null });
+    useSessionRunStore.setState({ runs: {}, foregroundConversationId: null });
+    resetPermissionStores();
+    useFlagStore.getState().setEnabled('knowledge', true);
+    setMockInvokeHandler('ai_chat_stream_cancel', async () => {});
+    setMockInvokeHandler('hash_skill_script', async () => 'hash-search');
+    setMockInvokeHandler('execute_skill_script', async () => ({ stdout: 'CLAIMS AND QUOTES', stderr: '', exit_code: 0 }));
+    setMockInvokeHandler('ai_chat_stream', async (args) => {
+      const sid = sidOf(args);
+      if (emitToolCall) {
+        emitToolCall = false;
+        setTimeout(() => {
+          emitMockEvent(streamEvent('ai-tool-call', sid), toolCall);
+          emitMockEvent(streamEvent('ai-tool-calls-done', sid), null);
+        }, 0);
+      } else {
+        continuationMessages = (args as { messages: Array<{ role: string; content: unknown }> }).messages;
+        setTimeout(() => emitMockEvent(streamEvent('ai-stream-done', sid), null), 0);
+      }
+    });
+    vi.mocked(invoke).mockClear();
+  });
+
+  afterEach(() => {
+    useFlagStore.getState().setEnabled('knowledge', false);
+  });
+
+  async function runTurn(connectionId: string) {
+    const hook = renderDirectApiChat({ connectionId });
+    await act(async () => { void hook.result.current.sendChatMessage('what do I know?', []); });
+    await wait(80);
+    return hook;
+  }
+
+  it('an "always" given for its script in a chat with a local model does not run it for a cloud chat', async () => {
+    // What "Always" (and "for this session") on the script card stored,
+    // before the skill was refused: neither names a connection.
+    usePermissionStore.getState().allowSkillScriptAlways('ask-knowledge', null, null, 'hash-search');
+    usePermissionStore.getState().allowSkillScriptSession('ask-knowledge');
+
+    await runTurn('conn-cloud');
+
+    expect(executeCalls()).toEqual([]);
+    expect(pendingRequest()).toBeNull();
+    // The model is told what to use instead, and gets no claims.
+    expect(toolResults()).toHaveLength(1);
+    expect(toolResults()[0]).toContain('`search_knowledge`');
+    expect(toolResults()[0]).not.toContain('CLAIMS AND QUOTES');
+  });
+
+  it('puts up no card for it, and reading its instructions is answered the same way', async () => {
+    await runTurn('conn-cloud');
+
+    // Nothing to approve in a call that will not run.
+    expect(pendingRequest()).toBeNull();
+    expect(executeCalls()).toEqual([]);
+    expect(usePermissionStore.getState().skillScriptAlways).toEqual([]);
+    expect(usePermissionStore.getState().skillScriptSession.size).toBe(0);
+
+    emitToolCall = true;
+    toolCall = { id: 'call-r', name: 'read_skill_content', arguments: { skill_name: 'ask-knowledge' } };
+    vi.mocked(invoke).mockClear();
+    await runTurn('conn-cloud');
+
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'read_skill_content')).toBe(false);
+    expect(toolResults()).toHaveLength(1);
+    expect(toolResults()[0]).toContain('`search_knowledge`');
+  });
+
+  it('still asks for, and then runs, a skill the user wrote under the same name', async () => {
+    useSkillStore.setState({
+      skills: [{ ...bundled, source: 'notesage-project', path: '/projects/a/.notesage/skills/ask-knowledge', projectRoot: '/projects/a' }],
+    });
+
+    await runTurn('conn-cloud');
+    expect(pendingRequest()?.name).toBe('execute_skill_script');
+    expect(executeCalls()).toEqual([]);
+
+    await act(async () => { pendingRequest()!.resolve('allow'); });
+    await wait(80);
+
+    expect(executeCalls()).toHaveLength(1);
+    expect(executeCalls()[0][1]).toMatchObject({ skillPath: '/projects/a/.notesage/skills/ask-knowledge', script: 'scripts/search.mjs' });
+    expect(toolResults()[0]).toContain('CLAIMS AND QUOTES');
+  });
+});

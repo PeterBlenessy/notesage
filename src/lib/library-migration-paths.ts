@@ -83,6 +83,13 @@ export interface PathRewritePlan {
    *  PATH — so moving the file changes the key and the sidecar has to be
    *  rewritten under the new name or the comments are lost. */
   sidecars: SidecarMigrationInput[];
+  /**
+   * Folders left out of Knowledge's reading, old → new. They are absolute
+   * paths matched as text, so one that is not rewritten matches nothing in
+   * the moved library and the folder it named is read — and sent to an AI
+   * connection — without anyone having asked for that.
+   */
+  excludedFolders: { from: string; to: string }[];
 }
 
 export interface PathRewriteInputs {
@@ -102,6 +109,8 @@ export interface PathRewriteInputs {
    * it has not actually checked.
    */
   renames?: MigrationRename[];
+  /** Absolute paths of the folders left out of Knowledge's reading. */
+  excludedFolders?: string[];
 }
 
 /**
@@ -137,9 +146,16 @@ export function planPathRewrites(inputs: PathRewriteInputs): PathRewritePlan {
     });
   }
 
+  const excludedFolders: { from: string; to: string }[] = [];
+  for (const from of inputs.excludedFolders ?? []) {
+    const to = move(from);
+    if (to) excludedFolders.push({ from, to });
+  }
+
   return {
     projects,
     documents,
+    excludedFolders,
     // Pins live relative to the library root in the shared file, but the
     // workspace store holds them absolute; one prefix swap covers every one,
     // and the store ignores paths that do not match it.
@@ -163,6 +179,8 @@ export interface PathRewriteDeps {
   renameOpenDocument: (from: string, to: string) => void;
   updateFilePaths: (fromPrefix: string, toPrefix: string) => void;
   migrateSidecars: (inputs: SidecarMigrationInput[]) => Promise<void>;
+  /** Re-point one folder left out of Knowledge's reading. */
+  renameExcludedFolder?: (from: string, to: string) => void;
 }
 
 /**
@@ -180,5 +198,8 @@ export async function applyPathRewrites(
   if (plan.pinPrefix) deps.updateFilePaths(plan.pinPrefix.from, plan.pinPrefix.to);
   // After the sweep, never before: these correct paths the sweep produced.
   for (const { from, to } of plan.renamedPins) deps.updateFilePaths(from, to);
+  // With the other store updates, before the sidecars: it cannot fail, and a
+  // sidecar failure must not leave a private folder readable.
+  for (const { from, to } of plan.excludedFolders) deps.renameExcludedFolder?.(from, to);
   if (plan.sidecars.length) await deps.migrateSidecars(plan.sidecars);
 }

@@ -294,7 +294,11 @@ describe("KnowledgeView", () => {
 
       act(() => useKnowledgeDigestStore.setState({ status: "no-connection" }));
       expect(line()).toContain("AI connection");
-      expect(readNow().disabled).toBe(true);
+      // Not disabled: the status is from the last attempt, and pressing this
+      // is how a connection that has been added since gets tried.
+      expect(readNow().disabled).toBe(false);
+      act(() => useKnowledgeDigestStore.setState({ status: "unsupported-connection" }));
+      expect(readNow().disabled).toBe(false);
 
       act(() => useKnowledgeDigestStore.setState({ status: "limit", usage: { day: localDay(), count: 30 } }));
       expect(line()).toContain("limit");
@@ -328,6 +332,18 @@ describe("KnowledgeView", () => {
       useKnowledgeDigestStore.setState({ run: useKnowledgeDigestStore.getState().run });
       renderWithProviders(<KnowledgeView />);
       await waitFor(() => expect((screen.getByTestId("knowledge-read-now") as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(screen.getByTestId("knowledge-read-now"));
+      expect(run).toHaveBeenCalledWith({ manual: true });
+      run.mockRestore();
+    });
+
+    it("“Read now” is the way out of a status that says there is no connection", async () => {
+      setup({ waiting: 1 });
+      const run = vi.spyOn(useKnowledgeDigestStore.getState(), "run").mockResolvedValue();
+      useKnowledgeDigestStore.setState({ run: useKnowledgeDigestStore.getState().run, status: "no-connection" });
+      renderWithProviders(<KnowledgeView />);
+      await waitFor(() => expect((screen.getByTestId("knowledge-read-now") as HTMLButtonElement).disabled).toBe(false));
+      expect(useKnowledgeDigestStore.getState().status).toBe("no-connection");
       fireEvent.click(screen.getByTestId("knowledge-read-now"));
       expect(run).toHaveBeenCalledWith({ manual: true });
       run.mockRestore();

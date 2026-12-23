@@ -38,6 +38,15 @@ export interface ReadPdfTextOptions {
   timeoutMs?: number;
   /** Read at most this many pages. Default: all of them. */
   maxPages?: number;
+  /**
+   * The file's bytes, when the caller has them already: the file is then not
+   * read again. A scan is opened twice — once to find it has no text, once to
+   * read its pages as pictures — and a large PDF is slow to bring over.
+   */
+  bytes?: number[];
+  /** Handed the file's bytes once they are read, for a caller that may ask
+   *  again with `bytes`. Not called when `bytes` was given. */
+  onBytes?: (bytes: number[]) => void;
 }
 
 /** How one page's text is got: from its text layer, or by recognising the
@@ -160,10 +169,17 @@ export async function readPdfPages(
 
   const read = async (): Promise<string> => {
     let bytes: number[];
-    try {
-      bytes = await tauriApi.readBinaryFile(path);
-    } catch (error) {
-      throw new PdfTextError("unreadable", `The PDF could not be read: ${messageOf(error)}`, error);
+    if (options.bytes) {
+      bytes = options.bytes;
+    } else {
+      try {
+        bytes = await tauriApi.readBinaryFile(path);
+      } catch (error) {
+        throw new PdfTextError("unreadable", `The PDF could not be read: ${messageOf(error)}`, error);
+      }
+      // Not after a timeout: nobody is going to ask again, and the bytes
+      // of a large file would be kept for nothing.
+      if (!abandoned) options.onBytes?.(bytes);
     }
     const [pdfjs] = await Promise.all([
       import("pdfjs-dist"),

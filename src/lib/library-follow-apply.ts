@@ -2,6 +2,7 @@ import { tauriApi } from "@/lib/tauri";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import { applyProjectMoved } from "@/lib/project-moved";
 import { collectSidecarFilePaths } from "@/lib/library-migration-run";
 import { executeRenameTransaction, type SidecarMigrationInput } from "@/lib/rename-transaction";
@@ -87,6 +88,9 @@ export async function followLibraryMove(oldRoot: string, newRoot: string): Promi
     ...editor.openDocuments.map((d) => d.filePath),
     ...editor.persistedTabs.map((t) => t.filePath),
     ...(editor.recentFiles ?? []).map((r) => r.path),
+    // Folders left out of Knowledge's reading: left at the old root they
+    // match nothing, and what they named would be read.
+    ...useKnowledgeDigestStore.getState().excludedFolders,
   ].filter((p): p is string => Boolean(p));
   if (!stored.some((p) => isUnder(p, oldRoot))) return { followed: [] };
 
@@ -152,6 +156,7 @@ export async function followLibraryMove(oldRoot: string, newRoot: string): Promi
     const dest = `${newRoot}/${r.to}`;
     useWorkspaceStore.getState().rebaseStoredPaths(from, dest);
     useEditorStore.getState().renameOpenDocument(from, dest);
+    useKnowledgeDigestStore.getState().renameExcludedPath(from, dest);
   }
 
   const sidecars: SidecarMigrationInput[] = [];

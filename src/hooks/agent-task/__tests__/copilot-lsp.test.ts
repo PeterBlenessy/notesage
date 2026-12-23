@@ -14,6 +14,8 @@ import type { TaskActivityEvent } from '@/hooks/agent-task/run-task';
 import { openCopilotStream, resetCopilotStreams } from '@/lib/ai/copilot-correlation';
 import { usePermissionStore } from '@/stores/permission-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { useSkillStore } from '@/stores/skill-store';
+import { useFlagStore } from '@/stores/flag-store';
 import { useActivityStore } from '@/stores/activity-store';
 import { useMcpStore, type McpServerEntry } from '@/stores/mcp-store';
 import { executeToolCall } from '@/lib/tool-executor';
@@ -143,6 +145,55 @@ describe('Copilot LSP agent task', () => {
     await startBound();
     await emit('copilot-tool-call', toolCall('execute_skill_script'));
     expect(executeToolCall).not.toHaveBeenCalled();
+  });
+
+  it('never runs the bundled ask-knowledge script, even when skill scripts were allowed in a chat', async () => {
+    // A chat searches Knowledge with `search_knowledge`, approved per
+    // connection; the bundled skill's script returns the same claims under
+    // an approval that names no connection. The executor refuses it.
+    const actual = await vi.importActual<typeof import('@/lib/tool-executor')>('@/lib/tool-executor');
+    vi.mocked(executeToolCall).mockImplementationOnce(actual.executeToolCall);
+    useFlagStore.getState().setEnabled('knowledge', true);
+    useSkillStore.setState({
+      skills: [{
+        name: 'ask-knowledge',
+        description: 'Search the knowledge base',
+        source: 'notesage-global',
+        path: '/home/u/.notesage/skills/ask-knowledge',
+        has_scripts: true,
+        has_references: false,
+        projectRoot: null,
+      }],
+      skillTools: [],
+      enabledOverrides: {},
+    });
+    let scriptRuns = 0;
+    setMockInvokeHandler('execute_skill_script', () => {
+      scriptRuns += 1;
+      return { stdout: 'CLAIMS AND QUOTES', stderr: '', exit_code: 0 };
+    });
+    usePermissionStore.getState().allowToolSession('execute_skill_script');
+
+    try {
+      await startBound();
+      await emit('copilot-tool-call', {
+        requestId: 'tool-k',
+        id: 'tc-k',
+        name: 'execute_skill_script',
+        arguments: { skill_name: 'ask-knowledge', script: 'scripts/search.mjs', args: ['policy rate'] },
+        conversationId: 'cop-task',
+      });
+
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+      expect(scriptRuns).toBe(0);
+      const answer = JSON.stringify(callsTo('copilot_lsp_tool_result')[0].args.result);
+      expect(answer).toContain('search_knowledge');
+      expect(answer).toContain('is_error\\":true');
+      expect(answer).not.toContain('CLAIMS AND QUOTES');
+    } finally {
+      useFlagStore.getState().setEnabled('knowledge', false);
+      useSkillStore.setState({ skills: [], skillTools: [] });
+    }
   });
 
   it('runs a built-in read-only tool, scoped to the task project', async () => {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@/test/tauri-mock";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, renderWithProviders, screen, waitFor, within } from "@/test/component-harness";
 import { setMockInvokeHandler } from "@/test/tauri-mock";
 import type { Connection } from "@/lib/ai/connections";
@@ -326,7 +326,7 @@ describe("where the documents disagree", () => {
 
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(
-        "Not checked: 1 of this topic's documents is in a project locked to another AI connection.",
+        "Not checked: 1 of this topic's documents may not be sent to this AI connection. It is in a project locked to another connection, or it can no longer be found.",
       ),
     );
     expect(completeOnce).not.toHaveBeenCalled();
@@ -580,18 +580,134 @@ describe("the review list", () => {
     }
   });
 
-  it("offers a set-aside or changed document to the model again", async () => {
+  it("offers a set-aside document to the model again", async () => {
     record("knowledge_forget_source", () => undefined);
     await mountReview();
 
     fireEvent.click(within(screen.getByTestId("knowledge-review-skipped")).getAllByTestId("knowledge-review-try-again")[0]);
     await waitFor(() => expect(calls("knowledge_forget_source")).toEqual([{ id: "k1" }]));
-    fireEvent.click(within(screen.getByTestId("knowledge-review-stale")).getByTestId("knowledge-review-readAgain"));
-    await waitFor(() => expect(calls("knowledge_forget_source")).toEqual([{ id: "k1" }, { id: "s1" }]));
+    // Nothing was kept from it, so there was nothing to ask about.
+    expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // A document that is still there can be opened from the list.
     fireEvent.click(within(screen.getByTestId("knowledge-review-skipped")).getByTestId("knowledge-review-document"));
     expect(openFileMock).toHaveBeenCalledWith("/lib/Inbox/letter.pdf", "letter.pdf");
+  });
+
+  // "Read again" forgets the record, and the deletion syncs. The list also
+  // holds documents the reading scope will never offer again (a folder left
+  // out and kept, the whole-library switch now off, a project locked to
+  // another connection), and for those the claims do not come back.
+  describe("Read again", () => {
+    const realRun = useKnowledgeDigestStore.getState().run;
+    const run = vi.fn<(options?: { manual?: boolean }) => Promise<void>>();
+
+    beforeEach(() => {
+      run.mockReset();
+      run.mockResolvedValue(undefined);
+      useKnowledgeDigestStore.setState({ run });
+    });
+    afterEach(() => {
+      useKnowledgeDigestStore.setState({ run: realRun });
+    });
+
+    const readAgainIn = (section: string) => within(screen.getByTestId(section)).getByTestId("knowledge-review-readAgain");
+
+    it("asks first for a document with claims, in words that say what goes and what comes back", async () => {
+      record("knowledge_forget_source", () => undefined);
+      await mountReview();
+
+      fireEvent.click(readAgainIn("knowledge-review-stale"));
+      const dialog = await screen.findByRole("alertdialog");
+
+      expect(calls("knowledge_forget_source")).toEqual([]);
+      expect(run).not.toHaveBeenCalled();
+      expect(dialog.textContent).toContain("Read “Roof survey” again?");
+      expect(dialog.textContent).toContain("The summary, the topics and the 2 claims learned from this document are removed first");
+      expect(dialog.textContent).toContain("on all your devices");
+      expect(dialog.textContent).toContain("read again only if it is still among the documents Knowledge reads");
+      // The button that forgets is not the one Return presses.
+      const cancel = within(dialog).getByText("Cancel");
+      const confirm = within(dialog).getByTestId("knowledge-review-read-again-confirm");
+      expect(confirm.textContent).toBe("Forget and read again");
+      await waitFor(() => expect(document.activeElement).toBe(cancel));
+      expect(document.activeElement).not.toBe(confirm);
+    });
+
+    it("says one claim in the singular", async () => {
+      await mountReview({ ...HEALTH, stale: [{ source: src("s1", "Roof survey", { stale: true }), claims: 1 }] });
+
+      fireEvent.click(readAgainIn("knowledge-review-stale"));
+
+      expect((await screen.findByRole("alertdialog")).textContent).toContain("the 1 claim learned from this document");
+    });
+
+    it("forgets nothing, and reads nothing, when the answer is Cancel", async () => {
+      record("knowledge_forget_source", () => undefined);
+      await mountReview();
+
+      fireEvent.click(readAgainIn("knowledge-review-stale"));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByText("Cancel"));
+
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(calls("knowledge_forget_source")).toEqual([]);
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("on a yes, forgets the record and starts a reading pass the way Read now does", async () => {
+      record("knowledge_forget_source", () => undefined);
+      await mountReview();
+
+      fireEvent.click(readAgainIn("knowledge-review-stale"));
+      await screen.findByRole("alertdialog");
+      fireEvent.click(screen.getByTestId("knowledge-review-read-again-confirm"));
+
+      await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      expect(calls("knowledge_forget_source")).toEqual([{ id: "s1" }]);
+      // Started by hand: it runs with automatic reading off, as Read now does.
+      expect(run).toHaveBeenCalledWith({ manual: true });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it("reads a document with no claims again at one click: there is only a summary to lose", async () => {
+      record("knowledge_forget_source", () => undefined);
+      await mountReview();
+
+      fireEvent.click(readAgainIn("knowledge-review-without-claims"));
+
+      await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(calls("knowledge_forget_source")).toEqual([{ id: "w1" }]);
+      expect(run).toHaveBeenCalledWith({ manual: true });
+    });
+
+    it("starts no pass when the record could not be forgotten, and says so", async () => {
+      record("knowledge_forget_source", () => {
+        throw new Error("Knowledge DB: disk I/O error");
+      });
+      await mountReview();
+
+      fireEvent.click(readAgainIn("knowledge-review-without-claims"));
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Could not forget “A poem”."));
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("does not let a pass that fails to start go unhandled", async () => {
+      // An unhandled rejection fails the whole run, so passing is the check.
+      record("knowledge_forget_source", () => undefined);
+      run.mockRejectedValue(new Error("localStorage quota"));
+      await mountReview();
+
+      fireEvent.click(readAgainIn("knowledge-review-without-claims"));
+
+      await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(toast.error).not.toHaveBeenCalled();
+    });
   });
 
   it("separates a merged name, and opens a topic from the list and comes back to it", async () => {

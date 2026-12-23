@@ -18,6 +18,7 @@ import { callMcpTool } from '@/lib/mcp/tool-call';
 import { tauriApi } from '@/lib/tauri';
 import { isFlagEnabled } from '@/stores/flag-store';
 import { ASK_TOOL_NAME, searchKnowledgeForChat } from '@/lib/knowledge/ask';
+import { isBundledKnowledgeSkill } from '@/lib/knowledge/ask-skill';
 import { KNOWLEDGE_ERRORS, isKnowledgeError } from '@/lib/knowledge/types';
 
 /** Who a chat is, to Knowledge: nobody a project lock names. */
@@ -155,6 +156,41 @@ export function resolveSkillScriptTarget(
   return null;
 }
 
+/**
+ * What a chat is told when it reaches for the bundled Knowledge skill.
+ *
+ * A chat whose tool loop the app runs searches Knowledge with
+ * `search_knowledge`, which asks first and remembers the answer for the AI
+ * connection it was given to. The skill's script returns the same claims,
+ * quotes, titles and file paths, but a skill script is approved for every
+ * connection at once: a yes given in a chat with a local model would let a
+ * chat with a cloud provider search without asking. So the executor never
+ * runs it, whatever the caller's permission layer decided.
+ */
+export const KNOWLEDGE_SKILL_REFUSAL =
+  `The ask-knowledge skill is only for agents that have no \`${ASK_TOOL_NAME}\` tool, and is not available in this chat. ` +
+  `Search the user's knowledge with the \`${ASK_TOOL_NAME}\` tool instead: it runs the same search.`;
+
+/**
+ * Whether a tool call targets the bundled Knowledge skill: reading it, or
+ * running its script through `execute_skill_script` or a `skill__…` tool.
+ * {@link executeToolCall} answers such a call with
+ * {@link KNOWLEDGE_SKILL_REFUSAL}. Callers use this to skip the permission
+ * card: there is nothing to approve in a call that will not run.
+ */
+export function isKnowledgeSkillCall(name: string, args: Record<string, unknown>): boolean {
+  const store = useSkillStore.getState();
+  let skillName: unknown;
+  if (name === 'execute_skill_script' || name === 'read_skill_content') {
+    skillName = args.skill_name;
+  } else if (name.startsWith(SKILL_TOOL_PREFIX)) {
+    skillName = store.getSkillToolByName(name)?.skill_name;
+  }
+  if (typeof skillName !== 'string' || !skillName) return false;
+  const skill = store.getSkillByName(skillName);
+  return !!skill && isBundledKnowledgeSkill(skill);
+}
+
 /** Per-call options for {@link executeToolCall}. */
 export interface ToolCallOptions {
   /**
@@ -197,6 +233,7 @@ async function executeSkillTool(
   if (!skill) {
     throw new Error(`Skill not found: ${skillTool.skill_name}`);
   }
+  if (isBundledKnowledgeSkill(skill)) throw new Error(KNOWLEDGE_SKILL_REFUSAL);
 
   // For explicit schemas with no arg_mapping, pass args directly as string array
   const scriptArgs =
@@ -396,6 +433,9 @@ export async function executeToolCall(
         if (!skillName) throw new Error('Missing required argument: skill_name');
         const skill = useSkillStore.getState().getSkillByName(skillName);
         if (!skill) throw new Error(`Skill not found: ${skillName}`);
+        // Its instructions are how to run the script below, which a chat
+        // may not: point at `search_knowledge` here rather than a step later.
+        if (isBundledKnowledgeSkill(skill)) throw new Error(KNOWLEDGE_SKILL_REFUSAL);
         const result = await invoke<SkillContent>('read_skill_content', {
           skillPath: skill.path,
         });
@@ -411,6 +451,9 @@ export async function executeToolCall(
           throw new Error('Missing required arguments: skill_name, script');
         const skill = useSkillStore.getState().getSkillByName(skillName);
         if (!skill) throw new Error(`Skill not found: ${skillName}`);
+        // Refused HERE, and not only where permissions are checked, so that
+        // no caller can let it through: see `KNOWLEDGE_SKILL_REFUSAL`.
+        if (isBundledKnowledgeSkill(skill)) throw new Error(KNOWLEDGE_SKILL_REFUSAL);
         const result = await invoke<ScriptResult>('execute_skill_script', {
           skillPath: skill.path,
           script,

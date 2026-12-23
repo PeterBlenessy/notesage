@@ -116,6 +116,9 @@ export async function readScannedPdfText(path: string, options: ReadScannedPdfOp
       maxChars: options.maxChars,
       timeoutMs: options.timeoutMs ?? OCR_TIMEOUT_MS,
       maxPages: options.maxPages ?? OCR_MAX_PAGES,
+      // The caller has just opened this file to find it has no text.
+      bytes: options.bytes,
+      onBytes: options.onBytes,
     },
     async (page, abandoned) => {
       if (stopped()) throw new PdfTextError("unreadable", "Reading the scan was stopped");

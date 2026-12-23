@@ -59,8 +59,10 @@ export type CheckOutcome =
   | { status: "too-few" }
   | { status: "no-connection" }
   | { status: "unsupported-connection" }
-  /** Some of the topic's documents are in a project locked to another AI
-   *  connection; nothing was sent. */
+  /** Some of the topic's documents may not be given to the connection that
+   *  would check it: in a project locked to another one, or (while some
+   *  project is locked) no longer to be found, or forgotten on another
+   *  device. Nothing was sent. */
   | { status: "locked"; documents: number }
   /** The model answered something that is not a list of pairs. */
   | { status: "unreadable" }

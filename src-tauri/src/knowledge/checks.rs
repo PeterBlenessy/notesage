@@ -160,6 +160,86 @@ pub(crate) fn delete_check(root: &Path, key: &str) -> Result<bool, String> {
     }
 }
 
+/// Whether the check in `json` names one of `sources` in a pair. Read as
+/// plain JSON: a check this build does not understand (a newer one) quotes
+/// claims all the same.
+fn cites(json: &str, sources: &std::collections::HashSet<&str>) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else { return false };
+    let Some(pairs) = value.get("contradictions").and_then(|pairs| pairs.as_array()) else { return false };
+    pairs.iter().any(|pair| {
+        ["a", "b"].iter().any(|side| {
+            pair.get(side)
+                .and_then(|claim| claim.get("source"))
+                .and_then(|source| source.as_str())
+                .is_some_and(|source| sources.contains(source))
+        })
+    })
+}
+
+/// Delete every stored check under `roots` that names one of `sources`.
+/// Returns how many files were removed.
+///
+/// A check keeps the text of the claims it found to disagree, and the
+/// model's sentence about them. When a source is forgotten, that is text of
+/// a document the user wanted out: the whole check goes (the topic's claims
+/// are no longer the ones that were checked anyway).
+///
+/// `topics` are the keys of topics those sources were filed under. The check
+/// of such a topic that cannot be read now (not downloaded) is deleted
+/// unread, with its placeholder: it may quote them, and reading it would
+/// download it. Any other check that cannot be read is left alone.
+///
+/// Every file is tried; the first failure is reported.
+pub(crate) fn delete_citing(
+    roots: &[PathBuf],
+    sources: &std::collections::HashSet<&str>,
+    topics: &[String],
+    fs: &dyn FileAccess,
+) -> Result<usize, String> {
+    let of_topics: std::collections::HashSet<String> = topics.iter().map(|key| aliases::alias_id(key)).collect();
+    let mut removed = 0;
+    let mut failed: Option<String> = None;
+    for root in roots {
+        let dir = checks_dir(root);
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let file = dir.join(&name);
+            // The placeholder an older macOS leaves for an evicted file.
+            let stub_of = name.strip_prefix('.').and_then(|rest| rest.strip_suffix(".json.icloud"));
+            let goes = match (stub_of, name.strip_suffix(".json")) {
+                (Some(id), _) => of_topics.contains(id),
+                (None, Some(id)) if !name.starts_with('.') && records::is_valid_id(id) => {
+                    let unread = || of_topics.contains(id);
+                    match fs.stat(&file) {
+                        Ok(stat) if stat.dataless => unread(),
+                        Ok(_) => match fs.read(&file) {
+                            Ok(json) => cites(&json, sources),
+                            Err(_) => unread(),
+                        },
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !goes {
+                continue;
+            }
+            match std::fs::remove_file(&file) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    failed.get_or_insert(format!("Failed to delete {}: {}", file.display(), e));
+                }
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(removed),
+    }
+}
+
 /// Every stored check under `roots` that can be read now, one per topic (the
 /// first root wins), in file-name order.
 pub(crate) fn list_checks(roots: &[PathBuf], fs: &dyn FileAccess) -> Vec<CheckRecord> {
@@ -318,6 +398,66 @@ mod tests {
             assert!(list_checks(&roots, &RealFs).is_empty(), "{content}");
         }
         assert!(write_check(dir.path(), &check("   ")).is_err());
+    }
+
+    #[test]
+    fn checks_that_name_a_source_are_deleted_under_every_root() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let roots = [first.path().to_path_buf(), second.path().to_path_buf(), PathBuf::from("/no/such/root")];
+        // Names sources 1 and 2.
+        let cited = write_check(first.path(), &check("Riksbanken")).unwrap();
+        let copy = write_check(second.path(), &check("Riksbanken")).unwrap();
+        // Names sources 3 and 4.
+        let mut other = check("ECB");
+        other.contradictions = vec![Contradiction { a: claim(3, 1, "x"), b: claim(4, 2, "y"), why: String::new() }];
+        let kept = write_check(second.path(), &other).unwrap();
+        // Written by a newer build: not understood, but it quotes all the same.
+        let newer = check_path(first.path(), "fed");
+        std::fs::write(
+            &newer,
+            format!(r#"{{"version":99,"topic":"Fed","contradictions":[{{"a":{{"source":"{}"}},"b":{{"source":"{}"}}}}]}}"#, id_of(2), id_of(9)),
+        )
+        .unwrap();
+        // Not checks at all.
+        let stray = checks_dir(first.path()).join("notes.json");
+        std::fs::write(&stray, "{}").unwrap();
+
+        let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        assert_eq!(delete_citing(&roots, &none, &[], &RealFs), Ok(0));
+        let two = id_of(2);
+        let gone: std::collections::HashSet<&str> = [two.as_str()].into_iter().collect();
+        assert_eq!(delete_citing(&roots, &gone, &[], &RealFs), Ok(3));
+        assert!(!cited.exists() && !copy.exists() && !newer.exists());
+        assert!(kept.exists() && stray.exists());
+        assert_eq!(delete_citing(&roots, &gone, &[], &RealFs), Ok(0));
+    }
+
+    #[test]
+    fn a_check_that_cannot_be_read_goes_unread_only_for_a_topic_of_the_forgotten_source() {
+        use super::super::records::tests::FakeFs;
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().to_path_buf()];
+        let evicted = write_check(dir.path(), &check("Riksbanken")).unwrap();
+        let other = write_check(dir.path(), &check("ECB")).unwrap();
+        // A placeholder, as an older macOS leaves it.
+        let stub = checks_dir(dir.path()).join(format!(".{}.json.icloud", aliases::alias_id("fed")));
+        std::fs::write(&stub, "stub").unwrap();
+        let fs = FakeFs::default();
+        fs.evict(&evicted);
+        fs.evict(&other);
+
+        let nine = id_of(9);
+        let gone: std::collections::HashSet<&str> = [nine.as_str()].into_iter().collect();
+        // Nothing is known to quote source 9, and nothing is read.
+        assert_eq!(delete_citing(&roots, &gone, &[], &fs), Ok(0));
+        assert_eq!(fs.attempts(&evicted) + fs.attempts(&other), 0);
+        // It was filed under two of the topics: their checks go unread.
+        let topics = ["riksbanken".to_string(), "fed".to_string()];
+        assert_eq!(delete_citing(&roots, &gone, &topics, &fs), Ok(2));
+        assert!(!evicted.exists() && !stub.exists());
+        assert!(other.exists());
+        assert_eq!(fs.attempts(&other), 0);
     }
 
     #[test]

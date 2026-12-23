@@ -17,6 +17,7 @@ import {
   type CandidateOptions,
   type ScopeFolder,
 } from "@/lib/knowledge/types";
+import { rebase } from "@/lib/library-migration-paths";
 import { libraryRootOfInbox, recordingsDir } from "@/lib/notes-root";
 import type { Connection } from "@/lib/ai/connections";
 import { tauriApi } from "@/lib/tauri";
@@ -184,6 +185,10 @@ interface KnowledgeDigestStore extends DigestScope {
   /**
    * Folders (absolute paths) that are never read, whatever the switches
    * say. Persisted, per device: a path is where the library is on this Mac.
+   * A path names a folder only for as long as the folder stays put, so every
+   * rename and move the app makes or hears of goes through
+   * `renameExcludedPath`; a folder renamed behind the app's back is shown as
+   * not found in the list (`ExcludedFolders`).
    */
   excludedFolders: string[];
 
@@ -223,6 +228,13 @@ interface KnowledgeDigestStore extends DigestScope {
   excludeFolder: (folder: string) => ExcludeProblem | null;
   /** Read a folder again. */
   includeFolder: (folder: string) => void;
+  /**
+   * Something was renamed or moved from `oldPath` to `newPath`: a left-out
+   * folder that is it, or lies inside it, is left out under its new path.
+   * Without this the old path stays listed, matches nothing, and the folder
+   * is read again without anyone having asked for that.
+   */
+  renameExcludedPath: (oldPath: string, newPath: string) => void;
   /** Ask the system whether it can recognise text (once per launch). */
   checkOcr: () => Promise<boolean>;
   /**
@@ -241,6 +253,14 @@ interface KnowledgeDigestStore extends DigestScope {
   /** Stop after the document in hand. */
   stop: () => void;
   refreshPending: () => Promise<void>;
+  /**
+   * What stood in the way of reading may be gone: a connection was added or
+   * Agent Tasks routed elsewhere (`rerouted`), the daily limit was raised, a
+   * new day began. Drops a status that is no longer true and, with automatic
+   * reading on, starts a pass. Nothing else would: those statuses are set on
+   * the way out of `run`, and a quiet Inbox calls it again for nothing.
+   */
+  reconsider: (options?: { rerouted?: boolean }) => Promise<void>;
 }
 
 export function localDay(now: Date = new Date()): string {
@@ -263,14 +283,39 @@ export function digestRoute(): { connection: Connection; model: string | undefin
   return null;
 }
 
+type Route = NonNullable<ReturnType<typeof digestRoute>>;
+
+/**
+ * The route as one value to compare: which connection, which model, and
+ * whether it can be used for this at all. Empty when there is none.
+ */
+export function digestRouteKey(route: Route | null = digestRoute()): string {
+  if (!route) return "";
+  const model = route.model ?? route.connection.config?.model ?? "";
+  return `${route.connection.id}\n${model}${canDigestWith(route.connection) ? "" : "\nunsupported"}`;
+}
+
+/** Why nothing can be read over `route`, or `null` when it can. */
+function routeProblem(route: Route | null): "no-connection" | "unsupported-connection" | null {
+  if (!route) return "no-connection";
+  return canDigestWith(route.connection) ? null : "unsupported-connection";
+}
+
 /** Unreadable-answer counts per source, kept across passes within a session. */
 const unreadable = new Map<string, number>();
-/** Failed model calls per source id, so a failing document goes to the back. */
+/** Failed model calls per source id, so a failing document goes to the back.
+ *  PDFs the reader failed on are in it too, never blamed. */
 const failures = new Map<string, SourceFailure>();
 let stopRequested = false;
 let running = false;
-/** The connection the failure counts were collected against. */
+/** The route the failure counts were collected against. */
 let failuresFor: string | null = null;
+/**
+ * The bytes of the PDF opened last, kept from finding no text in it to
+ * reading it as a scan, so a large file is brought over once and not twice.
+ * Dropped as soon as the document is past the point a scan would be read.
+ */
+let heldPdf: { path: string; bytes: number[] } | null = null;
 
 function countGaveUp(): number {
   let count = 0;
@@ -280,14 +325,21 @@ function countGaveUp(): number {
 
 /** The PDF reader pulls in the whole PDF engine; loaded when a PDF turns up. */
 async function readPdfText(path: string): Promise<string> {
+  heldPdf = null;
   const { readPdfText: read } = await import("@/lib/knowledge/pdf-text");
-  return read(path);
+  return read(path, {
+    onBytes: (bytes) => {
+      heldPdf = { path, bytes };
+    },
+  });
 }
 
 /** The same, for a PDF that is pictures of pages. */
 async function readScannedPdfText(path: string, stopped: () => boolean): Promise<string> {
+  const bytes = heldPdf?.path === path ? heldPdf.bytes : undefined;
+  heldPdf = null;
   const { readScannedPdfText: read } = await import("@/lib/knowledge/pdf-ocr");
-  return read(path, { stopped });
+  return read(path, { stopped, bytes });
 }
 
 /** The reason a scan was set aside under, before scans could be read. */
@@ -386,6 +438,21 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         void get().refreshPending();
       },
 
+      renameExcludedPath: (oldPath, newPath) => {
+        const from = folderKey(oldPath);
+        const to = folderKey(newPath);
+        if (from === "" || to === "" || from === to) return;
+        const listed = get().excludedFolders;
+        if (!listed.some((entry) => isInsideFolder(entry, from))) return;
+        const moved = listed.map((entry) => rebase(folderKey(entry), from, to) ?? entry);
+        // A folder moved into one that is left out already is covered by it.
+        const kept = moved.filter(
+          (entry, index) =>
+            moved.indexOf(entry) === index && !moved.some((other) => other !== entry && isInsideFolder(entry, other)),
+        );
+        set({ excludedFolders: kept.sort() });
+      },
+
       usedToday: () => {
         const { usage } = get();
         return usage.day === localDay() ? usage.count : 0;
@@ -416,6 +483,23 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         }
       },
 
+      reconsider: async ({ rerouted = false } = {}) => {
+        // A pass in hand looks at the route, the limit and the day itself.
+        if (running) return;
+        const today = localDay();
+        if (get().usage.day !== today) set({ usage: { day: today, count: 0 } });
+        const { status } = get();
+        if (rerouted && (status === "no-connection" || status === "unsupported-connection")) {
+          set({ status: routeProblem(digestRoute()) ?? "idle" });
+        } else if (rerouted && status === "failing") {
+          // The wait was for the connection that was not answering.
+          set({ status: "idle", lastError: null, retryAt: 0 });
+        } else if (status === "limit" && get().usedToday() < get().dailyLimit) {
+          set({ status: "idle" });
+        }
+        await get().run();
+      },
+
       run: async ({ manual = false } = {}) => {
         if (running) return;
         if (!isFlagEnabled("knowledge")) return;
@@ -426,25 +510,35 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
         if (!dir) return;
 
         const route = digestRoute();
-        if (!route) {
-          set({ status: "no-connection" });
+        const problem = routeProblem(route);
+        if (!route || problem) {
+          set({ status: problem ?? "no-connection" });
           return;
         }
         const { connection, model } = route;
-        if (!canDigestWith(connection)) {
-          set({ status: "unsupported-connection" });
-          return;
-        }
 
         running = true;
         stopRequested = false;
         // What one model could not read says nothing about another.
-        const routed = `${connection.id}\n${model ?? ""}`;
+        const routed = digestRouteKey(route);
         if (failuresFor !== routed) {
           failures.clear();
           unreadable.clear();
           failuresFor = routed;
         }
+        /**
+         * False once Agent Tasks has been routed elsewhere (or to another
+         * model) while this pass is running. Everything in the pass — the
+         * candidate list, the locks the backend applied, the prompts — is for
+         * the connection it started with, and what the user is told about
+         * where their documents go names the new one. So the pass ends before
+         * its next document, and another is started for the new route (below).
+         */
+        const sameRoute = () => digestRouteKey() === routed;
+        /** The user pressed Stop: nothing starts again by itself after that. */
+        let stoppedByUser = false;
+        /** The switches the batch in hand was listed under. */
+        let listedUnder = { includeTranscripts: get().includeTranscripts, includeLibrary: get().includeLibrary };
         set({ status: "running", lastError: null, gaveUp: countGaveUp() });
         try {
           // Asked for every scan, not once per pass: the user may switch
@@ -465,22 +559,56 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
             readScannedPdfText,
             scansWanted,
             // Asked for afresh each time: the switches may change mid-pass.
-            candidates: (limit) => {
-              const { folders, options } = digestScope(dir, get(), connection.id, get().excludedFolders);
-              return tauriApi.knowledgeCandidates(folders, options, limit);
+            candidates: (limit, listing) => {
+              const state = get();
+              listedUnder = { includeTranscripts: state.includeTranscripts, includeLibrary: state.includeLibrary };
+              const { folders, options } = digestScope(dir, state, connection.id, state.excludedFolders);
+              return tauriApi.knowledgeCandidates(
+                folders,
+                listing?.withoutPdfs ? { ...options, pdfs: false } : options,
+                limit,
+              );
+            },
+            // A batch is listed once and read over minutes. What the user
+            // takes out of the reading meanwhile must not be sent, or saved
+            // when its answer comes back.
+            stillWanted: (candidate) => {
+              const now = get();
+              if (now.excludedFolders.some((folder) => isInsideFolder(candidate.path, folder))) return false;
+              if (candidate.kind === "pdf" && !now.includePdfs) return false;
+              // Transcripts or the whole library were switched off after the
+              // listing: outside the Inbox, a document may have been listed
+              // only because of them. The Inbox itself is always read.
+              const narrowed =
+                (listedUnder.includeTranscripts && !now.includeTranscripts) ||
+                (listedUnder.includeLibrary && !now.includeLibrary);
+              return !narrowed || isInsideFolder(candidate.path, dir);
             },
             callsLeft: () => get().dailyLimit - get().usedToday(),
-            shouldContinue: () => !stopRequested && isFlagEnabled("knowledge") && (manual || get().autoProcess),
+            shouldContinue: () =>
+              !stopRequested && isFlagEnabled("knowledge") && (manual || get().autoProcess) && sameRoute(),
             onModelCall: () => {
+              // Past the point a scan would be read: its bytes can go.
+              heldPdf = null;
               const today = localDay();
               const used = get().usage.day === today ? get().usage.count : 0;
               set({ usage: { day: today, count: used + 1 } });
             },
+            onModelCallFailed: () => {
+              // Nothing came back, so nothing was read on the allowance: an
+              // outage must not use up the day.
+              const { usage } = get();
+              if (usage.day === localDay() && usage.count > 0) set({ usage: { ...usage, count: usage.count - 1 } });
+            },
             onStart: (candidate) => set({ current: candidate.title }),
             onOutcome: (candidate, outcome: DigestOutcome) => {
+              heldPdf = null;
               if (outcome.status === "saved") set({ savedThisSession: get().savedThisSession + 1 });
               if (outcome.status === "failed") {
                 log.warn("knowledge", "Could not digest a document", { path: candidate.path, error: outcome.error });
+              }
+              if (outcome.status === "deferred" && outcome.reason === "reader") {
+                log.warn("knowledge", "The PDF reader failed; the document waits", { path: candidate.path });
               }
             },
           });
@@ -505,10 +633,22 @@ export const useKnowledgeDigestStore = create<KnowledgeDigestStore>()(
           log.error("knowledge", "Inbox processing stopped", error);
           set({ status: "failing", lastError: message, retryAt: Date.now() + RETRY_AFTER_MS });
         } finally {
+          stoppedByUser = stopRequested;
           running = false;
           stopRequested = false;
+          heldPdf = null;
           set({ current: null, gaveUp: countGaveUp() });
           await get().refreshPending();
+        }
+        // The route changed under the pass, whichever way the pass ended:
+        // start again on the new one. By the rules of any start — automatic
+        // reading still on, or the "Read now" that began this pass — and a
+        // route that is missing, or cannot do this, is said by the new pass
+        // on its way out. What the old connection failed at is not held
+        // against the new one.
+        if (!stoppedByUser && !sameRoute()) {
+          if (get().status === "failing") set({ status: "idle", lastError: null, retryAt: 0 });
+          await get().run({ manual });
         }
       },
     }),
@@ -537,4 +677,5 @@ export function resetKnowledgeDigestForTests(): void {
   unreadable.clear();
   failures.clear();
   failuresFor = null;
+  heldPdf = null;
 }

@@ -13,19 +13,40 @@ vi.mock("@/lib/knowledge/complete", async (original) => ({
     completeOnce(prompt, connection, options),
 }));
 
+interface PdfReadOptions {
+  bytes?: number[];
+  onBytes?: (bytes: number[]) => void;
+}
+/** The options the store handed the two PDF readers, in call order. */
+const pdfReads: Array<{ reader: "text" | "scan"; options: PdfReadOptions }> = [];
+
+let handsOverBytes = true;
+function bytesOf(path: string): number[] {
+  return Array.from(path, (char) => char.charCodeAt(0));
+}
+
 const readPdfText = vi.fn<(path: string) => Promise<string>>();
 vi.mock("@/lib/knowledge/pdf-text", () => ({
-  readPdfText: (path: string) => readPdfText(path),
+  readPdfText: (path: string, options: PdfReadOptions = {}) => {
+    pdfReads.push({ reader: "text", options });
+    // The real reader hands over the file's bytes once it has them.
+    if (handsOverBytes) options.onBytes?.(bytesOf(path));
+    return readPdfText(path);
+  },
 }));
 
 const readScannedPdfText = vi.fn<(path: string) => Promise<string>>();
 vi.mock("@/lib/knowledge/pdf-ocr", () => ({
-  readScannedPdfText: (path: string) => readScannedPdfText(path),
+  readScannedPdfText: (path: string, options: PdfReadOptions = {}) => {
+    pdfReads.push({ reader: "scan", options });
+    return readScannedPdfText(path);
+  },
 }));
 
 import {
   DEFAULT_DAILY_LIMIT,
   DEFAULT_SCOPE,
+  digestRouteKey,
   digestScope,
   excludeProblem,
   isInsideFolder,
@@ -84,6 +105,63 @@ function backend(count: number) {
   return { waiting, saved };
 }
 
+interface Listing {
+  folders: Array<{ path: string }>;
+  options: { pdfs: boolean; exclude: string[]; connection: string | null };
+}
+
+/**
+ * A stand-in for the backend that lists the way the real one does: what lies
+ * in the folders asked for, less the folders left out and (when PDFs are off)
+ * the PDFs. `listings` is every question it was asked.
+ */
+function library(documents: KnowledgeCandidate[]) {
+  let waiting = [...documents];
+  const saved: string[] = [];
+  const skipped: Array<{ id: string; reason: string }> = [];
+  const listings: Listing[] = [];
+  setMockInvokeHandler("knowledge_candidates", (args) => {
+    const { folders, options } = args as unknown as Listing;
+    listings.push({ folders, options });
+    return waiting
+      .filter((c) => folders.some((folder) => isInsideFolder(c.path, folder.path)))
+      .filter((c) => !options.exclude.some((folder) => isInsideFolder(c.path, folder)))
+      .filter((c) => options.pdfs || c.kind !== "pdf")
+      .slice(0, Number(args?.limit));
+  });
+  setMockInvokeHandler("knowledge_topic_names", () => []);
+  setMockInvokeHandler("knowledge_source_text", (args) => {
+    const found = documents.find((c) => c.path === args?.path) ?? candidate(0);
+    const pdf = found.kind === "pdf";
+    return {
+      id: found.id, path: found.path, title: found.title, url: null, kind: found.kind,
+      text: pdf ? (typeof args?.text === "string" ? args.text : "") : TEXT,
+      truncated: false, needsText: pdf && typeof args?.text !== "string",
+    };
+  });
+  setMockInvokeHandler("knowledge_save_digest", (args) => {
+    saved.push(String(args?.id));
+    waiting = waiting.filter((c) => c.id !== args?.id);
+    return { id: String(args?.id), kept: 1, dropped: 0 };
+  });
+  setMockInvokeHandler("knowledge_mark_skipped", (args) => {
+    skipped.push({ id: String(args?.id), reason: String(args?.reason) });
+    waiting = waiting.filter((c) => c.id !== args?.id);
+    return undefined;
+  });
+  return { saved, skipped, listings, waiting: () => waiting.map((c) => c.id) };
+}
+
+function doc(path: string, kind: KnowledgeCandidate["kind"] = "html"): KnowledgeCandidate {
+  const name = path.slice(path.lastIndexOf("/") + 1).replace(/\.[a-z]+$/, "");
+  return { path, title: `Title of ${name}`, kind, id: `hash-${name}`, size: 1000, modifiedMs: 1 };
+}
+
+/** The titles of the documents that were sent to a model, in order. */
+function sent(): string[] {
+  return completeOnce.mock.calls.map(([prompt]) => /Title: Title of (\S+)/.exec(prompt)?.[1] ?? "?");
+}
+
 function route(to: Connection | null, model?: string) {
   useRoutingStore.setState({
     getConnectionForUseCase: () => to,
@@ -103,6 +181,8 @@ describe("knowledge-digest-store", () => {
     });
     readPdfText.mockReset();
     readScannedPdfText.mockReset();
+    pdfReads.length = 0;
+    handsOverBytes = true;
     useFlagStore.setState({ enabled: ["knowledge"] });
     useInboxStore.setState({ dir: DIR });
     route(connection);
@@ -650,6 +730,460 @@ describe("knowledge-digest-store", () => {
 
       expect(saved).toContain("hash-1");
       expect(useKnowledgeDigestStore.getState().gaveUp).toBe(0);
+    });
+  });
+
+  describe("an answer that is not a digest", () => {
+    it("is not written down as a document without content, and proves nothing about the connection", async () => {
+      const { saved, skipped, waiting } = library([1, 2, 3, 4].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockResolvedValue("{}");
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(skipped).toEqual([]);
+      expect(saved).toEqual([]);
+      expect(waiting()).toHaveLength(4);
+      // Two in a row: the pass stops as it does for a connection that fails.
+      expect(completeOnce).toHaveBeenCalledTimes(2);
+      expect(useKnowledgeDigestStore.getState().status).toBe("failing");
+    });
+
+    it("still takes the empty reply the prompt asks for as a document without content", async () => {
+      const { skipped } = library([doc(`${DIR}/wall.html`)]);
+      completeOnce.mockResolvedValue('{"summary":"","topics":[],"claims":[]}');
+      await useKnowledgeDigestStore.getState().run();
+      expect(skipped).toEqual([{ id: "hash-wall", reason: "no-content" }]);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+  });
+
+  describe("the day's allowance", () => {
+    it("is not used up by calls that never got an answer", async () => {
+      library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockRejectedValue(new Error("ECONNREFUSED"));
+      // An outage, retried again and again.
+      for (let pass = 0; pass < 20; pass += 1) await useKnowledgeDigestStore.getState().run({ manual: true });
+      expect(completeOnce.mock.calls.length).toBeGreaterThanOrEqual(40);
+      expect(useKnowledgeDigestStore.getState().usedToday()).toBe(0);
+      expect(useKnowledgeDigestStore.getState().status).toBe("failing");
+    });
+
+    it("counts a call while it is out, and keeps it counted once it is answered — usably or not", async () => {
+      library([1, 2].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      const during: number[] = [];
+      completeOnce.mockImplementation(async () => {
+        during.push(useKnowledgeDigestStore.getState().usedToday());
+        return "I would rather not.";
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(during).toEqual([1, 2]);
+      expect(useKnowledgeDigestStore.getState().usedToday()).toBe(2);
+    });
+
+    it("gives back only the failed call, not the ones answered before it", async () => {
+      library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockResolvedValueOnce(ANSWER).mockRejectedValue(new Error("503"));
+      await useKnowledgeDigestStore.getState().run();
+      expect(completeOnce).toHaveBeenCalledTimes(3);
+      expect(useKnowledgeDigestStore.getState().usedToday()).toBe(1);
+    });
+  });
+
+  describe("what is read is narrowed while a pass is running", () => {
+    it("sends nothing more from a folder that is left out, and does not save the answer that was on its way", async () => {
+      const { saved, skipped } = library([
+        doc(`${DIR}/a.html`),
+        doc(`${DIR}/Private/p1.html`),
+        doc(`${DIR}/Private/p2.html`),
+        doc(`${DIR}/b.html`),
+      ]);
+      completeOnce.mockImplementation(async (prompt) => {
+        // p1 is with the model when the user leaves its folder out (and
+        // chooses Forget, which removes what was read there).
+        if (prompt.includes("Title of p1")) {
+          expect(useKnowledgeDigestStore.getState().excludeFolder(`${DIR}/Private`)).toBeNull();
+        }
+        return ANSWER;
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      // p2 was listed in the same batch and is never sent.
+      expect(sent()).toEqual(["a", "p1", "b"]);
+      // The answer for p1 came back after the folder was left out: not saved.
+      expect(saved).toEqual(["hash-a", "hash-b"]);
+      expect(skipped).toEqual([]);
+      const state = useKnowledgeDigestStore.getState();
+      expect(state.savedThisSession).toBe(2);
+      expect(state.status).toBe("idle");
+      // Three calls were made and answered.
+      expect(state.usedToday()).toBe(3);
+    });
+
+    it("stops reading the library the moment it is switched off, and goes on with the Inbox", async () => {
+      useKnowledgeDigestStore.setState({ includeLibrary: true });
+      const { saved, listings } = library([
+        doc(`${DIR}/a.html`),
+        doc("/lib/Notes/n1.md", "markdown"),
+        doc("/lib/Notes/n2.md", "markdown"),
+        doc(`${DIR}/b.html`),
+      ]);
+      completeOnce.mockImplementation(async (prompt) => {
+        if (prompt.includes("Title of n1")) useKnowledgeDigestStore.getState().setScope({ includeLibrary: false });
+        return ANSWER;
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(sent()).toEqual(["a", "n1", "b"]);
+      expect(saved).toEqual(["hash-a", "hash-b"]);
+      // Listed again under the narrower scope.
+      expect(listings[listings.length - 1].folders).toEqual([{ path: DIR }]);
+    });
+
+    it("leaves the PDFs already listed alone once PDFs are switched off", async () => {
+      const { saved, skipped } = library([doc(`${DIR}/a.html`), doc(`${DIR}/paper.pdf`, "pdf"), doc(`${DIR}/b.html`)]);
+      readPdfText.mockResolvedValue(TEXT);
+      completeOnce.mockImplementation(async () => {
+        useKnowledgeDigestStore.getState().setScope({ includePdfs: false });
+        return ANSWER;
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(readPdfText).not.toHaveBeenCalled();
+      expect(saved).toEqual(["hash-a", "hash-b"]);
+      expect(skipped).toEqual([]);
+    });
+
+    it("keeps the document in hand when what is read is widened instead", async () => {
+      const { saved } = library([doc(`${DIR}/a.html`), doc(`${DIR}/b.html`)]);
+      completeOnce.mockImplementation(async () => {
+        useKnowledgeDigestStore.getState().setScope({ includeTranscripts: true, includeLibrary: true });
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(saved).toEqual(["hash-a", "hash-b"]);
+    });
+  });
+
+  describe("the connection changes while a pass is running", () => {
+    const other = { ...connection, id: "c2", label: "Local" } as unknown as Connection;
+
+    it("sends nothing more to the old one, and reads the rest over the new one", async () => {
+      const { saved, listings } = library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockImplementation(async (_prompt, to) => {
+        // Agent Tasks is routed elsewhere while the first document is out,
+        // and the library switched on — confirmed against the new name.
+        if (to.id === "c1") {
+          route(other);
+          useKnowledgeDigestStore.getState().setScope({ includeLibrary: true });
+        }
+        return ANSWER;
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(completeOnce.mock.calls.map(([, to]) => to.id)).toEqual(["c1", "c2", "c2"]);
+      expect(saved).toEqual(["hash-doc-1", "hash-doc-2", "hash-doc-3"]);
+      // The wider scope was never listed for the old connection.
+      for (const listing of listings) {
+        if (listing.folders.length > 1) expect(listing.options.connection).toBe("c2");
+      }
+      expect(listings.some((listing) => listing.folders.length > 1)).toBe(true);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+
+    it("ends there when the model is changed, and goes on with the new one", async () => {
+      library([1, 2].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockImplementation(async () => {
+        route(connection, "a-bigger-model");
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(completeOnce.mock.calls.map(([, , options]) => options.model)).toEqual([undefined, "a-bigger-model"]);
+    });
+
+    it("says so when there is no connection any more, or one that cannot do this", async () => {
+      const { saved } = library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockImplementation(async () => {
+        route(null);
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(saved).toEqual(["hash-doc-1"]);
+      expect(completeOnce).toHaveBeenCalledTimes(1);
+      expect(useKnowledgeDigestStore.getState().status).toBe("no-connection");
+    });
+
+    it("does not start again on its own when automatic reading was switched off meanwhile", async () => {
+      const { saved } = library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockImplementation(async () => {
+        route(other);
+        useKnowledgeDigestStore.setState({ autoProcess: false });
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(saved).toEqual(["hash-doc-1"]);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+
+    it("carries a pass the user started by hand over to the new connection", async () => {
+      const { saved } = library([1, 2].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      useKnowledgeDigestStore.setState({ autoProcess: false });
+      completeOnce.mockImplementation(async (_prompt, to) => {
+        if (to.id === "c1") route(other);
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run({ manual: true });
+      expect(completeOnce.mock.calls.map(([, to]) => to.id)).toEqual(["c1", "c2"]);
+      expect(saved).toHaveLength(2);
+    });
+
+    it("does not start again after the user has stopped it", async () => {
+      const { saved } = library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockImplementation(async () => {
+        useKnowledgeDigestStore.getState().stop();
+        route(other);
+        return ANSWER;
+      });
+      await useKnowledgeDigestStore.getState().run();
+      expect(saved).toEqual(["hash-doc-1"]);
+      expect(completeOnce).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not hold the old connection's failures against the new one", async () => {
+      const { saved } = library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockImplementation(async (_prompt, to) => {
+        if (to.id !== "c1") return ANSWER;
+        // The user gives up on the connection that is not answering and
+        // routes Agent Tasks to another, while its second call is still out.
+        if (completeOnce.mock.calls.length === 2) route(other);
+        throw new Error("no credit");
+      });
+
+      await useKnowledgeDigestStore.getState().run();
+
+      // No ten-minute wait, and no "not answering" left on screen.
+      expect(completeOnce.mock.calls.map(([, to]) => to.id)).toEqual(["c1", "c1", "c2", "c2", "c2"]);
+      expect(saved).toHaveLength(3);
+      const state = useKnowledgeDigestStore.getState();
+      expect(state.status).toBe("idle");
+      expect(state.retryAt).toBe(0);
+      expect(state.lastError).toBeNull();
+      // The two calls that got no answer were given back.
+      expect(state.usedToday()).toBe(3);
+    });
+
+    it("tells one route from another by connection, model and whether it can be used", () => {
+      const first = digestRouteKey();
+      expect(first).not.toBe("");
+      route(connection, "gpt-small");
+      const second = digestRouteKey();
+      expect(second).not.toBe(first);
+      route(other, "gpt-small");
+      expect(digestRouteKey()).not.toBe(second);
+      route(null);
+      expect(digestRouteKey()).toBe("");
+    });
+  });
+
+  describe("what stood in the way is dealt with", () => {
+    it("reads once a connection is there, without waiting for a new capture", async () => {
+      const { saved } = library([doc(`${DIR}/a.html`)]);
+      route(null);
+      await useKnowledgeDigestStore.getState().run();
+      expect(useKnowledgeDigestStore.getState().status).toBe("no-connection");
+
+      route(connection);
+      await useKnowledgeDigestStore.getState().reconsider({ rerouted: true });
+      expect(saved).toEqual(["hash-a"]);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+
+    it("drops the stale status, and sends nothing, when automatic reading is off", async () => {
+      library([doc(`${DIR}/a.html`)]);
+      useKnowledgeDigestStore.setState({ autoProcess: false });
+      route(null);
+      await useKnowledgeDigestStore.getState().run({ manual: true });
+      expect(useKnowledgeDigestStore.getState().status).toBe("no-connection");
+
+      route(connection);
+      await useKnowledgeDigestStore.getState().reconsider({ rerouted: true });
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+      expect(completeOnce).not.toHaveBeenCalled();
+
+      // Routed to one that cannot do this: that is what it says, not "idle".
+      useKnowledgeDigestStore.setState({ status: "no-connection" });
+      route({ ...connection, authMethod: "agent_managed", credentials: { type: "agent_managed", agentBinary: "copilot-language-server" } } as unknown as Connection);
+      await useKnowledgeDigestStore.getState().reconsider({ rerouted: true });
+      expect(useKnowledgeDigestStore.getState().status).toBe("unsupported-connection");
+    });
+
+    it("goes on when the daily limit is raised", async () => {
+      const { saved } = library([1, 2, 3, 4].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      useKnowledgeDigestStore.setState({ dailyLimit: 2 });
+      await useKnowledgeDigestStore.getState().run();
+      expect(useKnowledgeDigestStore.getState().status).toBe("limit");
+
+      // Looked at again with nothing changed: still the limit.
+      await useKnowledgeDigestStore.getState().reconsider();
+      expect(saved).toHaveLength(2);
+      expect(useKnowledgeDigestStore.getState().status).toBe("limit");
+
+      useKnowledgeDigestStore.getState().setDailyLimit(10);
+      await useKnowledgeDigestStore.getState().reconsider();
+      expect(saved).toHaveLength(4);
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+
+    it("drops the limit status when the limit is raised with automatic reading off", async () => {
+      library([1, 2, 3].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      useKnowledgeDigestStore.setState({ dailyLimit: 1, autoProcess: false });
+      await useKnowledgeDigestStore.getState().run({ manual: true });
+      expect(useKnowledgeDigestStore.getState().status).toBe("limit");
+      useKnowledgeDigestStore.getState().setDailyLimit(10);
+      await useKnowledgeDigestStore.getState().reconsider();
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+      expect(completeOnce).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts the new day's allowance and goes on", async () => {
+      const { saved } = library([doc(`${DIR}/a.html`)]);
+      useKnowledgeDigestStore.setState({ status: "limit", usage: { day: "2001-01-01", count: DEFAULT_DAILY_LIMIT } });
+      await useKnowledgeDigestStore.getState().reconsider();
+      expect(saved).toEqual(["hash-a"]);
+      expect(useKnowledgeDigestStore.getState().usage).toEqual({ day: localDay(), count: 1 });
+      expect(useKnowledgeDigestStore.getState().status).toBe("idle");
+    });
+
+    it("does not wait out the old connection's retry delay on a new one", async () => {
+      const { saved } = library([1, 2].map((n) => doc(`${DIR}/doc-${n}.html`)));
+      completeOnce.mockRejectedValue(new Error("no credit"));
+      await useKnowledgeDigestStore.getState().run();
+      expect(useKnowledgeDigestStore.getState().status).toBe("failing");
+
+      completeOnce.mockResolvedValue(ANSWER);
+      // Not a new route: the wait stands.
+      await useKnowledgeDigestStore.getState().reconsider();
+      expect(saved).toEqual([]);
+      expect(useKnowledgeDigestStore.getState().status).toBe("failing");
+
+      route({ ...connection, id: "c2" } as unknown as Connection);
+      await useKnowledgeDigestStore.getState().reconsider({ rerouted: true });
+      expect(saved).toHaveLength(2);
+      expect(useKnowledgeDigestStore.getState().retryAt).toBe(0);
+    });
+  });
+
+  describe("a folder that is left out is renamed or moved", () => {
+    beforeEach(() => {
+      useKnowledgeDigestStore.setState({ excludedFolders: ["/lib/Clients/Acme", "/lib/Diary"] });
+    });
+    const listed = () => useKnowledgeDigestStore.getState().excludedFolders;
+
+    it("stays left out under its new name", () => {
+      useKnowledgeDigestStore.getState().renameExcludedPath("/lib/Diary", "/lib/Journal");
+      expect(listed()).toEqual(["/lib/Clients/Acme", "/lib/Journal"]);
+    });
+
+    it("stays left out when a folder above it is renamed or moved", () => {
+      useKnowledgeDigestStore.getState().renameExcludedPath("/lib/Clients/", "/lib/Work/Customers");
+      expect(listed()).toEqual(["/lib/Diary", "/lib/Work/Customers/Acme"]);
+    });
+
+    it("follows a library that moved", () => {
+      useKnowledgeDigestStore.getState().renameExcludedPath("/lib", "/Users/p/Library/Mobile Documents/Notesage");
+      expect(listed()).toEqual([
+        "/Users/p/Library/Mobile Documents/Notesage/Clients/Acme",
+        "/Users/p/Library/Mobile Documents/Notesage/Diary",
+      ]);
+    });
+
+    it("leaves the list alone for a folder beside it, a file in it, or one whose name merely starts the same", () => {
+      const before = listed();
+      const store = useKnowledgeDigestStore.getState();
+      store.renameExcludedPath("/lib/Diary-old", "/lib/Archive");
+      store.renameExcludedPath("/lib/Diary/2026.md", "/lib/Diary/2027.md");
+      store.renameExcludedPath("/lib/Notes", "/lib/Notes 2");
+      store.renameExcludedPath("/lib/Diary", "/lib/Diary/");
+      store.renameExcludedPath("", "/lib/x");
+      expect(listed()).toBe(before);
+    });
+
+    it("keeps one entry when the folder is moved into one that is left out already", () => {
+      useKnowledgeDigestStore.getState().renameExcludedPath("/lib/Clients/Acme", "/lib/Diary/Acme");
+      expect(listed()).toEqual(["/lib/Diary"]);
+    });
+
+    it("remembers the new path, and hands it to the walk", async () => {
+      useKnowledgeDigestStore.getState().renameExcludedPath("/lib/Diary", "/lib/Journal");
+      const stored = JSON.parse(localStorage.getItem(useKnowledgeDigestStore.persist.getOptions().name ?? "") ?? "{}");
+      expect(stored.state.excludedFolders).toEqual(["/lib/Clients/Acme", "/lib/Journal"]);
+
+      const { listings } = library([]);
+      await useKnowledgeDigestStore.getState().run();
+      expect(listings[0].options.exclude).toEqual(["/lib/Clients/Acme", "/lib/Journal"]);
+    });
+  });
+
+  describe("a PDF reader that is not working", () => {
+    it("sets no PDF aside, stops trying them for the pass, and reads everything else", async () => {
+      const { saved, skipped, listings } = library([
+        doc(`${DIR}/one.pdf`, "pdf"),
+        doc(`${DIR}/two.pdf`, "pdf"),
+        doc(`${DIR}/three.pdf`, "pdf"),
+        doc(`${DIR}/a.html`),
+      ]);
+      // The PDF engine's module does not load.
+      readPdfText.mockRejectedValue(new TypeError("Failed to fetch dynamically imported module"));
+
+      await useKnowledgeDigestStore.getState().run();
+      await useKnowledgeDigestStore.getState().run();
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(skipped).toEqual([]);
+      expect(saved).toEqual(["hash-a"]);
+      // Three passes, two PDFs tried in each at most — never all of them at once.
+      expect(readPdfText.mock.calls.length).toBeLessThanOrEqual(6);
+      expect(listings.some((listing) => listing.options.pdfs === false)).toBe(true);
+      const state = useKnowledgeDigestStore.getState();
+      expect(state.status).toBe("idle");
+      expect(state.gaveUp).toBe(0);
+      expect(state.pending).toBe(3);
+    });
+  });
+
+  describe("the bytes of a scan", () => {
+    const scan = doc(`${DIR}/scan.pdf`, "pdf");
+
+    it("are brought over once: the scan is read from what was opened to look for text", async () => {
+      library([scan]);
+      useKnowledgeDigestStore.setState({ ocrAvailable: true, scansRetried: true });
+      readPdfText.mockResolvedValue("\f");
+      readScannedPdfText.mockResolvedValue(TEXT);
+
+      await useKnowledgeDigestStore.getState().run();
+
+      expect(pdfReads.map((read) => read.reader)).toEqual(["text", "scan"]);
+      expect(pdfReads[1].options.bytes).toEqual(bytesOf(scan.path));
+    });
+
+    it("are never those of another PDF", async () => {
+      const paper = doc(`${DIR}/paper.pdf`, "pdf");
+      library([paper, scan]);
+      useKnowledgeDigestStore.setState({ ocrAvailable: true, scansRetried: true });
+      readPdfText.mockImplementation(async (path) => {
+        // The paper has text; for the scan the bytes are not handed over.
+        handsOverBytes = false;
+        return path === paper.path ? TEXT : "\f";
+      });
+      readScannedPdfText.mockResolvedValue(TEXT);
+
+      await useKnowledgeDigestStore.getState().run();
+
+      const scanRead = pdfReads.find((read) => read.reader === "scan");
+      expect(scanRead).toBeDefined();
+      expect(scanRead?.options.bytes).toBeUndefined();
     });
   });
 });

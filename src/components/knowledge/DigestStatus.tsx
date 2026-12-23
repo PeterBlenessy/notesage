@@ -210,7 +210,10 @@ export function DigestStatus() {
   const limitId = useId();
 
   const running = status === "running";
-  const canRead = !running && pending > 0 && used < dailyLimit && status !== "no-connection" && status !== "unsupported-connection";
+  // Whenever there is something to read and a call left — also while the
+  // status says there is no connection that can do it: a pass looks at the
+  // route again, so pressing this is the way out once that has been put right.
+  const canRead = !running && pending > 0 && used < dailyLimit;
 
   return (
     <section

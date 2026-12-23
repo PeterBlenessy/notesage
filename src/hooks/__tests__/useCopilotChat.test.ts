@@ -12,7 +12,7 @@
  * These tests were authored alongside the fix (red-team TDD).
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import '@/test/tauri-mock';
 import { setMockInvokeHandler, emitMockEvent } from '@/test/tauri-mock';
 import { renderHook, act } from '@testing-library/react';
@@ -28,13 +28,19 @@ import { resetCopilotStreams } from '@/lib/ai/copilot-correlation';
 import { executeToolCall } from '@/lib/tool-executor';
 import { useToolPermissionStore } from '@/stores/tool-permission-store';
 import { usePermissionStore } from '@/stores/permission-store';
+import { useSkillStore } from '@/stores/skill-store';
+import { useFlagStore } from '@/stores/flag-store';
+import { invoke } from '@tauri-apps/api/core';
 
 // ---------------------------------------------------------------------------
 // Logger mock (prevents noise)
 // ---------------------------------------------------------------------------
 // Tool execution is stubbed: these tests are about WHEN a tool may run and
 // what is written afterwards, not about what a tool does.
-vi.mock('@/lib/tool-executor', () => ({
+// (The module's other exports stay real: the hook asks it which calls the
+// executor refuses, to skip their permission card.)
+vi.mock('@/lib/tool-executor', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tool-executor')>()),
   executeToolCall: vi.fn(async () => ({ tool_call_id: 'x', content: 'tool output', is_error: false })),
 }));
 
@@ -1131,6 +1137,110 @@ describe('useCopilotChat — event correlation and cancellation', () => {
     // is made as nobody (see `CHAT_AUDIENCE` in tool-executor).
     expect(vi.mocked(executeToolCall).mock.calls[0][4]).not.toHaveProperty('connectionId');
     expect(toolResultSpy).toHaveBeenCalledWith('tool-2', { content: 'tool output', is_error: false });
+  });
+
+  // --- the bundled Knowledge skill -----------------------------------------
+  // A Copilot chat searches Knowledge with `search_knowledge`, which asks per
+  // connection. The bundled skill's script returns the same claims and
+  // quotes, and here a skill script is approved by tool name alone, for
+  // every skill and every chat.
+
+  describe('the bundled ask-knowledge skill', () => {
+    const knowledgeCall = {
+      requestId: 'tool-k',
+      id: 'tc-k',
+      name: 'execute_skill_script',
+      arguments: { skill_name: 'ask-knowledge', script: 'scripts/search.mjs', args: ['policy rate'] },
+      conversationId: 'cop-1',
+    };
+    const scriptRuns = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'execute_skill_script');
+
+    beforeEach(async () => {
+      useFlagStore.getState().setEnabled('knowledge', true);
+      useSkillStore.setState({
+        skills: [{
+          name: 'ask-knowledge',
+          description: 'Search the knowledge base',
+          source: 'notesage-global',
+          path: '/home/u/.notesage/skills/ask-knowledge',
+          has_scripts: true,
+          has_references: false,
+          projectRoot: null,
+        }],
+        skillTools: [],
+        enabledOverrides: {},
+      });
+      setMockInvokeHandler('execute_skill_script', () => ({ stdout: 'CLAIMS AND QUOTES', stderr: '', exit_code: 0 }));
+      vi.mocked(invoke).mockClear();
+      // The real executor for these: the refusal is its doing.
+      const actual = await vi.importActual<typeof import('@/lib/tool-executor')>('@/lib/tool-executor');
+      vi.mocked(executeToolCall).mockImplementation(actual.executeToolCall);
+    });
+
+    afterEach(() => {
+      useFlagStore.getState().setEnabled('knowledge', false);
+      useSkillStore.setState({ skills: [], skillTools: [] });
+    });
+
+    it('is not run under an "always" given for skill scripts in another chat', async () => {
+      usePermissionStore.getState().allowToolAlways('execute_skill_script', null, null);
+      usePermissionStore.getState().allowToolSession('execute_skill_script');
+      const { result } = renderCopilot();
+      const token = await startTurn(result);
+      await emit('copilot-chat-begin', { token, conversationId: 'cop-1' });
+
+      await emit('copilot-tool-call', knowledgeCall);
+
+      expect(scriptRuns()).toEqual([]);
+      expect(toolResultSpy).toHaveBeenCalledTimes(1);
+      const answer = toolResultSpy.mock.calls[0][1] as { content: string; is_error: boolean };
+      expect(answer.is_error).toBe(true);
+      expect(answer.content).toContain('`search_knowledge`');
+      expect(answer.content).not.toContain('CLAIMS AND QUOTES');
+    });
+
+    it('puts up no card for it: there is nothing to approve in a call that will not run', async () => {
+      const { result } = renderCopilot();
+      const token = await startTurn(result);
+      await emit('copilot-chat-begin', { token, conversationId: 'cop-1' });
+
+      await emit('copilot-tool-call', knowledgeCall);
+
+      expect(pendingCard()).toBeNull();
+      expect(scriptRuns()).toEqual([]);
+      expect(toolResultSpy.mock.calls[0][1]).toMatchObject({ is_error: true });
+      // Nothing was approved, so nothing is remembered.
+      expect(usePermissionStore.getState().toolCallAlways).toEqual([]);
+      expect(usePermissionStore.getState().toolCallSession.size).toBe(0);
+    });
+
+    it('still asks before running a skill the user wrote under the same name', async () => {
+      useSkillStore.setState({
+        skills: [{
+          name: 'ask-knowledge',
+          description: 'Mine',
+          source: 'notesage-project',
+          path: '/projects/a/.notesage/skills/ask-knowledge',
+          has_scripts: true,
+          has_references: false,
+          projectRoot: '/projects/a',
+        }],
+      });
+      const { result } = renderCopilot();
+      const token = await startTurn(result);
+      await emit('copilot-chat-begin', { token, conversationId: 'cop-1' });
+
+      await emit('copilot-tool-call', knowledgeCall);
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+      expect(scriptRuns()).toEqual([]);
+
+      await act(async () => {
+        pendingCard()?.resolve('allow');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(scriptRuns()).toHaveLength(1);
+      expect(toolResultSpy.mock.calls[0][1]).toMatchObject({ content: 'CLAIMS AND QUOTES', is_error: false });
+    });
   });
 
   // --- cancellation ------------------------------------------------------

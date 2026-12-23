@@ -105,10 +105,61 @@ describe("parseDigestResponse", () => {
     ]);
   });
 
-  it("treats missing or mistyped fields as empty", () => {
-    const parsed = parseDigestResponse('{"summary": 4, "topics": "none", "claims": {}}');
-    expect(parsed).toEqual({ summary: "", topics: [], claims: [] });
-    expect(parsed && isEmptyDigest(parsed)).toBe(true);
+  it("takes only the reply the prompt asks for as a document without content", () => {
+    for (const empty of ['{"summary":"","topics":[],"claims":[]}', '{ "summary": "  ", "topics": [], "claims": [] }']) {
+      const parsed = parseDigestResponse(empty);
+      expect(parsed).toEqual({ summary: "", topics: [], claims: [] });
+      expect(parsed && isEmptyDigest(parsed)).toBe(true);
+    }
+    // The prompt and the parser agree on what that reply is.
+    expect(buildDigestPrompt({ title: "t", url: null, text: "x", knownTopics: [] })).toContain(
+      'reply {"summary":"","topics":[],"claims":[]}',
+    );
+  });
+
+  it("does not take an object without the expected keys for a document without content", () => {
+    const valid = JSON.stringify(answer);
+    for (const notADigest of [
+      "{}",
+      '{"error":"context length exceeded"}',
+      `{"result":${valid}}`,
+      '{"Summary":"s","Topics":[{"name":"Riksbanken"}],"Claims":[]}',
+      '{"refusal":"I cannot help with that."}',
+      '{"summary":["a"],"topics":"x","claims":{}}',
+      '{"summary": 4, "topics": "none", "claims": {}}',
+      // A summary with nothing beside it is as likely an apology as a digest.
+      '{"summary":"I am sorry, I cannot read this document."}',
+      // Two of the three keys, both empty: not the empty reply.
+      '{"summary":"","topics":[]}',
+    ]) {
+      expect(parseDigestResponse(notADigest), notADigest).toBeNull();
+    }
+  });
+
+  it("does not take lists in which nothing could be used for a document without content", () => {
+    expect(parseDigestResponse('{"summary":"","topics":[{"kind":"person"}],"claims":[{"text":"No quote."}]}')).toBeNull();
+    expect(parseDigestResponse('{"summary":"","topics":[],"claims":["a claim as a bare string"]}')).toBeNull();
+  });
+
+  it("keeps what can be used of an answer that lacks a key", () => {
+    // Claims without a topics list: a claim names its own topics.
+    expect(parseDigestResponse(JSON.stringify({ summary: answer.summary, claims: answer.claims }))).toEqual({
+      summary: answer.summary,
+      topics: [],
+      claims: answer.claims,
+    });
+    // Claims alone, the summary mistyped.
+    expect(parseDigestResponse(JSON.stringify({ summary: null, topics: answer.topics, claims: answer.claims }))).toEqual({
+      summary: "",
+      topics: answer.topics,
+      claims: answer.claims,
+    });
+    // A summary and topics with no claims key is what `"claims": []` would be.
+    expect(parseDigestResponse(JSON.stringify({ summary: answer.summary, topics: answer.topics }))).toEqual({
+      summary: answer.summary,
+      topics: answer.topics,
+      claims: [],
+    });
   });
 
   it("is not empty when only a summary came back", () => {

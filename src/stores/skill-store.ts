@@ -14,6 +14,7 @@ import { getMcpToolDefinitions } from '@/lib/mcp/chat-tools';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { isFlagEnabled, useFlagStore } from '@/stores/flag-store';
 import { ASK_DEFAULT_LIMIT, ASK_MAX_LIMIT, ASK_TOOL_NAME } from '@/lib/knowledge/ask';
+import { KNOWLEDGE_SKILL_NAME, isBundledKnowledgeSkill } from '@/lib/knowledge/ask-skill';
 
 
 // Re-export types from tauri.ts for consumers that import from skill-store
@@ -270,8 +271,9 @@ export const KNOWLEDGE_SEARCH_TOOL: ToolDefinition = {
   },
 };
 
-/** The bundled skill that lets an external agent run the same search. */
-export const KNOWLEDGE_SKILL_NAME = 'ask-knowledge';
+// The bundled skill that lets an external agent run the same search, and the
+// rule for where it may be used: `lib/knowledge/ask-skill.ts`.
+export { KNOWLEDGE_SKILL_NAME, isBundledKnowledgeSkill };
 
 /**
  * A skill that belongs to a Labs feature and is hidden while its flag is off.
@@ -281,11 +283,7 @@ export const KNOWLEDGE_SKILL_NAME = 'ask-knowledge';
  * same name elsewhere is theirs.
  */
 export function isSkillHiddenByFlag(skill: Pick<SkillEntry, 'name' | 'source'>): boolean {
-  return (
-    skill.name === KNOWLEDGE_SKILL_NAME &&
-    skill.source === 'notesage-global' &&
-    !isFlagEnabled('knowledge')
-  );
+  return isBundledKnowledgeSkill(skill) && !isFlagEnabled('knowledge');
 }
 
 // --- Store ---

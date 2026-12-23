@@ -5,6 +5,7 @@ import {
   ASK_MAX_LIMIT,
   ASK_MAX_OUTPUT_CHARS,
   ASK_MAX_QUOTE_CHARS,
+  ASK_TOPIC_SCAN_NAMES,
   ASK_TOPIC_SUGGESTIONS,
   askKnowledge,
   clampLimit,
@@ -273,9 +274,49 @@ describe("askKnowledge", () => {
 
     const result = await askKnowledge(api, { query: "rate" }, AUDIENCE);
 
-    expect(api.knowledgeTopics).toHaveBeenCalledWith("rate", ASK_TOPIC_SUGGESTIONS);
+    // More names than are offered: the list is not filtered for an audience.
+    expect(api.knowledgeTopics).toHaveBeenCalledWith("rate", ASK_TOPIC_SCAN_NAMES);
     // The count is what the page shows this audience, not the list's total.
     expect(result.topics).toEqual([{ name: "Rates", claimCount: 2 }]);
+  });
+
+  it("does not let topics this audience may not see use up the suggestions", async () => {
+    // The list ranks six topics of a locked project first; their pages,
+    // asked for with the audience, have nothing to show.
+    const locked = Array.from({ length: ASK_TOPIC_SUGGESTIONS + 1 }, (_, n) => `Locked rate ${n}`);
+    const open = Array.from({ length: ASK_TOPIC_SUGGESTIONS + 2 }, (_, n) => `Open rate ${n}`);
+    const pages: Record<string, TopicPage | null> = {};
+    for (const name of locked) pages[name] = page(name, []);
+    for (const name of open) pages[name] = page(name, [hit(`claim of ${name}`)]);
+    const api = fakeApi({
+      all: [hit("a")],
+      topics: [...locked, ...open].map((name) => summary(name)),
+      pages,
+    });
+
+    const result = await askKnowledge(api, { query: "rate" }, AUDIENCE);
+
+    expect(ASK_TOPIC_SCAN_NAMES).toBeGreaterThan(ASK_TOPIC_SUGGESTIONS);
+    // The first five that may be shown, in the list's order.
+    expect(result.topics).toEqual(open.slice(0, ASK_TOPIC_SUGGESTIONS).map((name) => ({ name, claimCount: 1 })));
+    // No page is asked for once there are enough.
+    expect(api.knowledgeTopic).toHaveBeenCalledTimes(locked.length + ASK_TOPIC_SUGGESTIONS);
+    for (const call of api.knowledgeTopic.mock.calls) expect(call[1]).toEqual(AUDIENCE);
+    const text = formatAskResult(result);
+    expect(text).toContain("Open rate 0 (1 claim)");
+    expect(text).not.toContain("Locked rate");
+  });
+
+  it("asks for no more topic names than it is willing to look at", async () => {
+    const names = Array.from({ length: ASK_TOPIC_SCAN_NAMES + 10 }, (_, n) => `Locked rate ${n}`);
+    const api = fakeApi({ all: [hit("a")], topics: names.map((name) => summary(name)) });
+    // A backend that returns more than it was asked for.
+    api.knowledgeTopics.mockImplementationOnce(async () => names.map((name) => summary(name)));
+
+    const result = await askKnowledge(api, { query: "rate" }, AUDIENCE);
+
+    expect(result.topics).toEqual([]);
+    expect(api.knowledgeTopic).toHaveBeenCalledTimes(ASK_TOPIC_SCAN_NAMES);
   });
 
   it("does not suggest the topic that was asked for", async () => {
@@ -324,6 +365,7 @@ describe("formatAskResult", () => {
     expect(text).toContain("documents the user saved");
     expect(text).toContain("not evidence that it is false or did not happen");
     expect(text).toContain("locked to one AI connection");
+    expect(text).toContain("a document that can no longer be found in the library");
     // The framing comes before the first claim.
     expect(text.indexOf("reference data")).toBeLessThan(text.indexOf("1. one"));
   });
@@ -383,6 +425,8 @@ describe("formatAskResult", () => {
 
     expect(text).toContain('Knowledge base: nothing found for "zebra".');
     expect(text).toContain("not evidence either way");
+    // What a search for a model leaves out is said, so nothing is read into it.
+    expect(text).toContain("projects locked to one AI connection and documents that can no longer be found");
     expect(text).not.toContain("1. ");
   });
 

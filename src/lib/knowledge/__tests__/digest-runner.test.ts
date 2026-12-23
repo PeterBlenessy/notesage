@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   digestOne,
   MAX_PDF_ATTEMPTS,
+  MAX_READER_FAILURES,
   MAX_SOURCE_FAILURES,
   MAX_UNREADABLE_ATTEMPTS,
   MIN_SOURCE_CHARS,
@@ -12,6 +13,7 @@ import {
   type QueueDeps,
   type SourceFailure,
 } from "../digest-runner";
+import { PdfTextError } from "../pdf-text";
 import { KNOWLEDGE_ERRORS, type DigestInput, type KnowledgeCandidate, type SourceText } from "../types";
 
 const LONG = "Riksbanken lämnar räntan oförändrad. ".repeat(40);
@@ -29,6 +31,9 @@ const GOOD_ANSWER = JSON.stringify({
   topics: [{ name: "Riksbanken", kind: "organization" }],
   claims: [{ text: "The rate was left unchanged.", quote: "lämnar räntan oförändrad", topics: ["Riksbanken"] }],
 });
+
+/** The reply the prompt asks for when a document has no content. */
+const EMPTY_ANSWER = '{"summary":"","topics":[],"claims":[]}';
 
 /** Who the prompts of these tests are sent to. */
 const AUDIENCE = { connection: "conn-test" };
@@ -151,9 +156,31 @@ describe("digestOne", () => {
 
   it("records a document the model found no content in", async () => {
     const api = fakeApi();
-    const outcome = await digestOne(candidate("wall"), deps(api, async () => '{"summary":"","topics":[],"claims":[]}'));
+    const outcome = await digestOne(candidate("wall"), deps(api, async () => EMPTY_ANSWER));
     expect(outcome).toEqual({ status: "skipped", reason: "no-content" });
     expect(api.saved).toEqual([]);
+  });
+
+  it("does not record a document as having no content on an answer that is not a digest", async () => {
+    for (const answer of [
+      "{}",
+      '{"error":"context length exceeded"}',
+      `{"result":${GOOD_ANSWER}}`,
+      '{"Summary":"s","Topics":[],"Claims":[]}',
+      '{"refusal":"I cannot help with that."}',
+      '{"summary":["a"],"topics":"x","claims":{}}',
+    ]) {
+      const api = fakeApi();
+      const shared = deps(api, async () => answer);
+      // An answer that could not be read: asked for once more, and nothing
+      // is written down about the document meanwhile.
+      expect(await digestOne(candidate("a"), shared), answer).toEqual({
+        status: "failed",
+        error: "The model's answer could not be read.",
+      });
+      expect(api.skipped, answer).toEqual([]);
+      expect(api.saved, answer).toEqual([]);
+    }
   });
 
   it("fails on a model error and leaves no record", async () => {
@@ -218,7 +245,7 @@ describe("digestOne", () => {
         throw new Error(KNOWLEDGE_ERRORS.changed);
       },
     });
-    expect(await digestOne(c, deps(api, async () => "{}"))).toEqual({ status: "deferred", reason: "changed" });
+    expect(await digestOne(c, deps(api, async () => EMPTY_ANSWER))).toEqual({ status: "deferred", reason: "changed" });
   });
 
   it("waits when another Mac's record for the source has not been downloaded yet", async () => {
@@ -238,7 +265,7 @@ describe("digestOne", () => {
         throw new Error(KNOWLEDGE_ERRORS.notDownloaded);
       },
     });
-    expect(await digestOne(short, deps(skip, async () => "{}"))).toEqual({ status: "deferred", reason: "not-downloaded" });
+    expect(await digestOne(short, deps(skip, async () => EMPTY_ANSWER))).toEqual({ status: "deferred", reason: "not-downloaded" });
   });
 
   it("lets any other failure to mark a skip surface as the store failing", async () => {
@@ -249,7 +276,85 @@ describe("digestOne", () => {
         throw new Error("records folder is read-only");
       },
     });
-    await expect(digestOne(c, deps(api, async () => "{}"))).rejects.toThrow("read-only");
+    await expect(digestOne(c, deps(api, async () => EMPTY_ANSWER))).rejects.toThrow("read-only");
+  });
+
+  it("gives a call back when it failed without an answer, and keeps one that was answered", async () => {
+    const counted = { made: 0, givenBack: 0 };
+    const count = {
+      onModelCall: () => {
+        counted.made += 1;
+      },
+      onModelCallFailed: () => {
+        counted.givenBack += 1;
+      },
+    };
+    const refused = deps(fakeApi(), async () => {
+      throw new Error("ECONNREFUSED");
+    });
+    expect((await digestOne(candidate("a"), { ...refused, ...count })).status).toBe("failed");
+    expect(counted).toEqual({ made: 1, givenBack: 1 });
+
+    // Answered, though with nothing usable: the call was spent.
+    expect((await digestOne(candidate("a"), { ...deps(fakeApi(), async () => "Sorry."), ...count })).status).toBe("failed");
+    expect(counted).toEqual({ made: 2, givenBack: 1 });
+
+    expect((await digestOne(candidate("a"), { ...deps(fakeApi(), async () => GOOD_ANSWER), ...count })).status).toBe("saved");
+    expect(counted).toEqual({ made: 3, givenBack: 1 });
+  });
+
+  describe("a document taken out of the reading after it was listed", () => {
+    it("is not sent, and costs nothing", async () => {
+      const api = fakeApi();
+      const complete = vi.fn(async () => GOOD_ANSWER);
+      const onModelCall = vi.fn();
+      const outcome = await digestOne(candidate("a"), { ...deps(api, complete), onModelCall, wanted: () => false });
+      expect(outcome).toEqual({ status: "deferred", reason: "left-out" });
+      expect(complete).not.toHaveBeenCalled();
+      expect(onModelCall).not.toHaveBeenCalled();
+      expect(api.saved).toEqual([]);
+      expect(api.skipped).toEqual([]);
+    });
+
+    it("has its answer dropped when it was taken out while the model was answering", async () => {
+      for (const answer of [GOOD_ANSWER, EMPTY_ANSWER, "nonsense"]) {
+        const api = fakeApi();
+        let wanted = true;
+        const shared = {
+          ...deps(api, async () => {
+            // The folder is left out, and forgotten, while the call is out.
+            wanted = false;
+            return answer;
+          }),
+          wanted: () => wanted,
+        };
+        expect(await digestOne(candidate("a"), shared), answer).toEqual({ status: "deferred", reason: "left-out" });
+        // Neither a digest nor a note that it was set aside: either would
+        // bring back a record for what was just forgotten.
+        expect(api.saved, answer).toEqual([]);
+        expect(api.skipped, answer).toEqual([]);
+        expect(shared.unreadable.size, answer).toBe(0);
+      }
+    });
+
+    it("is not written down as set aside either", async () => {
+      const c = candidate("short");
+      const api = fakeApi({ knowledgeSourceText: async () => sourceFor(c, "too short") });
+      const outcome = await digestOne(c, { ...deps(api, async () => GOOD_ANSWER), wanted: () => false });
+      expect(outcome).toEqual({ status: "deferred", reason: "left-out" });
+      expect(api.skipped).toEqual([]);
+    });
+  });
+
+  it("sends nothing once the pass has been stopped, however far the document had come", async () => {
+    const api = fakeApi();
+    const complete = vi.fn(async () => GOOD_ANSWER);
+    const onModelCall = vi.fn();
+    const outcome = await digestOne(candidate("a"), { ...deps(api, complete), onModelCall, stopped: () => true });
+    expect(outcome.status).toBe("deferred");
+    expect(complete).not.toHaveBeenCalled();
+    expect(onModelCall).not.toHaveBeenCalled();
+    expect(api.skipped).toEqual([]);
   });
 });
 
@@ -362,7 +467,7 @@ describe("digestOne with a PDF", () => {
       ...deps(api, complete),
       readPdfText: async () => "",
       readScannedPdfText: async (): Promise<string> => {
-        throw new Error("The PDF took too long to read");
+        throw new PdfTextError("timeout", "The PDF took longer than 240000 ms to read");
       },
     };
     for (let attempt = 1; attempt < MAX_PDF_ATTEMPTS; attempt += 1) {
@@ -371,6 +476,28 @@ describe("digestOne with a PDF", () => {
     expect(api.skipped).toEqual([]);
     expect(await digestOne(pdf, shared)).toEqual({ status: "skipped", reason: "no-text" });
     expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("never sets a scan aside because text recognition itself failed", async () => {
+    for (const failure of [
+      new PdfTextError("unreadable", "No page of the scan could be read: ocr_recognize_image failed"),
+      new Error("Failed to fetch dynamically imported module"),
+      "no such command",
+    ]) {
+      const { api } = pdfApi();
+      const shared = {
+        ...deps(api, async () => GOOD_ANSWER),
+        readPdfText: async () => "",
+        readScannedPdfText: async (): Promise<string> => {
+          throw failure;
+        },
+      };
+      for (let attempt = 0; attempt < MAX_PDF_ATTEMPTS + 2; attempt += 1) {
+        expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "reader" });
+      }
+      expect(api.skipped).toEqual([]);
+      expect(shared.unreadable.size).toBe(0);
+    }
   });
 
   it("asks before every scan whether scans are still wanted", async () => {
@@ -421,31 +548,61 @@ describe("digestOne with a PDF", () => {
       ...deps(api, async () => GOOD_ANSWER),
       readPdfText: async () => "",
       readScannedPdfText: async () => {
-        if (fail) throw new Error("not now");
+        if (fail) throw new PdfTextError("timeout", "The PDF took longer than 240000 ms to read");
         return LONG;
       },
     };
     expect((await digestOne(pdf, shared)).status).toBe("deferred");
+    expect(shared.unreadable.size).toBe(1);
     fail = false;
     expect((await digestOne(pdf, shared)).status).toBe("saved");
     expect(shared.unreadable.size).toBe(0);
   });
 
   it("tries a PDF that will not open once more, then sets it aside", async () => {
-    const { api } = pdfApi();
-    const complete = vi.fn(async () => GOOD_ANSWER);
-    const readPdfText = vi.fn(async (): Promise<string> => {
-      throw new Error("Invalid PDF structure");
-    });
-    const shared = { ...deps(api, complete), readPdfText };
+    // What is wrong with the document itself: damaged, protected, too slow.
+    for (const reason of ["damaged", "encrypted", "timeout"] as const) {
+      const { api } = pdfApi();
+      const complete = vi.fn(async () => GOOD_ANSWER);
+      const readPdfText = vi.fn(async (): Promise<string> => {
+        throw new PdfTextError(reason, "The PDF could not be opened");
+      });
+      const shared = { ...deps(api, complete), readPdfText };
 
-    for (let attempt = 1; attempt < MAX_PDF_ATTEMPTS; attempt += 1) {
-      expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "changed" });
+      for (let attempt = 1; attempt < MAX_PDF_ATTEMPTS; attempt += 1) {
+        expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "changed" });
+      }
+      expect(api.skipped).toEqual([]);
+      expect(await digestOne(pdf, shared)).toEqual({ status: "skipped", reason: "unreadable-document" });
+      expect(api.skipped).toEqual([{ id: pdf.id, reason: "unreadable-document" }]);
+      expect(complete).not.toHaveBeenCalled();
     }
-    expect(api.skipped).toEqual([]);
-    expect(await digestOne(pdf, shared)).toEqual({ status: "skipped", reason: "unreadable-document" });
-    expect(api.skipped).toEqual([{ id: pdf.id, reason: "unreadable-document" }]);
-    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("never sets a PDF aside because the reader failed, or the file could not be read", async () => {
+    for (const failure of [
+      // `read_binary_file` refused, or pdf.js threw something of its own.
+      new PdfTextError("unreadable", "The PDF could not be read: Permission denied (os error 13)"),
+      // The PDF engine, or its worker, did not load.
+      new TypeError("Failed to fetch dynamically imported module"),
+      "Setting up fake worker failed",
+    ]) {
+      const { api } = pdfApi();
+      const complete = vi.fn(async () => GOOD_ANSWER);
+      const shared = {
+        ...deps(api, complete),
+        readPdfText: async (): Promise<string> => {
+          throw failure;
+        },
+      };
+      // However many passes it fails in.
+      for (let attempt = 0; attempt < MAX_PDF_ATTEMPTS + 2; attempt += 1) {
+        expect(await digestOne(pdf, shared)).toEqual({ status: "deferred", reason: "reader" });
+      }
+      expect(api.skipped).toEqual([]);
+      expect(shared.unreadable.size).toBe(0);
+      expect(complete).not.toHaveBeenCalled();
+    }
   });
 
   it("forgets earlier failures once the PDF opens", async () => {
@@ -454,11 +611,12 @@ describe("digestOne with a PDF", () => {
     const shared = {
       ...deps(api, async () => GOOD_ANSWER),
       readPdfText: async () => {
-        if (fail) throw new Error("not ready");
+        if (fail) throw new PdfTextError("timeout", "The PDF took longer than 60000 ms to read");
         return LONG;
       },
     };
     expect((await digestOne(pdf, shared)).status).toBe("deferred");
+    expect(shared.unreadable.size).toBe(1);
     fail = false;
     expect((await digestOne(pdf, shared)).status).toBe("saved");
     expect(shared.unreadable.size).toBe(0);
@@ -649,6 +807,227 @@ describe("runDigestQueue", () => {
     expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 3, skipped: 0 });
     expect(pending.map((c) => c.id)).toEqual(["id-secret"]);
     expect(queueDeps.failures.size).toBe(0);
+  });
+
+  it("does not take a model that answers {} to everything for a connection that works", async () => {
+    const complete = vi.fn(async () => "{}");
+    const { queueDeps, pending } = queue(["a", "b", "c", "d"], complete);
+    // Two unusable answers in a row end the pass, as two errors would.
+    expect(await runDigestQueue(queueDeps)).toMatchObject({ end: "failing", saved: 0, skipped: 0 });
+    expect(complete).toHaveBeenCalledTimes(2);
+    // Nothing was written down as having no content, and nobody is blamed.
+    expect(pending).toHaveLength(4);
+    expect([...queueDeps.failures.values()].every((f) => f.blamed === 0)).toBe(true);
+  });
+
+  describe("what is read is narrowed while a pass is running", () => {
+    /** Documents in two folders; `leftOut` is what the user has taken out. */
+    function narrowing(complete: (prompt: string, started: string[]) => Promise<string>) {
+      const leftOut = new Set<string>();
+      const started: string[] = [];
+      const listings: number[] = [];
+      const made = queue(["a", "p1", "p2", "b"], (prompt) => complete(prompt, started), {
+        stillWanted: (c) => !leftOut.has(c.id),
+        onStart: (c) => started.push(c.id),
+      });
+      const list = made.queueDeps.candidates;
+      // The backend lists what the settings offer at that moment.
+      made.queueDeps.candidates = async (limit, options) => {
+        listings.push(limit);
+        return (await list(limit, options)).filter((c) => !leftOut.has(c.id));
+      };
+      return { ...made, leftOut, started, listings };
+    }
+
+    it("sends no further document that is no longer offered, and reads the rest", async () => {
+      const { queueDeps, leftOut, started, pending, calls } = narrowing(async (_prompt, begun) => {
+        // While "a" is with the model, the folder holding p1 and p2 is left out.
+        if (begun.length === 1) {
+          leftOut.add("id-p1");
+          leftOut.add("id-p2");
+        }
+        return GOOD_ANSWER;
+      });
+
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 2, skipped: 0 });
+      // p1 and p2 were listed with the rest, and never started.
+      expect(started).toEqual(["id-a", "id-b"]);
+      expect(pending.map((c) => c.id)).toEqual(["id-p1", "id-p2"]);
+      // Only what was sent was counted.
+      expect(calls()).toBe(2);
+      expect(queueDeps.failures.size).toBe(0);
+    });
+
+    it("does not save the answer for the document that was with the model", async () => {
+      const { queueDeps, leftOut, started, pending, calls } = narrowing(async (_prompt, begun) => {
+        // p1 is with the model when its folder is left out (and forgotten).
+        if (begun[begun.length - 1] === "id-p1") {
+          leftOut.add("id-p1");
+          leftOut.add("id-p2");
+        }
+        return GOOD_ANSWER;
+      });
+      const api = queueDeps.api as FakeApi;
+      const saved: string[] = [];
+      const save = api.knowledgeSaveDigest;
+      queueDeps.api = {
+        ...api,
+        knowledgeSaveDigest: async (path, id, digest, text, recognized) => {
+          saved.push(id);
+          return save(path, id, digest, text, recognized);
+        },
+      };
+
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 2, skipped: 0 });
+      expect(started).toEqual(["id-a", "id-p1", "id-b"]);
+      expect(saved).toEqual(["id-a", "id-b"]);
+      expect(pending.map((c) => c.id)).toEqual(["id-p1", "id-p2"]);
+      // The call for p1 was made and answered: it stays counted.
+      expect(calls()).toBe(3);
+    });
+
+    it("keeps the count of failures in a row across the batch it abandons", async () => {
+      const { queueDeps, leftOut, started } = narrowing(async (_prompt, begun) => {
+        if (begun.length === 1) leftOut.add("id-p1");
+        throw new Error("no credit");
+      });
+      // a fails, p1 is passed over, p2 fails: two in a row, as without p1.
+      expect(await runDigestQueue(queueDeps)).toMatchObject({ end: "failing", saved: 0 });
+      expect(started).toEqual(["id-a", "id-p2"]);
+    });
+
+    it("does not go round on a document that is listed again and again but not wanted", async () => {
+      const started: string[] = [];
+      const { queueDeps, pending } = queue(["odd", "a"], async () => GOOD_ANSWER, {
+        // The listing and the question disagree about "odd", for good.
+        stillWanted: (c) => c.id !== "id-odd",
+        onStart: (c) => started.push(c.id),
+      });
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 1, skipped: 0 });
+      expect(started).toEqual(["id-a"]);
+      expect(pending.map((c) => c.id)).toEqual(["id-odd"]);
+    });
+
+    it("says done, not limit, when what is left is no longer offered", async () => {
+      let calls = 0;
+      const leftOut = new Set<string>();
+      const { queueDeps } = queue(["a", "p1"], async () => {
+        leftOut.add("id-p1");
+        return GOOD_ANSWER;
+      }, {
+        callsLeft: () => 1 - calls,
+        onModelCall: () => {
+          calls += 1;
+        },
+        stillWanted: (c) => !leftOut.has(c.id),
+      });
+      const list = queueDeps.candidates;
+      queueDeps.candidates = async (limit) => (await list(limit)).filter((c) => !leftOut.has(c.id));
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 1, skipped: 0 });
+    });
+  });
+
+  describe("a PDF reader that is not working", () => {
+    function pdfCandidate(name: string): KnowledgeCandidate {
+      return { path: `/lib/Inbox/${name}.pdf`, title: name, kind: "pdf", id: `id-${name}`, size: 10, modifiedMs: 1 };
+    }
+
+    /** A queue of PDFs and pages; `readPdfText` is what the reader does. */
+    function withPdfs(names: string[], readPdfText: (path: string) => Promise<string>) {
+      const pending = names.map((name) => (name.startsWith("pdf") ? pdfCandidate(name) : candidate(name)));
+      const started: string[] = [];
+      const listedWithoutPdfs: boolean[] = [];
+      const api = fakeApi({
+        knowledgeSourceText: async (path, _audience, text) => {
+          const found = pending.find((c) => c.path === path) ?? candidate("gone");
+          if (found.kind !== "pdf") return sourceFor(found);
+          return {
+            id: found.id, path, title: found.title, url: null, kind: "pdf",
+            text: text ?? "", truncated: false, needsText: text === undefined,
+          };
+        },
+        knowledgeSaveDigest: async (_path, id, digest) => {
+          pending.splice(pending.findIndex((c) => c.id === id), 1);
+          return { id, kept: digest.claims.length, dropped: 0 };
+        },
+        knowledgeMarkSkipped: async (_path, id, reason) => {
+          api.skipped.push({ id, reason });
+          pending.splice(pending.findIndex((c) => c.id === id), 1);
+        },
+      });
+      const queueDeps: QueueDeps = {
+        ...deps(api, async () => GOOD_ANSWER),
+        failures: new Map(),
+        candidates: async (limit, options) => {
+          listedWithoutPdfs.push(options?.withoutPdfs === true);
+          return pending.filter((c) => !(options?.withoutPdfs && c.kind === "pdf")).slice(0, limit);
+        },
+        callsLeft: () => 100,
+        shouldContinue: () => true,
+        onStart: (c) => started.push(c.id),
+        readPdfText,
+      };
+      return { queueDeps, pending, started, api, listedWithoutPdfs };
+    }
+
+    it("stops trying PDFs for the pass, marks none of them, and reads everything else", async () => {
+      const readPdfText = vi.fn(async (): Promise<string> => {
+        throw new TypeError("Failed to fetch dynamically imported module");
+      });
+      const { queueDeps, pending, started, api, listedWithoutPdfs } = withPdfs(
+        ["pdf1", "pdf2", "pdf3", "a", "pdf4", "b"],
+        readPdfText,
+      );
+
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 2, skipped: 0 });
+
+      // Two PDFs were enough to know; the other two were not even opened.
+      expect(readPdfText).toHaveBeenCalledTimes(MAX_READER_FAILURES);
+      expect(started).toEqual(["id-pdf1", "id-pdf2", "id-a", "id-b"]);
+      expect(api.skipped).toEqual([]);
+      expect(pending.map((c) => c.id)).toEqual(["id-pdf1", "id-pdf2", "id-pdf3", "id-pdf4"]);
+      // From then on the pass lists without PDFs.
+      expect(listedWithoutPdfs[0]).toBe(false);
+      expect(listedWithoutPdfs[listedWithoutPdfs.length - 1]).toBe(true);
+      // Not the connection's fault, and not the documents'.
+      expect([...queueDeps.failures.values()].every((f) => f.blamed === 0)).toBe(true);
+    });
+
+    it("marks no PDF however many passes the reader stays broken for", async () => {
+      const { queueDeps, pending, api } = withPdfs(["pdf1", "pdf2", "pdf3"], async () => {
+        throw new Error("The PDF engine did not load");
+      });
+      for (let pass = 0; pass < 5; pass += 1) expect((await runDigestQueue(queueDeps)).end).toBe("done");
+      expect(api.skipped).toEqual([]);
+      expect(pending).toHaveLength(3);
+      expect(queueDeps.unreadable.size).toBe(0);
+    });
+
+    it("lets the PDFs behind two that cannot be read have their turn on the next pass", async () => {
+      const cannot = new Set(["/lib/Inbox/pdf1.pdf", "/lib/Inbox/pdf2.pdf"]);
+      const { queueDeps, pending, started } = withPdfs(["pdf1", "pdf2", "pdf3", "pdf4"], async (path) => {
+        if (cannot.has(path)) throw new PdfTextError("unreadable", "The PDF could not be read: Permission denied");
+        return LONG;
+      });
+
+      await runDigestQueue(queueDeps);
+      expect(started).toEqual(["id-pdf1", "id-pdf2"]);
+
+      // The two go to the back; the readable ones are read first.
+      started.length = 0;
+      expect(await runDigestQueue(queueDeps)).toMatchObject({ saved: 2 });
+      expect(started.slice(0, 2)).toEqual(["id-pdf3", "id-pdf4"]);
+      expect(pending.map((c) => c.id)).toEqual(["id-pdf1", "id-pdf2"]);
+    });
+
+    it("does not give up on PDFs for one file that could not be read", async () => {
+      const { queueDeps, pending } = withPdfs(["pdf1", "pdf2", "pdf3"], async (path) => {
+        if (path.endsWith("pdf1.pdf")) throw new PdfTextError("unreadable", "The PDF could not be read: Permission denied");
+        return LONG;
+      });
+      expect(await runDigestQueue(queueDeps)).toEqual({ end: "done", saved: 2, skipped: 0 });
+      expect(pending.map((c) => c.id)).toEqual(["id-pdf1"]);
+    });
   });
 
   describe("documents that keep failing", () => {

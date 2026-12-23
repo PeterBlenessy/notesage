@@ -53,6 +53,7 @@ import { lockLibraryRoots, unlockLibraryRoots } from "@/lib/library-lock";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 
 type Phase =
   | { kind: "materialising"; arrived: number; total: number }
@@ -118,6 +119,7 @@ async function repointStoredPaths(
     sidecarFilePaths: sidecarScan.paths,
     commentsDir: `${notesRoot ?? ""}/.notesage/comments`,
     renames,
+    excludedFolders: useKnowledgeDigestStore.getState().excludedFolders,
   });
   // The rewrites get their own failure boundary, for the same reason the
   // marker does: by this point the files HAVE moved. Letting an exception
@@ -149,6 +151,7 @@ async function repointStoredPaths(
         }),
       renameOpenDocument: (a, b) => editor.renameOpenDocument(a, b),
       updateFilePaths: (fromPrefix, toPrefix) => ws.updateFilePaths(fromPrefix, toPrefix),
+      renameExcludedFolder: (a, b) => useKnowledgeDigestStore.getState().renameExcludedPath(a, b),
       migrateSidecars: (inputs) =>
         notesRoot ? executeRenameTransaction(notesRoot, inputs) : Promise.resolve(),
     });

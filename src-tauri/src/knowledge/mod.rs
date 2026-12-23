@@ -37,9 +37,10 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::index::fs_access::{FileAccess, RealFs};
+use crate::index::fs_access::{FileAccess, FileStat, RealFs};
 use crate::index::{run_blocking, DbHandle, IndexState};
 
 pub use checks::{CheckedClaim, Contradiction};
@@ -67,6 +68,28 @@ const EVENT_CHANGED: &str = "knowledge-changed";
 
 /// Hashes remembered for files the index has no current row for.
 const HASH_CACHE_CAP: usize = 4096;
+/// The record files are looked at again by the first command that comes
+/// after this long. A record goes when it is forgotten on another device,
+/// and nothing tells this one: what it said must not be served for hours
+/// because nobody opened the Knowledge screen.
+const RECONCILE_AFTER: Duration = Duration::from_secs(60);
+/// How long one look through the library for moved documents may spend
+/// reading files (see [`Ctx::catch_up`]). What it read is remembered, so the
+/// next look goes on where this one stopped.
+const CATCH_UP_BUDGET: Duration = Duration::from_millis(1500);
+/// A look through the library that got to its end is not repeated for this
+/// long on behalf of a document that is still not found: most such documents
+/// were deleted, and every query that shows one would walk the library.
+const CATCH_UP_AGAIN_AFTER: Duration = Duration::from_secs(30);
+/// For a search on behalf of a model: found claims are looked at this many
+/// at a time, until enough of them may be given to it…
+const AUDIENCE_PAGE: u32 = 200;
+/// …and no further than this many.
+const AUDIENCE_SCAN_ROWS: u32 = 2000;
+/// Folders looked at to see whether anything is locked against an audience
+/// (see [`Ctx::any_lock`]). A library with more than this is taken to have
+/// a lock somewhere.
+const LOCK_SCAN_FOLDERS: usize = 20_000;
 /// At most this many evicted records are asked for per `knowledge_sync`.
 const MAX_DOWNLOAD_REQUESTS: usize = 200;
 /// Each list of a health report holds at most this many rows; its count says
@@ -99,16 +122,21 @@ struct CachedHash {
 /// read and written while it is held (they are small), and every decision to
 /// write or delete one is made from what is on disk at that moment, inside
 /// the same critical section as the write: the database may be behind the
-/// records (it is reconciled on first use, on a roots change and on
-/// `knowledge_sync`), so it is never what such a decision rests on. Source
-/// documents are never read while it is held.
+/// records (it is reconciled on first use, on a roots change, on
+/// `knowledge_sync` and by the first command after [`RECONCILE_AFTER`]), so
+/// it is never what such a decision rests on. Source documents are never
+/// read while it is held.
 ///
-/// `synced_roots` and `hashes` are leaves: held for a lookup or an insert,
-/// with nothing else taken while they are (`synced_roots` is read and set
-/// while `db` is held, never the other way round). A hash is written through
-/// to the database after the `hashes` lock is released, by code that does not
-/// hold `db`: hashing happens before or after a command's database work,
-/// never inside it.
+/// `synced_roots`, `reconciled_at` and `hashes` are leaves: held for a
+/// lookup or an insert, with nothing else taken while they are (the first
+/// two are read and set while `db` is held, never the other way round). A
+/// hash is read from and written through to the database with the `hashes`
+/// lock released, by code that does not hold `db`: hashing happens before or
+/// after a command's database work, never inside it.
+///
+/// `caught_up` is held for the whole of a look through the library, with
+/// `hashes`, `db` and an index's lock taken (and released, one at a time)
+/// inside it, and is never taken while any of those is held.
 ///
 /// **No index lock and the knowledge lock are ever held together.** Every
 /// command first asks the index what it needs (the library roots, hashes for
@@ -129,6 +157,18 @@ pub struct KnowledgeState {
     hashes: Mutex<HashMap<String, CachedHash>>,
     /// Whether `hashes` has been filled from the database.
     hashes_loaded: std::sync::atomic::AtomicBool,
+    /// When the record files were last looked at. `None` until the first
+    /// reconcile after launch.
+    reconciled_at: Mutex<Option<Instant>>,
+    /// A reconcile older than this is repeated ([`RECONCILE_AFTER`]; tests
+    /// set their own).
+    reconcile_after: Duration,
+    /// When the library was last looked through to its end for documents of
+    /// a kind ([`SourceKind::as_str`]) that the index does not vouch for.
+    caught_up: Mutex<HashMap<&'static str, Instant>>,
+    /// Such a look is not repeated sooner than this for a document that is
+    /// still not found ([`CATCH_UP_AGAIN_AFTER`]; tests set their own).
+    catch_up_again_after: Duration,
     /// Where the database is. `None` means `~/.notesage/knowledge.db`.
     db_path: Option<PathBuf>,
 }
@@ -140,6 +180,10 @@ impl KnowledgeState {
             synced_roots: Mutex::new(None),
             hashes: Mutex::new(HashMap::new()),
             hashes_loaded: std::sync::atomic::AtomicBool::new(false),
+            reconciled_at: Mutex::new(None),
+            reconcile_after: RECONCILE_AFTER,
+            caught_up: Mutex::new(HashMap::new()),
+            catch_up_again_after: CATCH_UP_AGAIN_AFTER,
             db_path: None,
         }
     }
@@ -190,19 +234,26 @@ impl KnowledgeState {
     fn sync(&self, conn: &Connection, roots: &[PathBuf]) -> Result<db::SyncOutcome, String> {
         let outcome = db::sync_records(conn, roots)?;
         *self.synced_roots.lock() = Some(roots.to_vec());
+        *self.reconciled_at.lock() = Some(Instant::now());
         Ok(outcome)
     }
 
     /// Run `work` on a database that has been reconciled with the records
-    /// under `roots`: on first use after launch, and again whenever the roots
-    /// are not the ones it was last reconciled with.
+    /// under `roots`: on first use after launch, again whenever the roots
+    /// are not the ones it was last reconciled with, and again when the last
+    /// reconcile is older than `reconcile_after`. The last is what makes a
+    /// record that was deleted behind the app's back (forgotten on another
+    /// Mac, removed by iCloud here) leave every answer within that time,
+    /// whichever command is the next to ask. A reconcile that finds nothing
+    /// changed is a `stat` per record.
     fn with_db<T>(
         &self,
         roots: &[PathBuf],
         work: impl FnOnce(&Connection) -> Result<T, String>,
     ) -> Result<T, String> {
         self.with_conn(|conn| {
-            let reconciled = self.synced_roots.lock().as_deref() == Some(roots);
+            let reconciled = self.synced_roots.lock().as_deref() == Some(roots)
+                && self.reconciled_at.lock().is_some_and(|at| at.elapsed() < self.reconcile_after);
             if !reconciled {
                 // A failed reconcile is retried by the next command; what the
                 // database already holds is still served.
@@ -302,6 +353,22 @@ impl IndexLookup {
             self.collect_files(&query, chunk, &mut found);
         }
         found
+    }
+
+    /// The folders of the projects the indexes list files for.
+    fn project_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for handle in &self.dbs {
+            let conn = handle.lock();
+            let rows: rusqlite::Result<Vec<String>> = conn
+                .prepare("SELECT DISTINCT project_path FROM files WHERE project_path IS NOT NULL AND project_path != ''")
+                .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect());
+            match rows {
+                Ok(rows) => roots.extend(rows.into_iter().map(PathBuf::from)),
+                Err(e) => log::debug!(target: "notesage::knowledge", "Index project lookup failed: {}", e),
+            }
+        }
+        roots
     }
 
     /// The index rows for every file below `folder`.
@@ -818,6 +885,17 @@ impl<'a> Locks<'a> {
     }
 }
 
+/// Where `file` really is, with every link on the way followed. A file that
+/// is not there under its own name (an evicted one can be a placeholder
+/// beside it) is where its folder really is. `None` when neither can be
+/// looked at.
+fn real_place(file: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(file).ok().or_else(|| {
+        let folder = std::fs::canonicalize(file.parent()?).ok()?;
+        Some(folder.join(file.file_name()?))
+    })
+}
+
 /// What a candidate walk looks for.
 struct Walk<'a> {
     options: &'a CandidateOptions,
@@ -1076,26 +1154,53 @@ impl Ctx<'_> {
     fn identity(&self, path: &str, indexed: Option<&IndexedFile>) -> Option<FileIdentity> {
         SourceKind::of_path(path)?;
         let stat = RealFs.stat(Path::new(path)).ok()?;
+        if let Some(known) = self.known_identity(path, &stat, indexed) {
+            return Some(known);
+        }
+        if stat.dataless || stat.size as u64 > text::MAX_SOURCE_BYTES {
+            return None;
+        }
+        let loaded = text::load_source(path).ok()?;
+        self.remember(path, loaded.mtime_ns, loaded.size, &loaded.id, None);
+        Some(FileIdentity { id: loaded.id, title: None, content: Some(loaded.content) })
+    }
+
+    /// The hash of the file at `path`, whose metadata is `stat`, when it is
+    /// known without reading the file: the index's row or a hash computed
+    /// here earlier, made from this very version of the file (same mtime and
+    /// size). Also for an evicted file: its stat is still the stat of the
+    /// content that was read.
+    fn known_identity(&self, path: &str, stat: &FileStat, indexed: Option<&IndexedFile>) -> Option<FileIdentity> {
         if let Some(row) = indexed {
-            // Also for an evicted file: its stat is still the stat of the
-            // content the index read.
             if row.mtime == Some(stat.mtime_ns) && row.size == Some(stat.size) {
                 let title = row.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| file_stem(path));
                 return Some(FileIdentity { id: row.hash.clone(), title: Some(title), content: None });
             }
         }
-        if stat.dataless || stat.size as u64 > text::MAX_SOURCE_BYTES {
-            return None;
-        }
         self.load_remembered();
+        let current = |cached: &CachedHash| {
+            (cached.mtime_ns == stat.mtime_ns && cached.size == stat.size)
+                .then(|| FileIdentity { id: cached.id.clone(), title: cached.title.clone(), content: None })
+        };
         if let Some(cached) = self.state.hashes.lock().get(path) {
-            if cached.mtime_ns == stat.mtime_ns && cached.size == stat.size {
-                return Some(FileIdentity { id: cached.id.clone(), title: cached.title.clone(), content: None });
-            }
+            // What is kept in memory is what the database has: no second look.
+            return current(cached);
         }
-        let loaded = text::load_source(path).ok()?;
-        self.remember(path, loaded.mtime_ns, loaded.size, &loaded.id, None);
-        Some(FileIdentity { id: loaded.id, title: None, content: Some(loaded.content) })
+        // Not in memory (only so many are): the one row is asked for before
+        // the whole file is read. With the cache lock released.
+        let row = match self.state.with_conn(|conn| db::file_hash_at(conn, path)) {
+            Ok(row) => row?,
+            Err(e) => {
+                log::debug!(target: "notesage::knowledge", "Remembered hash of {} not read: {}", path, e);
+                return None;
+            }
+        };
+        let cached = CachedHash { mtime_ns: row.mtime_ns, size: row.size, id: row.id, title: row.title };
+        let known = current(&cached);
+        if known.is_some() {
+            self.keep_in_memory(path, cached);
+        }
+        known
     }
 
     /// Fill the hash cache from the database, once per launch.
@@ -1120,15 +1225,21 @@ impl Ctx<'_> {
         }
     }
 
-    fn remember(&self, path: &str, mtime_ns: i64, size: i64, id: &str, title: Option<String>) {
-        {
-            let mut hashes = self.state.hashes.lock();
-            if hashes.len() >= HASH_CACHE_CAP {
-                // Dropped whole rather than tracking recency: a miss costs one read.
-                hashes.clear();
+    /// Keep a hash in memory. When there is no room, one that is there makes
+    /// way (any one: recency is not tracked, and it is still in the
+    /// database, where finding it again costs one row and no file).
+    fn keep_in_memory(&self, path: &str, hash: CachedHash) {
+        let mut hashes = self.state.hashes.lock();
+        if hashes.len() >= HASH_CACHE_CAP && !hashes.contains_key(path) {
+            if let Some(evicted) = hashes.keys().next().cloned() {
+                hashes.remove(&evicted);
             }
-            hashes.insert(path.to_string(), CachedHash { mtime_ns, size, id: id.to_string(), title: title.clone() });
         }
+        hashes.insert(path.to_string(), hash);
+    }
+
+    fn remember(&self, path: &str, mtime_ns: i64, size: i64, id: &str, title: Option<String>) {
+        self.keep_in_memory(path, CachedHash { mtime_ns, size, id: id.to_string(), title: title.clone() });
         // Written through, with the cache lock released. A failure only
         // costs a read after the next launch.
         let row = db::FileHash { path: path.to_string(), mtime_ns, size, id: id.to_string(), title };
@@ -1149,6 +1260,142 @@ impl Ctx<'_> {
         Ok((first.clone(), path.to_string()))
     }
 
+    /// The folders a document may have been moved to: the library roots and
+    /// the projects the indexes know, each once and none inside another.
+    fn search_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self.roots.iter().cloned().chain(self.index.project_roots()).collect();
+        roots.sort();
+        roots.dedup();
+        let all = roots.clone();
+        roots.retain(|root| !all.iter().any(|other| other != root && root.starts_with(other)));
+        roots
+    }
+
+    /// Look through the library (and the projects the indexes know) for
+    /// files of `kind` that nothing vouches for, and remember their hashes:
+    /// afterwards a document of that kind that was moved is found by its
+    /// hash ([`Self::remembered_places`]). The index vouches for a file it
+    /// has a current row for; a PDF it never lists, so the first look reads
+    /// every PDF once, and later ones only those that are new or changed.
+    ///
+    /// Returns whether the look got to its end, which is what "no file has
+    /// this content" can rest on. It does not when reading took longer than
+    /// [`CATCH_UP_BUDGET`] (the rest is left for the next look; the folders
+    /// are still listed and what is known is still used), when a folder
+    /// could not be listed, or when a file could not be read (one that is
+    /// not downloaded, most of all).
+    ///
+    /// A look that did all it could (it did not run out of time) less than
+    /// `fresh_for` ago is not repeated: `true` is then the answer whatever
+    /// that look came to, so pass zero when the answer matters.
+    /// Hidden folders and the ones that hold tooling rather than writing
+    /// (the ones the index skips) are not entered, and links are not
+    /// followed. Locks are not asked: nothing here leaves the Mac.
+    ///
+    /// Call with the knowledge connection released, and off the UI thread:
+    /// this lists folders and reads files.
+    fn catch_up(&self, kind: SourceKind, fresh_for: Duration) -> bool {
+        // One look at a time: a second one waits, and then finds the hashes
+        // of the first remembered.
+        let mut caught_up = self.state.caught_up.lock();
+        if caught_up.get(kind.as_str()).is_some_and(|at| at.elapsed() < fresh_for) {
+            return true;
+        }
+        let deadline = Instant::now() + CATCH_UP_BUDGET;
+        let mut complete = true;
+        let mut out_of_time = false;
+        let mut pending = self.search_roots();
+        // The rows of a kind the index does not list would be none.
+        let mut indexed: HashMap<String, IndexedFile> = HashMap::new();
+        if kind.indexed() {
+            for root in &pending {
+                indexed.extend(self.index.files_under(&root.to_string_lossy()));
+            }
+        }
+        while let Some(dir) = pending.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else { continue };
+                let path = entry.path();
+                if file_type.is_dir() {
+                    if !crate::index::file_scanner::SKIP_DIRS.contains(&name.as_str()) {
+                        pending.push(path);
+                    }
+                    continue;
+                }
+                let path = path.to_string_lossy().to_string();
+                if !file_type.is_file() || SourceKind::of_path(&path) != Some(kind) {
+                    continue;
+                }
+                let Ok(stat) = RealFs.stat(Path::new(&path)) else { continue };
+                // Too large to have been digested: not a document.
+                if stat.size as u64 > text::MAX_SOURCE_BYTES || self.known_identity(&path, &stat, indexed.get(&path)).is_some() {
+                    continue;
+                }
+                if stat.dataless {
+                    complete = false;
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    out_of_time = true;
+                    continue;
+                }
+                match text::load_source(&path) {
+                    Ok(loaded) => self.remember(&path, loaded.mtime_ns, loaded.size, &loaded.id, None),
+                    Err(_) => complete = false,
+                }
+            }
+        }
+        if !out_of_time {
+            caught_up.insert(kind.as_str(), Instant::now());
+        }
+        complete && !out_of_time
+    }
+
+    /// Of `ids`, where a file with that content was last hashed here and
+    /// still has it, by id. `not_at` is a path that is known not to have it.
+    ///
+    /// Call with the knowledge connection released.
+    fn remembered_places(&self, ids: &[String], not_at: &HashMap<&str, &str>) -> HashMap<String, String> {
+        let listed = match self.state.with_conn(|conn| db::paths_with_hashes(conn, ids)) {
+            Ok(listed) => listed,
+            Err(e) => {
+                log::debug!(target: "notesage::knowledge", "Remembered hashes not read: {}", e);
+                return HashMap::new();
+            }
+        };
+        let mut places: HashMap<String, String> = HashMap::new();
+        for (id, paths) in listed {
+            let found = paths
+                .into_iter()
+                .filter(|path| not_at.get(id.as_str()) != Some(&path.as_str()))
+                .find(|path| self.identity(path, None).is_some_and(|found| found.id == id));
+            if let Some(path) = found {
+                places.insert(id, path);
+            }
+        }
+        places
+    }
+
+    /// The kind of a source's document, when it is one the index does not
+    /// list: such a document is only found again by looking for it.
+    fn unlisted_kind(source: &SourceRow) -> Option<SourceKind> {
+        let by_path = source.abs_path.as_deref().and_then(SourceKind::of_path);
+        let kind = by_path.or((source.kind == SourceKind::Pdf.as_str()).then_some(SourceKind::Pdf))?;
+        (!kind.indexed()).then_some(kind)
+    }
+
     /// Where each of `sources` lives now.
     ///
     /// 1. A file the index lists with this content hash, if it still has
@@ -1156,11 +1403,17 @@ impl Ctx<'_> {
     ///    document, possibly moved or renamed since. The index row is
     ///    believed when it is current for the file (same mtime and size);
     ///    when the index is behind, the file's own hash decides.
-    /// 2. Else the recorded path, if a file is there. `stale` when its
-    ///    content is not what was digested.
-    /// 3. Else nothing: `missing`.
+    /// 2. Else the recorded path, if the file there has this content.
+    /// 3. Else a file that was hashed here with this content and still has
+    ///    it. That is how a document the index does not list (a PDF) is
+    ///    found after it was moved: the library is looked through for such
+    ///    files first ([`Self::catch_up`]).
+    /// 4. Else the recorded path, if a file is there: `stale`, its content
+    ///    is not what was digested.
+    /// 5. Else nothing: `missing`.
     ///
-    /// Call with the knowledge connection released: this asks the index.
+    /// Call with the knowledge connection released, and off the UI thread:
+    /// this asks the index, and may list the library and read files of it.
     fn resolve<'s>(&self, sources: impl IntoIterator<Item = &'s SourceRow>) -> HashMap<String, Resolution> {
         let mut unique: Vec<&SourceRow> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -1174,6 +1427,9 @@ impl Ctx<'_> {
 
         let mut resolved: HashMap<String, Resolution> = HashMap::new();
         let mut at_recorded: Vec<(&SourceRow, &str)> = Vec::new();
+        // Not where the index or the record says: to be looked for. With
+        // the recorded path when a file with other content is there.
+        let mut elsewhere: Vec<(&SourceRow, Option<&str>)> = Vec::new();
         for source in unique {
             // `None` for a record whose path this build does not follow (an
             // absolute one, one that climbs out of its root): such a source
@@ -1191,9 +1447,7 @@ impl Ctx<'_> {
                     resolved.insert(source.id.clone(), Resolution { path: Some(path), stale: false, missing: false });
                 }
                 (None, Some(recorded)) if crate::index::path_is_present(recorded) => at_recorded.push((source, recorded)),
-                (None, _) => {
-                    resolved.insert(source.id.clone(), Resolution { path: None, stale: false, missing: true });
-                }
+                (None, _) => elsewhere.push((source, None)),
             }
         }
 
@@ -1203,12 +1457,44 @@ impl Ctx<'_> {
         let rows = self.index.files_at(&paths);
         for (source, recorded) in at_recorded {
             let current = self.identity(recorded, rows.get(recorded));
-            // A file that cannot be hashed now (evicted) is not called stale.
-            let stale = current.is_some_and(|found| found.id != source.id);
-            resolved.insert(
-                source.id.clone(),
-                Resolution { path: Some(recorded.to_string()), stale, missing: false },
-            );
+            // A file that cannot be hashed now (evicted) is taken to be the
+            // document: it is not called stale.
+            if current.is_some_and(|found| found.id != source.id) {
+                elsewhere.push((source, Some(recorded)));
+            } else {
+                resolved.insert(
+                    source.id.clone(),
+                    Resolution { path: Some(recorded.to_string()), stale: false, missing: false },
+                );
+            }
+        }
+        if elsewhere.is_empty() {
+            return resolved;
+        }
+
+        // Other content at the recorded path may be an edit, or another
+        // document that took the place of one that was moved away: only
+        // when the document is found nowhere else is it the first.
+        let mut kinds: Vec<SourceKind> = Vec::new();
+        for (source, _) in &elsewhere {
+            if let Some(kind) = Self::unlisted_kind(source).filter(|kind| !kinds.contains(kind)) {
+                kinds.push(kind);
+            }
+        }
+        for kind in kinds {
+            self.catch_up(kind, self.state.catch_up_again_after);
+        }
+        let ids: Vec<String> = elsewhere.iter().map(|(source, _)| source.id.clone()).collect();
+        let not_at: HashMap<&str, &str> =
+            elsewhere.iter().filter_map(|(source, recorded)| Some((source.id.as_str(), (*recorded)?))).collect();
+        let mut places = self.remembered_places(&ids, &not_at);
+        for (source, recorded) in elsewhere {
+            let resolution = match (places.remove(&source.id), recorded) {
+                (Some(path), _) => Resolution { path: Some(path), stale: false, missing: false },
+                (None, Some(recorded)) => Resolution { path: Some(recorded.to_string()), stale: true, missing: false },
+                (None, None) => Resolution { path: None, stale: false, missing: true },
+            };
+            resolved.insert(source.id.clone(), resolution);
         }
         resolved
     }
@@ -1348,15 +1634,17 @@ impl Ctx<'_> {
     }
 
     /// Of `ids`, those that are the content of a file that exists now, as
-    /// far as the index can say: the index lists a file with that hash, and
-    /// the file is still there with that content. A listed file that cannot
-    /// be checked (evicted since the index read it) counts: in doubt, the
-    /// content is taken to exist.
+    /// far as can be said without looking for it: the index lists a file
+    /// with that hash, or one was hashed here with it, and the file is still
+    /// there with that content. A listed file that cannot be checked (evicted
+    /// since the index read it) counts: in doubt, the content is taken to
+    /// exist.
     ///
     /// Call with the knowledge connection released: this asks the index.
     fn ids_with_a_file(&self, ids: &[String]) -> HashSet<String> {
         let by_hash = self.index.files_for_hashes(ids);
-        ids.iter()
+        let mut alive: HashSet<String> = ids
+            .iter()
             .filter(|id| {
                 by_hash.get(*id).is_some_and(|files| {
                     files.iter().any(|(path, row)| {
@@ -1366,7 +1654,10 @@ impl Ctx<'_> {
                 })
             })
             .cloned()
-            .collect()
+            .collect();
+        let unlisted: Vec<String> = ids.iter().filter(|id| !alive.contains(*id)).cloned().collect();
+        alive.extend(self.remembered_places(&unlisted, &HashMap::new()).into_keys());
+        alive
     }
 
     /// Write `record` for the document at `path` and bring the database in
@@ -1486,13 +1777,31 @@ impl Ctx<'_> {
     /// path. So a record is removed only when all of this holds, and kept
     /// whenever one of them cannot be established:
     ///
-    /// - no file the index knows has its content any more (asked first, with
-    ///   the knowledge lock released);
+    /// - no file has its content any more (asked first, with the knowledge
+    ///   lock released). The index not listing one is not enough: it lists
+    ///   no PDF at all, and it may not have caught up with a move. So the
+    ///   library is looked through for files the index does not vouch for
+    ///   ([`Self::catch_up`]), and when that look could not get to its end,
+    ///   nothing is removed;
     /// - then, under the lock and read from disk: the record just written is
     ///   still the one in place, the other record still names the same path,
     ///   and its `digestedAt` is older (so a save that finishes late cannot
     ///   remove the record of a newer one).
     fn remove_superseded(&self, root: &Path, record: &SourceRecord, candidates: Vec<String>) -> Result<(), String> {
+        let alive = self.ids_with_a_file(&candidates);
+        let candidates: Vec<String> = candidates.into_iter().filter(|id| !alive.contains(id)).collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // The same path, so the same kind of file. The look comes before
+        // the question it makes answerable: a file is then either vouched
+        // for by the index, or hashed and remembered here.
+        let looked_everywhere = SourceKind::of_path(&record.path).is_some_and(|kind| self.catch_up(kind, Duration::ZERO));
+        if !looked_everywhere {
+            log::debug!(target: "notesage::knowledge",
+                "Keeping {} earlier record(s) for {}: the library could not be looked through", candidates.len(), record.path);
+            return Ok(());
+        }
         let alive = self.ids_with_a_file(&candidates);
         let candidates: Vec<String> = candidates.into_iter().filter(|id| !alive.contains(id)).collect();
         if candidates.is_empty() {
@@ -1519,13 +1828,20 @@ impl Ctx<'_> {
             if removed.is_empty() {
                 return Ok(());
             }
+            let mut topics: Vec<String> = Vec::new();
+            for id in &removed {
+                topics.extend(db::source_topic_keys(conn, id)?);
+            }
             db::in_transaction(conn, || {
                 for id in &removed {
                     db::remove_record(conn, id)?;
                 }
                 db::remove_orphan_topics(conn)?;
                 Ok(())
-            })
+            })?;
+            // What an earlier version said is not kept in a check either.
+            let removed: Vec<&str> = removed.iter().map(|id| id.as_str()).collect();
+            self.forget_checks(conn, &removed, &topics)
         })
     }
 
@@ -1745,20 +2061,40 @@ impl Ctx<'_> {
 
     // ---- Projects locked to an AI connection ----
 
-    /// The sources among `sources` that `audience` may not be given: those
-    /// whose document lies in a project locked to another AI connection.
+    /// The sources among `sources` that `audience` may not be given.
     ///
-    /// Where the document is now decides (a note moved into a locked project
-    /// is locked; one moved out of it is as free as any document there).
-    /// A document that cannot be found is judged by where it was when it was
-    /// read, and only if that place is still there to ask: when one of the
-    /// folders it was in is gone (the project was renamed or moved), the lock
-    /// it was under cannot be known and it is withheld. So is a source with
-    /// no place at all, and one whose last known place is outside the
-    /// library. In doubt, withheld.
+    /// - Those whose document lies in a project locked to another AI
+    ///   connection. Where the document is now decides (a note moved into a
+    ///   locked project is locked; one moved out of it is as free as any
+    ///   document there), and where that really is when a link leads there:
+    ///   a library, an Inbox or a project folder can itself be a link into
+    ///   a locked project.
+    /// - Those whose document cannot be found, when something is locked
+    ///   against the audience anywhere it could have been moved to
+    ///   ([`Self::any_lock`]). It is then not judged by the folder it used
+    ///   to be in: a document that was moved into a locked project and has
+    ///   not been found again would be given away by the open folder it
+    ///   left. Where nothing is locked it cannot be in a locked project
+    ///   (most such documents were read and then deleted), and it is judged
+    ///   by where it was when it was read, if that place is still there to
+    ///   ask: when one of the folders it was in is gone, the lock it was
+    ///   under cannot be known and it is withheld. So is a source with no
+    ///   place at all, and one whose last known place is outside the
+    ///   library.
+    /// - Those whose document is of a kind the index does not list (a PDF)
+    ///   and has other content at its recorded place, again when something
+    ///   is locked against the audience: that may be another document where
+    ///   this one was, with this one moved to a place that has not been
+    ///   looked at yet. Where nothing is locked it is judged where it lies,
+    ///   like a note that changed.
+    /// - Those whose record file is gone (forgotten on another device, or
+    ///   deleted by hand) while the database still has their rows.
     ///
-    /// Call with the knowledge connection released: this reads project
-    /// settings from the library.
+    /// In doubt, withheld.
+    ///
+    /// Call with the knowledge connection released, and off the UI thread:
+    /// this reads project settings from the library, and lists its folders
+    /// when a document's place is not known.
     fn withheld<'s>(
         &self,
         sources: impl IntoIterator<Item = &'s SourceRow>,
@@ -1768,28 +2104,112 @@ impl Ctx<'_> {
         // One look per folder, however many documents share it.
         let mut locks = Locks::new(audience.connection.as_deref(), &self.roots);
         let mut withheld: HashSet<String> = HashSet::new();
+        let mut asked: HashSet<&str> = HashSet::new();
+        // Asked at most once, and only when a document's place is not known.
+        let mut lock_somewhere: Option<bool> = None;
+        let mut any_lock = |locks: &mut Locks| *lock_somewhere.get_or_insert_with(|| self.any_lock(locks));
+        // A place is open when it is by its name and by where that leads.
+        let open_at = |locks: &mut Locks, file: &Path| {
+            locks.allows_file(file) && real_place(file).is_some_and(|real| locks.allows_file(&real))
+        };
         for source in sources {
-            if withheld.contains(&source.id) {
+            if !asked.insert(source.id.as_str()) {
                 continue;
             }
-            let now = resolved.get(&source.id).and_then(|resolution| resolution.path.as_deref());
-            let allowed = match (now, source.abs_path.as_deref()) {
-                (Some(path), _) => locks.allows_file(Path::new(path)),
-                (None, Some(path)) => {
-                    let was = Path::new(path);
+            let placed = match resolved.get(&source.id) {
+                Some(Resolution { path: Some(path), stale, .. }) => {
+                    // Other content where a PDF was: this one may be anywhere.
+                    let may_be_elsewhere = *stale && Self::unlisted_kind(source).is_some();
+                    !(may_be_elsewhere && any_lock(&mut locks)) && open_at(&mut locks, Path::new(path))
+                }
+                _ => source.abs_path.as_deref().is_some_and(|was| {
+                    let was = Path::new(was);
                     let still_there = was.parent().is_some_and(|folder| {
                         locks.inside_library(folder)
                             && folder.ancestors().take_while(|dir| locks.inside_library(dir)).all(Path::is_dir)
                     });
-                    still_there && locks.allows_file(was)
-                }
-                (None, None) => false,
+                    still_there && !any_lock(&mut locks) && open_at(&mut locks, was)
+                }),
             };
+            let allowed = placed && self.has_record_file(&source.id);
             if !allowed {
                 withheld.insert(source.id.clone());
             }
         }
         withheld
+    }
+
+    /// Whether anything is locked against the connection `locks` asks for,
+    /// anywhere a document could have been moved to and still be looked
+    /// for: the library roots and the projects the indexes know
+    /// ([`Self::search_roots`]), the folders above them, and every folder
+    /// below them that [`Self::catch_up`] would enter (hidden folders and
+    /// the ones that hold tooling are not; a document in one of those is not
+    /// found again either).
+    ///
+    /// A folder that is a link is not entered, and where it leads is asked.
+    /// In doubt, yes: project settings that cannot be read or are not
+    /// downloaded (see [`lock_allows`]), a folder that cannot be listed, a
+    /// link that cannot be followed, and a library with more than
+    /// [`LOCK_SCAN_FOLDERS`] folders.
+    ///
+    /// What each folder says is kept in `locks`, so asking about a document
+    /// afterwards costs nothing more. Call with the knowledge connection
+    /// released: this lists the library's folders.
+    fn any_lock(&self, locks: &mut Locks) -> bool {
+        use std::io::ErrorKind;
+        let mut pending = self.search_roots();
+        for root in &pending {
+            // By its name, and by where that leads: a library can be
+            // reached through a link.
+            let real = match std::fs::canonicalize(root) {
+                Ok(real) => real,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            if !locks.allows_from(root) || !locks.allows_from(&real) {
+                return true;
+            }
+        }
+        let mut visited = 0usize;
+        while let Some(dir) = pending.pop() {
+            visited += 1;
+            if visited > LOCK_SCAN_FOLDERS || !locks.allows(&dir) {
+                return true;
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else { return true };
+                if file_type.is_dir() {
+                    if !crate::index::file_scanner::SKIP_DIRS.contains(&name.as_str()) {
+                        pending.push(entry.path());
+                    }
+                } else if file_type.is_symlink() {
+                    match std::fs::canonicalize(entry.path()) {
+                        Ok(real) if real.is_dir() => {
+                            if !locks.allows_from(&real) {
+                                return true;
+                            }
+                        }
+                        // A link to a file is not a place to move a document to.
+                        Ok(_) => {}
+                        // It leads nowhere.
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(_) => return true,
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// `knowledge_topic_withheld`: how many of the topic's documents may not
@@ -2199,8 +2619,34 @@ impl Ctx<'_> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let hits = self.state.with_db(&self.roots, |conn| db::search(conn, query, limit, match_any))?;
-        Ok(self.claim_hits(hits, audience))
+        let Some(audience) = audience else {
+            let hits = self.state.with_db(&self.roots, |conn| db::search(conn, query, limit, match_any))?;
+            return Ok(self.claim_hits(hits, None));
+        };
+        // For a model: what it may not be given must not use up the places
+        // of what it may. The best matches are gone through a page at a
+        // time, the withheld ones left out, until there are `limit`.
+        let mut open: Vec<ClaimHit> = Vec::new();
+        let mut seen: HashSet<(String, u64, String)> = HashSet::new();
+        let mut offset = 0;
+        while open.len() < limit as usize && offset < AUDIENCE_SCAN_ROWS {
+            let page =
+                self.state.with_db(&self.roots, |conn| db::search_from(conn, query, AUDIENCE_PAGE, offset, match_any))?;
+            let fetched = page.len() as u32;
+            for hit in self.claim_hits(page, Some(audience)) {
+                // The database is let go of between pages; a claim that
+                // moved from one page to the next meanwhile counts once.
+                if seen.insert((hit.source.id.clone(), hit.start, hit.text.clone())) {
+                    open.push(hit);
+                }
+            }
+            if fetched < AUDIENCE_PAGE {
+                break;
+            }
+            offset += fetched;
+        }
+        open.truncate(limit as usize);
+        Ok(open)
     }
 
     /// Found claims as a search returns them: each with where its document
@@ -2225,8 +2671,8 @@ impl Ctx<'_> {
     }
 
     /// The digested sources whose document is inside `folder`: where it is
-    /// now, or, for a document that cannot be found, where it was when it
-    /// was read.
+    /// now (a moved document counts for the folder it was moved to), or,
+    /// for a document that cannot be found, where it was when it was read.
     fn sources_in(&self, folder: &str) -> Result<Vec<String>, String> {
         let folder = Path::new(folder.trim_end_matches('/'));
         if !folder.is_absolute() || folder.parent().is_none() {
@@ -2273,12 +2719,15 @@ impl Ctx<'_> {
     }
 
     /// `knowledge_forget_source`: delete the record with this id under every
-    /// root, and its rows. The source is a candidate again afterwards.
+    /// root, its rows, and the stored contradiction checks that quote it.
+    /// The source is a candidate again afterwards.
     pub(crate) fn forget_source(&self, id: &str) -> Result<(), String> {
         if !records::is_valid_id(id) {
             return Err(format!("Invalid knowledge source id: {}", id));
         }
         self.state.with_db(&self.roots, |conn| {
+            // Asked before its rows go: the topics whose checks may quote it.
+            let topics = db::source_topic_keys(conn, id)?;
             let mut failed: Option<String> = None;
             for root in &self.roots {
                 if let Err(e) = records::delete_record(root, id) {
@@ -2296,8 +2745,44 @@ impl Ctx<'_> {
                 db::remove_record(conn, id)?;
                 db::remove_orphan_topics(conn)?;
                 Ok(())
-            })
+            })?;
+            self.forget_checks(conn, &[id], &topics)
         })
+    }
+
+    /// Delete the stored contradiction checks that keep something of the
+    /// sources `gone`, whose records and rows have just been removed: a
+    /// check holds the text of the claims it found to disagree and the
+    /// model's sentence about them. `topics` are the keys of the topics
+    /// those sources were filed under.
+    ///
+    /// - A check that names one of the sources goes, whatever topic it is
+    ///   of. The whole of it: the topic's claims are no longer the ones that
+    ///   were checked.
+    /// - The check of a topic that no source is left for goes: nothing
+    ///   would ever show it or replace it again.
+    /// - So does the check of one of `topics` that cannot be read to see
+    ///   which of the two it is.
+    fn forget_checks(&self, conn: &Connection, gone: &[&str], topics: &[String]) -> Result<(), String> {
+        let mut failed: Option<String> = None;
+        for key in topics {
+            if db::topic_name(conn, key)?.is_some() {
+                continue;
+            }
+            for root in &self.roots {
+                if let Err(e) = checks::delete_check(root, key) {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        let gone: HashSet<&str> = gone.iter().copied().collect();
+        if let Err(e) = checks::delete_citing(&self.roots, &gone, topics, &RealFs) {
+            failed.get_or_insert(e);
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

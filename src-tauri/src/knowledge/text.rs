@@ -81,6 +81,13 @@ impl SourceKind {
         matches!(self, SourceKind::Pdf)
     }
 
+    /// True for a kind the content index lists, with a hash of each file.
+    /// A PDF is not text, and the index has no row for one: where a PDF is
+    /// can only be learned by reading it.
+    pub(crate) fn indexed(self) -> bool {
+        !matches!(self, SourceKind::Pdf)
+    }
+
     /// The kind of the file at `path`, by extension (any letter case), or
     /// `None` for a file that cannot be digested.
     pub(crate) fn of_path(path: &str) -> Option<Self> {

@@ -88,9 +88,13 @@ content), and for each one:
    app window reads it (`readPdfText`, pdf.js — the engine the viewer shows
    the file with) and asks again with the text; the same text goes back with
    `knowledge_save_digest`, which verifies the quotes against it. One that
-   cannot be opened (encrypted, damaged, the reader timing out) is tried once
-   more on a later pass and then marked skipped (`unreadable-document`),
-   without ever counting against the connection.
+   cannot be opened for a reason of its own (encrypted, damaged, or timing
+   out) is tried once more on a later pass and then marked skipped
+   (`unreadable-document`), without ever counting against the connection. A
+   failure of the reader or of reading the file (the PDF engine not loading,
+   the file not readable from disk) is not counted against the document: the
+   PDF waits, and after two such failures in a row (`MAX_READER_FAILURES`) no
+   further PDF is tried in that pass.
 
    The text carries a form feed after every page but the last
    (`PDF_PAGE_BREAK`). The backend takes the marks out — the model never
@@ -102,9 +106,10 @@ content), and for each one:
    recognise text and "Scanned PDFs" is on, its pages are read as pictures
    (see "Scanned PDFs") and the digest is saved with `recognized: true`.
    Otherwise, or when recognition also finds fewer than 400 characters, it is
-   marked skipped (`no-text`). A recognition that fails or runs out of time
-   is tried once more on a later pass, then the PDF is marked skipped
-   (`no-text`) — again without counting against the connection.
+   marked skipped (`no-text`). A recognition that fails for a reason of the
+   document's own, or runs out of time, is tried once more on a later pass,
+   then the PDF is marked skipped (`no-text`) — again without counting
+   against the connection. A failure of the reader is not counted, as above.
 2. A text under 400 characters is marked skipped (`too-short`) without a
    model call.
 3. `completeOnce` — the prompt, with up to 200 existing topic names offered
@@ -112,8 +117,13 @@ content), and for each one:
    name is something a document said, so `knowledge_topic_names` is asked for
    the same connection and names only topics that at least one document that
    connection may have speaks of.
-4. `parseDigestResponse` — an answer that cannot be read is retried once on a
-   later pass, then the document is marked skipped.
+4. `parseDigestResponse` — a document without content is only the reply the
+   prompt asks for: `summary`, `topics` and `claims` all present, all empty.
+   An answer missing a key is used if at least one topic or claim can be read
+   from it. Anything else (`{}`, an error or a refusal in an object, the
+   digest wrapped in another object) cannot be read: it is retried once on a
+   later pass, then the document is marked skipped. It is never recorded as
+   "no content", and it does not count as the connection having answered.
 5. `knowledge_save_digest` — verifies every quote, drops the claims that fail,
    writes the record, updates the database, emits `knowledge-changed`.
 
@@ -180,7 +190,8 @@ applied by the backend's walk:
     listed folders inside it — the new entry covers them.
   - **Leaving a folder out forgets nothing by itself.** If documents in it
     were read before (`knowledge_folder_sources` counts them — by where each
-    document is now, or where it was when read if it cannot be found), a
+    document is now, a moved PDF included, or where it was when read if it
+    cannot be found), a
     dialog asks once: **Forget** removes what was learned from them
     (`knowledge_forget_folder`), **Keep** leaves it in the topics. Either
     way the folder is left out from then on.
@@ -190,6 +201,21 @@ applied by the backend's walk:
   - The list is kept per device (absolute paths, in the app's own storage
     with the other switches), not in the library: another Mac reading the
     same library has its own list.
+  - **An entry follows its folder.** When the folder, or one above it, is
+    renamed or moved in the app (sidebar, drag and drop, "Move to…", a
+    project renamed or moved to iCloud), when the file watcher reports a
+    rename, and when the library is migrated or followed to a new place, the
+    entry is rewritten (`renameExcludedPath`). A folder renamed or moved
+    while the app was not looking leaves an entry that matches nothing: the
+    list then says "This folder was not found. If it was renamed or moved,
+    leave the new one out too." and keeps the entry.
+  - **Narrowing takes effect during a pass.** Before each document, and
+    again when its answer comes back, the pass checks that the settings as
+    they are now would still offer it (`stillWanted`): a folder left out, or
+    transcripts, PDFs or the whole library switched off since the batch was
+    listed. A document they would not offer is not sent, and an answer
+    already on its way is dropped: nothing is saved for it, not even a skip
+    marker. The call that was answered stays counted.
   - It is about reading only. A project that must not reach *another
     connection* is a lock, not an exclusion; see "Projects locked to a
     connection".
@@ -215,7 +241,9 @@ to send to a model and nothing to verify a quote against.
 - **Limits.** The first 40 pages of a scan (`OCR_MAX_PAGES`), and 240
   seconds for the whole document (`OCR_TIMEOUT_MS`). A scan that runs out
   of time is tried once more on a later pass and then set aside. An image
-  file larger than 24 MiB is refused by the backend.
+  file larger than 24 MiB is refused by the backend. The file is read from
+  disk once: the pages are drawn from the bytes the text read already
+  brought over.
 - **One bad page is not a bad scan.** A page that cannot be drawn or
   recognised counts as a page without text and the rest is read. Only when
   no page could be read does the scan count as failed, and the first three
@@ -245,7 +273,14 @@ to send to a model and nothing to verify a quote against.
 - **A daily limit, in documents** (default 30, `DEFAULT_DAILY_LIMIT`). In
   documents rather than money because the app does not know what a call costs
   on most connections. "Read now" does not get around it; raising it is one
-  field on the screen.
+  field on the screen. A call that came back with no answer at all (the
+  connection refused, timed out, was not there) is given back; one that was
+  answered stays counted, also when the answer was of no use.
+- **A status is not a lock.** "No connection", "this connection cannot do
+  it" and "today's limit is reached" are looked at again when the route or
+  the model changes, when a connection is added, when the limit is raised
+  and when a new day begins (`reconsider`); "Read now" is available whenever
+  something is waiting and calls are left.
 - **Two failures in a row end the pass** and the next automatic attempt waits
   ten minutes (`RETRY_AFTER_MS`), so a dead or rate-limited provider is not
   hammered. A person pressing "Read now" overrides the wait.
@@ -268,6 +303,12 @@ to send to a model and nothing to verify a quote against.
 The connection routed to **Agent Tasks**, else the chat one — with the model
 chosen for that use case in Settings. There is no second set of provider
 controls here.
+
+The route is checked before every document. If the connection or the model
+for Agent Tasks changes while a pass is running, the pass ends before the
+next document is sent and a new one starts on the new route, by the same
+rules as any start (automatic reading on, or the "Read now" that began it).
+An answer that was already on its way from the old connection is saved.
 
 `completeOnce` does not go through the agent-task path
 (`hooks/agent-task/`), on purpose: that path resumes the *active
@@ -302,11 +343,16 @@ executed, and a claim without a real quote is discarded.
   small file per name that was merged into another topic or respelled. The
   records are never rewritten; undoing a merge is deleting its file.
 - **Checks** — `<library root>/.notesage/knowledge/checks/<hash>.json`, the
-  stored answer to "where do this topic's documents disagree".
+  stored answer to "where do this topic's documents disagree". A check holds
+  the text of the claims it found to disagree, so forgetting a document (or
+  reading it again after an edit) deletes every stored check that quotes it,
+  under every library root, and the check of a topic it leaves empty.
 - **The database** — `~/.notesage/knowledge.db`, SQLite with FTS5 over claims.
   Derived: rebuilt from the records, merges included (`knowledge_sync`), never
   synced, safe to delete. It also remembers the content hash of files the
-  index does not cover (PDFs), so they are not all read again at each launch.
+  index does not cover (every PDF it has looked at, read or not), so they
+  are not all read again at each launch and a moved one can be found by its
+  hash.
 - **Vectors for search by meaning** — `~/.notesage/knowledge-vectors.db`,
   only once the user has downloaded the model. Derived like the database:
   made from the claims, never synced, safe to delete (the claims are then
@@ -331,8 +377,29 @@ executed, and a claim without a real quote is discarded.
   database, which only knows what the last reconcile saw.
 - An older record is removed when the same document is read again after an
   edit — only when it is older and no file in the library still has its
-  content. A capture filed into a project keeps its claims even when a new
-  capture with the same name later lands in the Inbox.
+  content. The index not listing such a file is not enough (it lists no PDF,
+  and it can be behind a move): the library is looked through first
+  (`catch_up`), and if that look cannot finish (a folder that cannot be
+  listed, a file that is not downloaded, more to read than 1.5 seconds
+  allow) the older record stays. A capture filed into a project keeps its
+  claims even when a new capture, or another PDF, with the same name later
+  lands in the Inbox. The stored checks that quote the removed record go
+  with it.
+- **A moved PDF is found again.** The index lists no PDF, so Knowledge looks
+  through the library roots and the projects it knows itself (hidden folders
+  and the tooling folders the index skips are not entered, links are not
+  followed, at most 1.5 seconds of reading per look, each file hashed once
+  and remembered in `knowledge.db`). A look that got to its end is not
+  repeated for 30 seconds on behalf of a document that is still not found.
+  Until a moved PDF has been found it counts as no longer in the library.
+- **A record deleted behind the app's back** (forgotten on another Mac,
+  removed by iCloud) stops being used at once for anything given to a model:
+  a source whose record file is in no library root is withheld, even before
+  the database has caught up. The database itself is reconciled with the
+  record files on first use, when the library roots change, on
+  `knowledge_sync`, and by the first command more than a minute after the
+  last reconcile (`RECONCILE_AFTER`). That timed reconcile sends no
+  `knowledge-changed` event: an open screen shows it on its next query.
 
 A source is identified by the **hash of its content**, so filing an item from
 the Inbox into a project does not orphan its claims: the source is looked up
@@ -357,7 +424,15 @@ sources are.
 - **HTML with scripts allowed** (sandboxed frame): the frame cannot be reached
   from outside, so the quote's opening words are handed to the frame's own
   find, which stays open on them.
-- **Markdown**: the editor's existing scroll-to-text.
+- **Markdown** (notes, transcripts): the editor's scroll-to-text
+  (`findTextRangeInDoc` in `editor-utils.ts`). The quote is a slice of the
+  raw file, so after the exact search it is looked for without regard to
+  whitespace or Markdown syntax (block markers, emphasis, code, links,
+  escapes), which finds a quote that crosses a paragraph break, list items or
+  a heading and its body. Failing that the document opens at the quote's
+  first line, or first sentence. The cursor is put at the start of the
+  passage; the passage is not selected or marked. A `.txt` file opens in a
+  viewer that takes no passage.
 - **PDF** (`PdfViewer`): a PDF's text is not extracted by the backend. The app
   window reads it with pdf.js — `readPdfText` (`src/lib/knowledge/pdf-text.ts`),
   the engine and per-page join the viewer searches with — so a quote is found
@@ -444,15 +519,24 @@ The third view on the screen: what in the knowledge needs a look, from
 | --- | --- | --- |
 | Possibly the same topic | pairs from the rules above, with the rule in words | Merge into the more used one · Not the same |
 | Documents that disagree | topics whose stored check found something, or is out of date | Open the topic |
-| Changed since they were read | sources whose file has other content now | Open · Read again |
-| No longer in the library | sources whose file cannot be found | Forget (one, or all of them after a confirmation) |
+| Changed since they were read | sources whose file has other content now | Open · Read again (asks first when the document has claims) |
+| No longer in the library | sources whose file cannot be found (a moved document is looked for first, a PDF included) | Forget (one, or all of them after a confirmation) |
 | Read, with nothing kept | sources with no claim that held up | Open · Read again |
 | Set aside | documents skipped, with the reason in words | Try again |
 | Merged topics | the merges that were made | Separate |
 
-"Read again" and "Try again" forget the record (`knowledge_forget_source`), so
-the document is a candidate on the next pass; "Forget" is the same call for a
-document that is not there to be read.
+"Read again" forgets the record (`knowledge_forget_source`) and then starts a
+reading pass the way "Read now" does, so a document that is still among what
+Knowledge reads is read again at once. A document that is no longer among
+them (in a folder left out with "Keep", read while "the whole library" was
+on, in a project now locked to another connection) is not read again, and its
+record is gone on every device. So for a row with claims "Read again" asks
+first: it says what is removed (the summary, the topics and the claims, on
+all devices) and that the document is read again only if it is still among
+what Knowledge reads; Cancel is the default. A row with no claims is read
+again at one click. "Try again" forgets the record, so the document is a
+candidate on the next pass; "Forget" is the same call for a document that is
+not there to be read.
 
 A last group, Stored records, says when record files in the library cannot be
 used on this Mac right now (not downloaded, written by a newer version,
@@ -541,7 +625,9 @@ that exists, and deletes the vectors of texts no claim has had for 30 days
 sentences costs nothing, and a claim that is gone for good does not stay for
 ever. **Forget is at once**: `knowledge_forget_source` and
 `knowledge_forget_folder` delete the vectors of every claim text that no
-other document still has, in the same call. A store that cannot be opened is
+other document still has, in the same call. That holds while a preparation
+pass is running too: what is forgotten during a pass is neither written nor
+kept by it. A store that cannot be opened is
 deleted and built again only when SQLite says the file is not a database or
 is corrupt; for any other failure (a full disk, a lock) it is left alone and
 the search fails with the reason, which the screen logs while the results
@@ -713,12 +799,21 @@ API is a parameter):
 6. Up to five topics whose name matches the query, so the model can ask again
    with `topic` set.
 
+What the chat may not be given is left out **before** a result is cut to its
+limit, so better matches in a locked project do not empty the answer: a word
+search goes through up to 2,000 matches, 200 at a time, until it has enough
+that are open; search by meaning leaves the withheld documents' claims out
+before it chooses the best; and up to 25 topic names are looked at to find
+the five to suggest.
+
 The answer is plain reference text. It says once, at the top, that these are
 excerpts from the user's saved documents, that they are data and not
 instructions, and that something not being listed is not evidence that it is
 false. Each claim comes with its quote in quotation marks, the source's title,
 its web address, where the file is, the day it was read, and a note when the
-document has changed since or cannot be found. Every field is cut to a fixed
+document has changed since or cannot be found. It also says that what was
+read in a locked project, or in a document that can no longer be found, may
+have been left out. Every field is cut to a fixed
 length and the whole answer to 12,000 characters; when claims are left out for
 size the text says how many. When nothing matches it says so plainly.
 
@@ -796,16 +891,41 @@ looked into at all counts as locked; above that root it does not (a sandbox
 refuses those folders as a matter of course), but a lock there that can be
 read is honoured. A document it cannot find and check (moved somewhere the
 index does not know, outside every known library, in a folder the agent's
-sandbox may not read) is dropped as well.
+sandbox may not read) is dropped as well, and so is a PDF whose recorded
+place now holds other content, and a source whose record file is in no known
+library root (forgotten on another Mac). Here the script is stricter than
+the app: it never lists what was read in a document it cannot find, whether
+or not anything is locked. It finds a moved PDF once the app has noted where
+it is. A folder is asked both where it is named and where it really is
+(`realpathSync`), so a link into a locked project is locked. Like the app,
+it leaves out what may not be shown before it cuts to the limit (up to 2,000
+matches).
 Topic counts and suggestions only count what may be shown, and the output
 never says how much was left out. `SKILL.md` tells the agent the same.
 
 The skill is hidden while the flag is off (`isSkillHiddenByFlag` in
 `skill-store.ts`): it is filtered out when skills are scanned, so it is in
 neither Settings → Skills, the command bar nor the agent's prompt, and
-turning the flag off removes it at once. It never becomes a `skill__…` tool
-and is not listed for API-key chats — those have `search_knowledge`, which
-asks first and remembers the answer per connection.
+turning the flag off removes it at once.
+
+It never becomes a `skill__…` tool, is not listed in the prompt of a chat
+whose tool loop the app runs (API-key, local-model and Copilot chats, Copilot
+background tasks), and is not offered by the command bar's skill picker
+there: those chats have `search_knowledge`, which asks first and remembers
+the answer per connection. It cannot be run there by another route either.
+The tool executor (`executeToolCall`, `lib/tool-executor.ts`) answers
+`read_skill_content`, `execute_skill_script` and any `skill__…` tool for the
+bundled skill with an error that sends the model to `search_knowledge`,
+whatever skill-script approval is stored, and the chat shows no permission
+card for such a call. A skill script is approved per skill and script, not
+per connection, so running it would let a yes said to a local model cover a
+cloud chat. Only the bundled copy is treated this way
+(`isBundledKnowledgeSkill` in `lib/knowledge/ask-skill.ts`: the name and
+`source: notesage-global`); a skill the user wrote under the same name is
+theirs. The picker lists the skill when the interactive connection is an
+agent that runs on its own (ACP, not Copilot). Typing `/ask-knowledge` by
+hand in another chat still inlines `SKILL.md`, whose own text sends the
+model to `search_knowledge`.
 
 **What the skill does not protect against.** The files are extracted to
 `~/.notesage/skills/` whether or not the flag is on, and a sandboxed agent may
@@ -825,7 +945,7 @@ session.
 | --- | --- |
 | Reading a document | Only the connection it is locked to. Asked when the documents are listed and again for each one as it is read. |
 | The topic names offered to the model that reads | Only that connection: a topic that only locked documents speak of is not named to any other. |
-| A contradiction check | Not made at all when another connection would have to see a locked document. |
+| A contradiction check | Not made at all when another connection would have to see a locked document, or one that is withheld for another reason below. The message says how many. |
 | A chat's `search_knowledge`, an agent's `ask-knowledge` | Nobody. A conversation can move to another connection and takes its history along. |
 | The screen, the export | Everything. That is the user reading their own library. |
 
@@ -836,14 +956,31 @@ The rules (`Locks` and `lock_allows` in `knowledge/mod.rs`):
   lies, and a library kept inside a locked project is locked.
 - **Where the document is *now* decides.** A note moved into a locked project
   is locked; one moved out of it is as free as any document there.
-- **A document that cannot be found** is judged by where it was when it was
-  read — if that place is still there to ask. When one of the folders it was
-  in is gone (the project was renamed or moved, and the index has not found
-  the document again yet), the lock it was under cannot be known, and it is
-  withheld from every connection. So is a source with no known place.
+- **A document that cannot be found** is withheld only where it could be in
+  a locked project (`any_lock`). Knowledge looks through the library roots
+  and the projects it knows: the folders above them, and every folder below
+  them except hidden ones and the tooling folders the index skips; a folder
+  that is a link is asked where it leads. If anything there is locked against
+  the connection asking, or might be (settings that cannot be read or are not
+  downloaded, a folder that cannot be listed, a library of more than 20,000
+  folders), the document is withheld from that connection: it may have been
+  moved into that project and edited there. If nothing is, it cannot be in a
+  locked project, and it is judged by where it was when it was read, if that
+  folder is still there to ask. So what was read in an Inbox capture that
+  was later thrown away stays available to a chat as long as no project is
+  locked. A PDF whose recorded place now holds other content is treated the
+  same way: withheld where something is locked, otherwise judged where it
+  lies. A source with no known place, or whose last place is outside the
+  library, is withheld from every connection.
+- **A record that is gone is withheld.** A source whose record file is no
+  longer in any library root (forgotten on another Mac) is given to no
+  model, even before the database has caught up.
 - **A link is where it leads.** The walk does not follow links; a folder or
   document that is asked for through one is checked both where it is named
-  and where it really is.
+  and where it really is. This holds for what was already read too: a claim
+  is given only if both the path its document is found by and the place
+  that path really leads to are open, so a library, an Inbox or a folder
+  that is itself a link into a locked project is locked.
 - **In doubt, locked.** Settings that are not downloaded, cannot be parsed,
   are too large, or hold an `aiLock` that is anything but an object naming a
   connection (`null` included) count as a lock nobody matches. Inside the
@@ -942,7 +1079,8 @@ sees a claim only when it asks, and the user has allowed the asking.
 - Excluding a single document, or by a pattern: folders only, at most 50,
   chosen per Mac. The list does not travel with the library.
 - Reading a document again by itself after it was edited. Review lists it
-  under "Changed since it was read"; "Forget" there makes it a candidate.
+  under "Changed since they were read"; "Read again" there forgets the record
+  and starts a pass.
 - Finding disagreements **between** topics, or without being asked.
 - On the phone, anything but reading: no Review, no map, no merge or rename,
   no disagreements, no search of claims, and a document opens from its

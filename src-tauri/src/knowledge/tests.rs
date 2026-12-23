@@ -463,8 +463,18 @@ fn a_source_outside_every_library_root_is_recorded_under_the_first_root_and_foun
     assert_eq!(digest.source.path.as_deref(), Some(outside.as_str()));
     assert!(candidates_in(&ctx, &elsewhere.path().to_string_lossy(), 10).unwrap().is_empty());
 
-    // An absolute path in a record is not followed (see the next test), so
-    // on a topic page the document is found only through the index.
+    // An absolute path in a record is not followed (see the next test). On
+    // a topic page the document is found by its content all the same: this
+    // Mac hashed the file when it read it, and remembers where that was.
+    let page = ctx.topic("loose", None).unwrap().unwrap();
+    assert_eq!(page.sources[0].path.as_deref(), Some(outside.as_str()));
+    assert!(!page.sources[0].stale && !page.sources[0].missing);
+
+    // On a Mac that never hashed it (the record arrived through iCloud), it
+    // is found only through the index.
+    let other_home = tempfile::tempdir().unwrap();
+    let other_mac = KnowledgeState::at(other_home.path().join("knowledge.db"));
+    let ctx = Ctx { state: &other_mac, roots: vec![env.root()], index: IndexLookup { dbs: vec![env.index_db.clone()] } };
     let page = ctx.topic("loose", None).unwrap().unwrap();
     assert_eq!(page.sources[0].path, None);
     assert!(page.sources[0].missing);
@@ -1776,17 +1786,97 @@ fn a_contradiction_check_is_stored_by_what_its_claims_are() {
     assert_eq!(check.contradictions.len(), 1);
     assert!(check.contradictions[0].a.text.contains("raised"));
 
-    // One of the two sources is forgotten: the pair is about nothing now.
-    let id_a = ctx.for_source(&a).unwrap().unwrap().source.id;
-    ctx.forget_source(&id_a).unwrap();
-    let check = ctx.topic("Riksbanken", None).unwrap().unwrap().check.unwrap();
-    assert!(check.outdated);
-    assert!(check.contradictions.is_empty());
-
+    // The check can be cleared by hand.
     assert!(ctx.clear_topic_check("RIKSBANKEN").unwrap());
     assert!(!file.exists());
     assert!(ctx.topic("Riksbanken", None).unwrap().unwrap().check.is_none());
     assert!(!ctx.clear_topic_check("Riksbanken").unwrap());
+}
+
+/// Two documents that disagree about one topic, with the check that found
+/// it stored. Returns the ids of the two sources.
+fn env_with_a_stored_disagreement() -> (Env, String, String) {
+    let env = Env::new();
+    let a = env.write("Inbox/a.md", "Riksbanken höjde räntan till fyra procent under hösten.\n");
+    let b = env.write("Inbox/b.md", "Riksbanken lämnade räntan oförändrad hela hösten, på tre procent.\n");
+    let saved_a = env.digest(&a, &[("Riksbanken", "organization"), ("Hösten", "concept")], &[
+        ("The rate was raised to four percent.", "höjde räntan till fyra procent", &["Riksbanken"]),
+    ]);
+    let saved_b = env.digest(&b, &[("Riksbanken", "organization")], &[
+        ("The rate was left unchanged.", "lämnade räntan oförändrad", &["Riksbanken"]),
+    ]);
+    let page = env.ctx().topic("Riksbanken", None).unwrap().unwrap();
+    let pairs = vec![CheckPairInput { a: 0, b: 1, why: "One says raised, the other unchanged.".to_string() }];
+    env.ctx()
+        .save_topic_check("Riksbanken", &page.fingerprint, CheckInput { model: "anthropic / claude-test".to_string(), pairs })
+        .unwrap();
+    (env, saved_a.id, saved_b.id)
+}
+
+#[test]
+fn forgetting_a_document_deletes_the_stored_checks_that_quote_it() {
+    let (env, id_a, _) = env_with_a_stored_disagreement();
+    let ctx = env.ctx();
+    let file = checks::check_path(env.lib.path(), "riksbanken");
+    // The check holds the text of the claims it found to disagree.
+    let stored = std::fs::read_to_string(&file).unwrap();
+    assert!(stored.contains("The rate was raised to four percent.") && stored.contains("One says raised"), "{stored}");
+    // A topic only document A speaks of has a check too, with nothing found.
+    let only_a = ctx.topic("Hösten", None).unwrap().unwrap();
+    ctx.save_topic_check("Hösten", &only_a.fingerprint, CheckInput::default()).unwrap();
+    let orphan = checks::check_path(env.lib.path(), "hösten");
+    assert!(orphan.exists());
+    // And so does a topic A has nothing to do with.
+    let c = env.write("Inbox/c.md", "Hamnen öppnar för trafik i mars, enligt kommunen.\n");
+    env.digest(&c, &[("Hamnen", "place")], &[("The harbour opens in March.", "öppnar för trafik i mars", &["Hamnen"])]);
+    let harbour = ctx.topic("Hamnen", None).unwrap().unwrap();
+    ctx.save_topic_check("Hamnen", &harbour.fingerprint, CheckInput::default()).unwrap();
+    let unrelated = checks::check_path(env.lib.path(), "hamnen");
+
+    ctx.forget_source(&id_a).unwrap();
+
+    // Nothing of the forgotten document is left in the library's hidden
+    // folder: not the check that quoted it, and not the check of the topic
+    // that went with it (which nothing would ever show or replace again).
+    assert!(!file.exists(), "the check that quotes the forgotten document is still there");
+    assert!(!orphan.exists(), "the check of a topic that no longer exists is still there");
+    assert!(unrelated.exists());
+    assert!(ctx.topic("Riksbanken", None).unwrap().unwrap().check.is_none());
+    assert!(ctx.health().unwrap().disagreements.is_empty());
+}
+
+#[test]
+fn forgetting_a_folder_deletes_the_stored_checks_under_every_root() {
+    let (env, _, _) = env_with_a_stored_disagreement();
+    // A copy of the check under a second library root (an older library).
+    let second = tempfile::tempdir().unwrap();
+    let file = checks::check_path(env.lib.path(), "riksbanken");
+    let copy = checks::check_path(second.path(), "riksbanken");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&file, &copy).unwrap();
+    let ctx = Ctx {
+        state: &env.state,
+        roots: vec![env.root(), second.path().to_path_buf()],
+        index: IndexLookup { dbs: vec![env.index_db.clone()] },
+    };
+
+    assert_eq!(ctx.forget_folder(&env.abs("Inbox")).unwrap(), (2, None));
+    assert!(!file.exists() && !copy.exists());
+}
+
+#[test]
+fn a_document_read_again_takes_the_checks_that_quote_its_earlier_version_along() {
+    let (env, id_a, _) = env_with_a_stored_disagreement();
+    env.redate(&id_a, "2026-01-01T00:00:00Z");
+    let file = checks::check_path(env.lib.path(), "riksbanken");
+    assert!(file.exists());
+
+    // The document is edited and read again: its earlier record goes, and
+    // what the check quoted of that version goes with it.
+    let a = env.write("Inbox/a.md", "Riksbanken sänkte räntan till två procent under våren, skriver de nu.\n");
+    env.digest(&a, &[("Riksbanken", "organization")], &[("The rate was cut to two percent.", "sänkte räntan till två procent", &["Riksbanken"])]);
+    assert!(!record_path(env.lib.path(), &id_a).exists());
+    assert!(!file.exists());
 }
 
 #[test]
@@ -2654,4 +2744,588 @@ fn the_scope_arguments_are_read_from_camel_case() {
         id: "i".into(), path: "p".into(), title: "t".into(), url: None, kind: "pdf".into(), text: String::new(), truncated: false, needs_text: true,
     };
     assert_eq!(serde_json::to_value(&text).unwrap()["needsText"], true);
+}
+
+// ---- Documents the index does not list (PDFs), moved after they were read ----
+
+/// Digest the PDF at `path` from `text` (what the app window read from it),
+/// with one claim filed under `topic`.
+fn digest_pdf(ctx: &Ctx<'_>, path: &str, text: &str, topic: &str, claim: &str, quote: &str) -> SavedDigest {
+    let id = ctx.source_text(path, Some(text), None).unwrap().id;
+    let input = digest_input("A summary.", &[(topic, "concept")], &[(claim, quote, &[topic])]);
+    ctx.save_digest(path, &id, input, Some(text)).unwrap()
+}
+
+/// Move a file, creating the folder it goes to.
+fn move_file(from: &str, to: &str) {
+    std::fs::create_dir_all(Path::new(to).parent().unwrap()).unwrap();
+    std::fs::rename(from, to).unwrap();
+}
+
+/// An environment in which a look through the library is never put off
+/// because one was made a moment ago (a test moves files faster than that).
+fn env_that_always_looks() -> Env {
+    let mut env = Env::new();
+    env.state.catch_up_again_after = Duration::ZERO;
+    env
+}
+
+#[test]
+fn a_filed_pdfs_record_survives_another_pdf_at_its_old_path() {
+    let env = Env::new();
+    let ctx = env.ctx();
+    // A scan is read in the Inbox…
+    let inbox = env.write("Inbox/scan.pdf", "%PDF-1.7 the first scan, which is about the harbour");
+    let first = digest_pdf(&ctx, &inbox, "The harbour opens to traffic in March.", "Harbour", "The harbour opens in March.", "harbour opens to traffic in March");
+    env.redate(&first.id, "2026-01-01T00:00:00Z");
+    // …and filed into a project. No index lists a PDF, and nothing has
+    // looked at the project since.
+    let filed = env.abs("Projects/Town/scan.pdf");
+    move_file(&inbox, &filed);
+
+    // Another scan gets the same name, and is read.
+    env.write("Inbox/scan.pdf", "%PDF-1.7 a second scan, about the railway station this time");
+    let second = digest_pdf(&ctx, &inbox, "The railway station closes for repairs in May.", "Railway", "The station closes in May.", "railway station closes for repairs in May");
+    assert_ne!(first.id, second.id);
+
+    // Two documents, two records: the filed one and its claim are still there.
+    assert!(record_path(env.lib.path(), &first.id).exists(), "the filed PDF's record was deleted");
+    assert_eq!(env.record_files().len(), 2);
+    assert_eq!(ctx.overview().unwrap(), KnowledgeOverview { sources: 2, topics: 2, claims: 2 });
+    let harbour = ctx.topic("Harbour", None).unwrap().expect("the filed PDF's topic");
+    assert_eq!(harbour.claims.len(), 1);
+    assert_eq!(harbour.sources[0].path.as_deref(), Some(filed.as_str()));
+    assert!(!harbour.sources[0].stale && !harbour.sources[0].missing);
+    assert_eq!(ctx.for_source(&filed).unwrap().unwrap().source.id, first.id);
+    assert_eq!(ctx.for_source(&inbox).unwrap().unwrap().source.id, second.id);
+    // And it stays that way through a reconcile: the record is on the disk.
+    assert_eq!(env.sync(), (KnowledgeOverview { sources: 2, topics: 2, claims: 2 }, false));
+    assert_eq!(ctx.topic("Harbour", None).unwrap().unwrap().claims.len(), 1);
+    // Neither is offered again.
+    assert!(candidates_in(&ctx, &env.abs(""), 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_pdf_replaced_where_it_lies_takes_its_earlier_record_along() {
+    let env = Env::new();
+    let ctx = env.ctx();
+    let pdf = env.write("Inbox/report.pdf", "%PDF-1.7 the first edition of the report");
+    let first = digest_pdf(&ctx, &pdf, "Revenue grew by twelve percent in 2026.", "Revenue", "Revenue grew 12%.", "Revenue grew by twelve percent");
+    env.redate(&first.id, "2026-01-01T00:00:00Z");
+    // Other PDFs in the library that nobody has read yet: they are looked
+    // at (and are not the first edition) before anything is removed.
+    env.write("Projects/Town/other.pdf", "%PDF-1.7 another document altogether");
+
+    env.write("Inbox/report.pdf", "%PDF-1.7 the second edition of the report, corrected");
+    let second = digest_pdf(&ctx, &pdf, "Revenue grew by nine percent in 2026.", "Revenue", "Revenue grew 9%.", "Revenue grew by nine percent");
+
+    // The first edition is in no file any more: one record, one claim.
+    assert_eq!(env.record_files(), vec![format!("{}.json", second.id)]);
+    assert_eq!(ctx.overview().unwrap(), KnowledgeOverview { sources: 1, topics: 1, claims: 1 });
+}
+
+#[test]
+fn a_moved_notes_record_survives_while_the_index_has_not_caught_up_with_the_move() {
+    let env = Env::new();
+    let inbox = env.write("Inbox/Weekly.md", "The first weekly update is about the harbour and its quay.\n");
+    env.index(&inbox);
+    let first = env.digest(&inbox, &[("Harbour", "place")], &[("About the harbour.", "first weekly update is about the harbour", &["Harbour"])]);
+    env.redate(&first.id, "2026-01-01T00:00:00Z");
+    // Filed, and the index has not seen it: its only row still says the
+    // Inbox, and it has none for where the note is now.
+    let filed = env.abs("Projects/Town/Weekly.md");
+    move_file(&inbox, &filed);
+
+    env.write("Inbox/Weekly.md", "The second weekly update is about the railway station, and it is longer.\n");
+    let second = env.digest(&inbox, &[("Railway", "place")], &[("About the railway.", "second weekly update is about the railway", &["Railway"])]);
+    assert_ne!(first.id, second.id);
+
+    assert!(record_path(env.lib.path(), &first.id).exists(), "the filed note's record was deleted");
+    let ctx = env.ctx();
+    assert_eq!(ctx.overview().unwrap(), KnowledgeOverview { sources: 2, topics: 2, claims: 2 });
+    let harbour = ctx.topic("Harbour", None).unwrap().unwrap();
+    assert_eq!(harbour.sources[0].path.as_deref(), Some(filed.as_str()));
+    assert!(!harbour.sources[0].stale && !harbour.sources[0].missing);
+    assert_eq!(env.sync(), (KnowledgeOverview { sources: 2, topics: 2, claims: 2 }, false));
+}
+
+#[test]
+fn a_pdf_filed_into_a_project_is_found_again_and_its_lock_is_the_one_of_where_it_is_now() {
+    let env = env_that_always_looks();
+    let ctx = env.ctx();
+    let secret = env.write("Inbox/Paper.pdf", "%PDF-1.7 the paper about the harbour budget");
+    let open = env.write("Inbox/Leaflet.pdf", "%PDF-1.7 the leaflet about the harbour opening");
+    let saved = digest_pdf(&ctx, &secret, "The harbour budget is nine million, says Project Nightjar.", "Project Nightjar", "The harbour budget is nine million.", "harbour budget is nine million");
+    digest_pdf(&ctx, &open, "The harbour opens to traffic in March.", "Opening", "The harbour opens in March.", "harbour opens to traffic in March");
+    let texts = |audience: Option<&Audience>| -> Vec<String> {
+        let mut texts: Vec<String> =
+            ctx.search("harbour", 10, false, audience).unwrap().into_iter().map(|hit| hit.text).collect();
+        texts.sort();
+        texts
+    };
+    let both = vec!["The harbour budget is nine million.".to_string(), "The harbour opens in March.".to_string()];
+    let chat = audience_of(None);
+    let cloud = audience_of(Some("cloud"));
+    let local = audience_of(Some("local"));
+    // In the Inbox, which nothing locks, both are anybody's.
+    assert_eq!(texts(Some(&chat)), both);
+
+    // Both are filed: one into a project locked to the local connection,
+    // one into a project that is open. No index lists a PDF.
+    let secret_now = env.abs("Projects/secret/Paper.pdf");
+    let open_now = env.abs("Projects/town/Leaflet.pdf");
+    move_file(&secret, &secret_now);
+    move_file(&open, &open_now);
+    env.write("Projects/secret/.notesage/project.json", LOCKED_TO_LOCAL);
+
+    // Where the document is now decides: the Inbox it left is open to
+    // anybody, and says nothing about it.
+    for audience in [&chat, &cloud] {
+        assert_eq!(texts(Some(audience)), vec!["The harbour opens in March."], "{audience:?}");
+        assert!(ctx.topic("Project Nightjar", Some(audience)).unwrap().unwrap().claims.is_empty(), "{audience:?}");
+        assert_eq!(ctx.topic_withheld("Project Nightjar", audience).unwrap(), 1);
+        assert_eq!(ctx.topic_names(10, Some(audience)).unwrap(), vec!["Opening"], "{audience:?}");
+        // The one in the open project is found again, and given.
+        assert_eq!(ctx.topic("Opening", Some(audience)).unwrap().unwrap().claims.len(), 1);
+        assert_eq!(ctx.topic_withheld("Opening", audience).unwrap(), 0);
+    }
+    // The connection the project is locked to gets both.
+    assert_eq!(texts(Some(&local)), both);
+    assert_eq!(ctx.topic("Project Nightjar", Some(&local)).unwrap().unwrap().claims.len(), 1);
+    assert_eq!(ctx.topic_names(10, Some(&local)).unwrap().len(), 2);
+
+    // On screen both are where they are now, and neither is "no longer in
+    // the library".
+    let page = ctx.topic("Project Nightjar", None).unwrap().unwrap();
+    assert_eq!(page.sources[0].path.as_deref(), Some(secret_now.as_str()));
+    assert!(!page.sources[0].missing && !page.sources[0].stale);
+    let health = ctx.health().unwrap();
+    assert_eq!((health.counts.missing, health.counts.stale), (0, 0), "{:?}", health.missing);
+    // A folder counts (and forgets) the documents that are in it now.
+    assert_eq!(ctx.folder_sources(&env.abs("Inbox")).unwrap(), 0);
+    assert_eq!(ctx.folder_sources(&env.abs("Projects/secret")).unwrap(), 1);
+    assert_eq!(ctx.forget_folder(&env.abs("Projects/secret")).unwrap(), (1, None));
+    assert!(!record_path(env.lib.path(), &saved.id).exists());
+    assert_eq!(texts(None), vec!["The harbour opens in March."]);
+}
+
+#[test]
+fn a_moved_pdf_is_hashed_once_and_found_again_after_a_new_launch() {
+    let env = env_that_always_looks();
+    let ctx = env.ctx();
+    let inbox = env.write("Inbox/Paper.pdf", "%PDF-1.7 the paper about the harbour budget");
+    let saved = digest_pdf(&ctx, &inbox, "The harbour budget is nine million.", "Harbour", "The budget is nine million.", "harbour budget is nine million");
+    let filed = env.abs("Projects/town/Paper.pdf");
+    move_file(&inbox, &filed);
+    assert_eq!(ctx.topic("Harbour", None).unwrap().unwrap().sources[0].path.as_deref(), Some(filed.as_str()));
+
+    // The file is swapped for other bytes of the same length with its
+    // modification time put back: only a remembered hash still says it is
+    // the paper. A new launch (new state, same database) finds it without
+    // reading it again, by the one row for its path.
+    let stat = RealFs.stat(Path::new(&filed)).unwrap();
+    std::fs::write(&filed, "%PDF-1.7 XXX paper about the harbour budget").unwrap();
+    let file = std::fs::File::options().write(true).open(&filed).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(stat.mtime_ns as u64)).unwrap();
+    drop(file);
+    assert_eq!(RealFs.stat(Path::new(&filed)).unwrap(), stat);
+
+    let mut relaunched = KnowledgeState::at(env._home.path().join("knowledge.db"));
+    relaunched.catch_up_again_after = Duration::ZERO;
+    let ctx = Ctx { state: &relaunched, roots: vec![env.root()], index: IndexLookup { dbs: Vec::new() } };
+    let source = ctx.topic("Harbour", None).unwrap().unwrap().sources[0].clone();
+    assert_eq!((source.id.as_str(), source.path.as_deref()), (saved.id.as_str(), Some(filed.as_str())));
+    assert!(!source.missing && !source.stale);
+}
+
+#[test]
+fn the_hash_cache_asks_for_one_row_on_a_miss_and_lets_one_entry_go_when_it_is_full() {
+    let env = Env::new();
+    let ctx = env.ctx();
+    let pdf = env.write("Inbox/paper.pdf", "%PDF-1.7 the first content");
+    let id = hash_bytes(&std::fs::read(&pdf).unwrap());
+    assert_eq!(ctx.identity(&pdf, None).unwrap().id, id);
+    let stat = RealFs.stat(Path::new(&pdf)).unwrap();
+
+    // The cache fills up with other files (as a launch that loaded 4096
+    // rows leaves it), and one more is remembered: everything else stays.
+    {
+        let mut hashes = env.state.hashes.lock();
+        hashes.clear();
+        for n in 0..HASH_CACHE_CAP {
+            hashes.insert(format!("/elsewhere/{n}.pdf"), CachedHash { mtime_ns: 1, size: 1, id: id.clone(), title: None });
+        }
+    }
+    ctx.remember("/elsewhere/new.pdf", 2, 2, &id, None);
+    {
+        let hashes = env.state.hashes.lock();
+        assert_eq!(hashes.len(), HASH_CACHE_CAP);
+        assert!(hashes.contains_key("/elsewhere/new.pdf"));
+    }
+
+    // The paper is not in memory any more. Swapped for other bytes with the
+    // same stat, only the row in the database can still say `id`: it is
+    // asked for, and the file is not read.
+    assert!(!env.state.hashes.lock().contains_key(&pdf));
+    std::fs::write(&pdf, "%PDF-1.7 other content xxx").unwrap();
+    let file = std::fs::File::options().write(true).open(&pdf).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(stat.mtime_ns as u64)).unwrap();
+    drop(file);
+    assert_eq!(RealFs.stat(Path::new(&pdf)).unwrap(), stat);
+    let found = ctx.identity(&pdf, None).unwrap();
+    assert_eq!(found.id, id);
+    assert!(found.content.is_none(), "the file was read although its hash is remembered");
+}
+
+/// Two notes about the harbour, one of which has since been deleted (or
+/// moved to where nothing has found it). Returns the environment.
+fn env_with_a_document_that_cannot_be_found() -> Env {
+    let env = Env::new();
+    let kept = env.write("Notes/kept.md", "The harbour opens to traffic in March, the council said.\n");
+    let gone = env.write("Notes/gone.md", "The harbour budget is nine million, says Project Nightjar.\n");
+    env.digest(&kept, &[("Harbour", "place")], &[("The harbour opens in March.", "the harbour opens to traffic in March", &["Harbour"])]);
+    env.digest(&gone, &[("Harbour", "place"), ("Project Nightjar", "concept")], &[
+        ("The harbour budget is nine million.", "the harbour budget is nine million", &["Harbour", "Project Nightjar"]),
+    ]);
+    std::fs::remove_file(&gone).unwrap();
+    env
+}
+
+/// What a search for "harbour" gives `audience`, sorted.
+fn harbour_for(ctx: &Ctx<'_>, audience: Option<&Audience>) -> Vec<String> {
+    let mut texts: Vec<String> =
+        ctx.search("harbour", 10, false, audience).unwrap().into_iter().map(|hit| hit.text).collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn what_was_read_in_a_document_that_cannot_be_found_is_withheld_only_where_something_is_locked() {
+    let env = env_with_a_document_that_cannot_be_found();
+    let ctx = env.ctx();
+    let both = vec!["The harbour budget is nine million.".to_string(), "The harbour opens in March.".to_string()];
+    let kept = vec!["The harbour opens in March.".to_string()];
+    let (chat, cloud, local) = (audience_of(None), audience_of(Some("cloud")), audience_of(Some("local")));
+
+    // Nothing in the library is locked: wherever the document went, it is
+    // not in a locked project. Read and then thrown away is how an Inbox is
+    // used, and what was learned is still anybody's.
+    for audience in [&chat, &cloud, &local] {
+        assert_eq!(harbour_for(&ctx, Some(audience)), both, "{audience:?}");
+        let any: Vec<String> =
+            ctx.search("what is the harbour budget", 10, true, Some(audience)).unwrap().into_iter().map(|hit| hit.text).collect();
+        assert_eq!(any.len(), 2, "{audience:?}");
+        assert_eq!(ctx.topic("Harbour", Some(audience)).unwrap().unwrap().claims.len(), 2, "{audience:?}");
+        assert_eq!(ctx.topic_withheld("Harbour", audience).unwrap(), 0, "{audience:?}");
+        assert_eq!(ctx.topic_names(10, Some(audience)).unwrap().len(), 2, "{audience:?}");
+    }
+
+    // A project somewhere in the library is locked to the local connection.
+    // The document may have been moved into it for all anybody knows: the
+    // open folder it left says nothing.
+    env.write("Projects/far/away/.notesage/project.json", LOCKED_TO_LOCAL);
+    for audience in [&chat, &cloud] {
+        assert_eq!(harbour_for(&ctx, Some(audience)), kept, "{audience:?}");
+        let any: Vec<String> =
+            ctx.search("what is the harbour budget", 10, true, Some(audience)).unwrap().into_iter().map(|hit| hit.text).collect();
+        assert_eq!(any, kept, "{audience:?}");
+        assert_eq!(ctx.topic("Harbour", Some(audience)).unwrap().unwrap().claims.len(), 1, "{audience:?}");
+        assert_eq!(ctx.topic_withheld("Harbour", audience).unwrap(), 1, "{audience:?}");
+        assert_eq!(ctx.topic_names(10, Some(audience)).unwrap(), vec!["Harbour"], "{audience:?}");
+    }
+    // No lock is against the connection the project is locked to.
+    assert_eq!(harbour_for(&ctx, Some(&local)), both);
+    assert_eq!(ctx.topic_withheld("Harbour", &local).unwrap(), 0);
+    assert_eq!(ctx.topic_names(10, Some(&local)).unwrap().len(), 2);
+
+    // On screen it is all there either way, marked as missing.
+    let page = ctx.topic("Harbour", None).unwrap().unwrap();
+    assert_eq!(page.claims.len(), 2);
+    assert_eq!(page.sources.iter().filter(|source| source.missing).count(), 1);
+    assert_eq!(harbour_for(&ctx, None), both);
+
+    // The folder the document was in is gone as well: nothing is left to
+    // ask, lock or no lock.
+    std::fs::remove_dir_all(env.abs("Projects")).unwrap();
+    assert_eq!(harbour_for(&ctx, Some(&chat)), both);
+    std::fs::remove_dir_all(env.abs("Notes")).unwrap();
+    assert!(harbour_for(&ctx, Some(&chat)).is_empty());
+}
+
+#[test]
+fn where_a_lock_cannot_be_ruled_out_a_document_that_cannot_be_found_is_withheld() {
+    let both = vec!["The harbour budget is nine million.".to_string(), "The harbour opens in March.".to_string()];
+    let kept = vec!["The harbour opens in March.".to_string()];
+    let (chat, local) = (audience_of(None), audience_of(Some("local")));
+
+    // Project settings that are not downloaded may hold a lock, and nobody
+    // can say to whom.
+    let env = env_with_a_document_that_cannot_be_found();
+    let ctx = env.ctx();
+    assert_eq!(harbour_for(&ctx, Some(&chat)), both);
+    let stub = env.write("Projects/far/away/.notesage/.project.json.icloud", "");
+    for audience in [&chat, &local] {
+        assert_eq!(harbour_for(&ctx, Some(audience)), kept, "{audience:?}");
+        assert_eq!(ctx.topic_withheld("Harbour", audience).unwrap(), 1, "{audience:?}");
+    }
+    std::fs::remove_file(stub).unwrap();
+    assert_eq!(harbour_for(&ctx, Some(&chat)), both);
+
+    // Settings in a folder the look does not enter lock nothing a document
+    // could be found in.
+    env.write("Projects/app/node_modules/pkg/.notesage/project.json", LOCKED_TO_LOCAL);
+    env.write("Projects/app/.cache/.notesage/project.json", LOCKED_TO_LOCAL);
+    assert_eq!(harbour_for(&ctx, Some(&chat)), both);
+
+    // A folder in the library that is a link into a locked project outside
+    // it: the link is not entered, and where it leads is asked.
+    #[cfg(unix)]
+    {
+        let vault = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(vault.path().join("secret/deep/.notesage")).unwrap();
+        std::fs::create_dir_all(vault.path().join("secret/.notesage")).unwrap();
+        std::fs::write(vault.path().join("secret/.notesage/project.json"), LOCKED_TO_LOCAL).unwrap();
+        std::fs::create_dir_all(vault.path().join("open/shelf")).unwrap();
+        // A link to a folder nothing locks is no lock…
+        std::os::unix::fs::symlink(vault.path().join("open/shelf"), env.abs("Notes/Shelf")).unwrap();
+        // …and neither is one that leads nowhere.
+        std::os::unix::fs::symlink(vault.path().join("nowhere"), env.abs("Notes/Broken")).unwrap();
+        assert_eq!(harbour_for(&ctx, Some(&chat)), both);
+        // A second library that is itself a link into the locked project.
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(vault.path().join("secret/deep"), other.path().join("Library")).unwrap();
+        let two = Ctx {
+            state: &env.state,
+            roots: vec![env.root(), other.path().join("Library")],
+            index: IndexLookup { dbs: vec![env.index_db.clone()] },
+        };
+        assert_eq!(harbour_for(&two, Some(&chat)), kept);
+        assert_eq!(harbour_for(&two, Some(&local)), both);
+        assert_eq!(harbour_for(&ctx, Some(&chat)), both);
+
+        std::os::unix::fs::symlink(vault.path().join("secret/deep"), env.abs("Notes/Linked")).unwrap();
+        assert_eq!(harbour_for(&ctx, Some(&chat)), kept);
+        assert_eq!(ctx.topic_withheld("Harbour", &chat).unwrap(), 1);
+        assert_eq!(harbour_for(&ctx, Some(&local)), both);
+    }
+}
+
+#[test]
+fn a_pdf_whose_place_another_pdf_took_is_withheld_where_something_is_locked_until_it_is_found() {
+    let env = env_that_always_looks();
+    let ctx = env.ctx();
+    let inbox = env.write("Inbox/scan.pdf", "%PDF-1.7 the first scan, about the harbour budget");
+    digest_pdf(&ctx, &inbox, "The harbour budget is nine million.", "Harbour", "The budget is nine million.", "harbour budget is nine million");
+    // Moved to where a look through the library does not go, and another
+    // PDF now has its name: the file at the recorded place is not it.
+    let away = tempfile::tempdir().unwrap();
+    let moved = away.path().join("scan.pdf").to_string_lossy().to_string();
+    move_file(&inbox, &moved);
+    env.write("Inbox/scan.pdf", "%PDF-1.7 a second scan, about something else");
+    let (chat, cloud, local) = (audience_of(None), audience_of(Some("cloud")), audience_of(Some("local")));
+    let found = vec!["The budget is nine million.".to_string()];
+
+    // On screen: changed since it was read, as far as anybody can tell.
+    let source = ctx.topic("Harbour", None).unwrap().unwrap().sources[0].clone();
+    assert!(source.stale && !source.missing);
+    // Nothing is locked, so wherever the first scan went it is not locked:
+    // it is judged where it was, like a note that changed.
+    for audience in [&chat, &cloud, &local] {
+        assert_eq!(harbour_for(&ctx, Some(audience)), found, "{audience:?}");
+        assert_eq!(ctx.topic_withheld("Harbour", audience).unwrap(), 0, "{audience:?}");
+    }
+
+    // With a locked project in the library, the open Inbox does not speak
+    // for a scan that may have been filed there.
+    env.write("Projects/secret/.notesage/project.json", LOCKED_TO_LOCAL);
+    for audience in [&chat, &cloud] {
+        assert!(harbour_for(&ctx, Some(audience)).is_empty(), "{audience:?}");
+        assert_eq!(ctx.topic_withheld("Harbour", audience).unwrap(), 1, "{audience:?}");
+    }
+    assert_eq!(harbour_for(&ctx, Some(&local)), found);
+    assert_eq!(ctx.topic_withheld("Harbour", &local).unwrap(), 0);
+
+    // A note that was edited where it lies is still the same document,
+    // lock elsewhere or not.
+    let note = env.write("Notes/plan.md", "The quay is rebuilt during the winter months.\n");
+    env.digest(&note, &[("Quay", "place")], &[("The quay is rebuilt in winter.", "quay is rebuilt during the winter", &["Quay"])]);
+    env.write("Notes/plan.md", "The quay is rebuilt during the winter months, and the spring too.\n");
+    assert_eq!(ctx.search("quay", 10, false, Some(&chat)).unwrap().len(), 1);
+}
+
+// ---- A library reached through a link ----
+
+#[cfg(unix)]
+#[test]
+fn what_was_read_through_a_link_into_a_locked_project_is_locked() {
+    let env = Env::new();
+    // The folders really lie below a locked project…
+    env.write("Vault/secret/.notesage/project.json", LOCKED_TO_LOCAL);
+    env.write("Vault/secret/deep/Library/Notes/plan.md", "The harbour budget is nine million, the plan says.\n");
+    env.write("Vault/secret/deep/Inbox/memo.md", "The quay is rebuilt during the winter months, the memo says.\n");
+    // …and the library is a link to one of them, the Inbox of another
+    // library a link to the other. Neither link names the project's own
+    // folder, so nothing on the way down the names has settings to read.
+    std::os::unix::fs::symlink(env.abs("Vault/secret/deep/Library"), env.abs("Linked")).unwrap();
+    std::fs::create_dir_all(env.abs("Plain")).unwrap();
+    std::os::unix::fs::symlink(env.abs("Vault/secret/deep/Inbox"), env.abs("Plain/Inbox")).unwrap();
+
+    let digest = |root: &str, path: &str, topic: &str, claim: &str, quote: &str| {
+        let ctx = Ctx { state: &env.state, roots: vec![env.root().join(root)], index: IndexLookup { dbs: vec![env.index_db.clone()] } };
+        let id = ctx.source_text(path, None, None).unwrap().id;
+        ctx.save_digest(path, &id, digest_input("A summary.", &[(topic, "concept")], &[(claim, quote, &[topic])]), None).unwrap();
+        // Still found where the record says, through the link.
+        let source = ctx.topic(topic, None).unwrap().unwrap().sources[0].clone();
+        assert_eq!(source.path.as_deref(), Some(path));
+        for audience in [audience_of(None), audience_of(Some("cloud"))] {
+            assert_eq!(ctx.topic_withheld(topic, &audience).unwrap(), 1, "{root}: {audience:?}");
+            assert!(ctx.search(topic, 10, false, Some(&audience)).unwrap().is_empty(), "{root}: {audience:?}");
+            assert!(ctx.topic_names(10, Some(&audience)).unwrap().is_empty(), "{root}: {audience:?}");
+        }
+        // The connection the project is locked to is given it.
+        assert_eq!(ctx.topic_withheld(topic, &audience_of(Some("local"))).unwrap(), 0, "{root}");
+        assert_eq!(ctx.search(topic, 10, false, Some(&audience_of(Some("local")))).unwrap().len(), 1, "{root}");
+    };
+    digest("Linked", &env.abs("Linked/Notes/plan.md"), "Harbour", "The harbour budget is nine million.", "the harbour budget is nine million");
+    digest("Plain", &env.abs("Plain/Inbox/memo.md"), "Quay", "The quay is rebuilt in winter.", "quay is rebuilt during the winter");
+}
+
+// ---- Records deleted behind the app's back ----
+
+#[test]
+fn a_record_deleted_behind_the_apps_back_is_not_given_to_a_model() {
+    let mut env = Env::new();
+    let a = env.write("Notes/a.md", "The harbour budget is nine million, says Project Nightjar.\n");
+    let b = env.write("Notes/b.md", "The harbour opens to traffic in March, the council said.\n");
+    let c = env.write("Notes/c.md", "The harbour quay is rebuilt during the winter months.\n");
+    let saved_a = env.digest(&a, &[("Harbour", "place"), ("Project Nightjar", "concept")], &[
+        ("The harbour budget is nine million.", "the harbour budget is nine million", &["Harbour", "Project Nightjar"]),
+    ]);
+    env.digest(&b, &[("Harbour", "place")], &[("The harbour opens in March.", "the harbour opens to traffic in March", &["Harbour"])]);
+    let saved_c = env.digest(&c, &[("Harbour", "place")], &[("The harbour quay is rebuilt in winter.", "harbour quay is rebuilt during the winter", &["Harbour"])]);
+    let chat = audience_of(None);
+    let texts = |env: &Env, audience: Option<&Audience>| -> Vec<String> {
+        let mut texts: Vec<String> =
+            env.ctx().search("harbour", 10, false, audience).unwrap().into_iter().map(|hit| hit.text).collect();
+        texts.sort();
+        texts
+    };
+    assert_eq!(texts(&env, Some(&chat)).len(), 3);
+
+    // Document A is forgotten on another Mac: iCloud takes its record away
+    // here. Nothing tells the app, and the Knowledge screen is not opened.
+    std::fs::remove_file(record_path(env.lib.path(), &saved_a.id)).unwrap();
+    // Document C's record is evicted, on an older macOS: a placeholder is
+    // in its place. That is not a deleted record.
+    std::fs::rename(record_path(env.lib.path(), &saved_c.id), stub_path(env.lib.path(), &saved_c.id)).unwrap();
+
+    // The very next question a model asks is answered without A.
+    let without_a = vec!["The harbour opens in March.".to_string(), "The harbour quay is rebuilt in winter.".to_string()];
+    assert_eq!(texts(&env, Some(&chat)), without_a);
+    assert_eq!(texts(&env, Some(&audience_of(Some("cloud")))), without_a);
+    let ctx = env.ctx();
+    assert_eq!(ctx.topic("Harbour", Some(&chat)).unwrap().unwrap().claims.len(), 2);
+    assert_eq!(ctx.topic_withheld("Harbour", &chat).unwrap(), 1);
+    assert_eq!(ctx.topic_names(10, Some(&chat)).unwrap(), vec!["Harbour"]);
+    // The database has not been reconciled yet (that is at most a minute
+    // away): the screen still counts three.
+    assert_eq!(ctx.overview().unwrap().sources, 3);
+    assert_eq!(texts(&env, None).len(), 3);
+
+    // When that time has passed, whichever command comes next reconciles:
+    // no visit to the Knowledge screen is needed.
+    env.state.reconcile_after = Duration::ZERO;
+    assert_eq!(texts(&env, None), without_a);
+    let ctx = env.ctx();
+    assert_eq!(ctx.overview().unwrap(), KnowledgeOverview { sources: 2, topics: 1, claims: 2 });
+    assert!(ctx.topic("Project Nightjar", None).unwrap().is_none());
+    assert_eq!(texts(&env, Some(&chat)), without_a);
+}
+
+#[test]
+fn the_database_is_reconciled_again_only_when_the_last_time_is_long_enough_ago() {
+    let mut env = Env::new();
+    let first = db::tests::record_with(&records::tests::id_of(1), "Inbox/a.md", "2026-01-01T00:00:00Z", &[("T", "concept")], &[("claim", &["T"])]);
+    write_record(env.lib.path(), &first).unwrap();
+    assert_eq!(env.ctx().overview().unwrap().sources, 1);
+    let second = db::tests::record_with(&records::tests::id_of(2), "Inbox/b.md", "2026-01-02T00:00:00Z", &[], &[]);
+    write_record(env.lib.path(), &second).unwrap();
+    // Within the minute: not looked at again.
+    assert_eq!(env.ctx().overview().unwrap().sources, 1);
+    assert_eq!(RECONCILE_AFTER, Duration::from_secs(60));
+    // After it: the next command sees what arrived, and what went.
+    env.state.reconcile_after = Duration::ZERO;
+    assert_eq!(env.ctx().overview().unwrap().sources, 2);
+    std::fs::remove_file(record_path(env.lib.path(), &first.id)).unwrap();
+    assert_eq!(env.ctx().overview().unwrap(), KnowledgeOverview { sources: 1, topics: 0, claims: 0 });
+}
+
+// ---- A search for a model, when the best matches are withheld ----
+
+/// A locked project with `documents` notes of forty claims each, every one
+/// of them a better match for "harbour" than the one claim of the open note
+/// beside it. Returns the open claim's text.
+fn env_with_a_locked_project_full_of_better_matches(documents: usize) -> (Env, String) {
+    let env = Env::new();
+    for doc in 0..documents {
+        let lines: Vec<String> =
+            (0..40).map(|n| format!("Harbour harbour ledger {doc} line {n} is settled in full.")).collect();
+        let path = env.write(&format!("Projects/secret/ledger-{doc}.md"), &format!("{}\n", lines.join("\n\n")));
+        let texts: Vec<String> = (0..40).map(|n| format!("Harbour harbour {doc} {n}.")).collect();
+        let claims: Vec<(&str, &str, &[&str])> =
+            texts.iter().zip(&lines).map(|(text, line)| (text.as_str(), line.as_str(), &["Ledger"][..])).collect();
+        assert_eq!(env.digest(&path, &[("Ledger", "concept")], &claims).kept, 40);
+    }
+    let open = "A long statement about the town, its council, the weather that week and many other things, which mentions the harbour once.";
+    let note = env.write("Notes/town.md", "The town council met in the week of the storm and spoke of the harbour at the end.\n");
+    env.digest(&note, &[("Town", "place")], &[(open, "spoke of the harbour at the end", &["Town"])]);
+    env.write("Projects/secret/.notesage/project.json", LOCKED_TO_LOCAL);
+    (env, open.to_string())
+}
+
+#[test]
+fn a_search_for_a_model_is_not_emptied_by_better_matches_it_may_not_have() {
+    // More withheld claims than one page of the search goes through.
+    let (env, open) = env_with_a_locked_project_full_of_better_matches(6);
+    let ctx = env.ctx();
+    let texts = |query: &str, limit: u32, any: bool, audience: Option<&Audience>| -> Vec<String> {
+        ctx.search(query, limit, any, audience).unwrap().into_iter().map(|hit| hit.text).collect()
+    };
+    // On screen the best eight are all from the locked project.
+    let on_screen = texts("harbour", 8, false, None);
+    assert_eq!(on_screen.len(), 8);
+    assert!(!on_screen.contains(&open));
+
+    // A chat, and another connection, get the claim they may have.
+    for audience in [audience_of(None), audience_of(Some("cloud"))] {
+        assert_eq!(texts("harbour", 8, false, Some(&audience)), vec![open.clone()], "{audience:?}");
+        assert_eq!(texts("what about the harbour", 8, true, Some(&audience)), vec![open.clone()], "{audience:?}");
+        assert_eq!(texts("harbour", 1, false, Some(&audience)), vec![open.clone()], "{audience:?}");
+    }
+    // The connection the project is locked to gets the best eight, cut to
+    // the limit after the filter and not before.
+    let local = texts("harbour", 8, false, Some(&audience_of(Some("local"))));
+    assert_eq!(local, on_screen);
+    assert_eq!(texts("harbour", 250, false, Some(&audience_of(Some("local")))).len(), 241);
+    assert!(texts("harbour", 0, false, Some(&audience_of(None))).is_empty());
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn a_search_by_meaning_for_a_model_is_not_emptied_by_better_matches_it_may_not_have() {
+    use super::meaning::tests::Fixture;
+    // More than five hundred claims that say what is asked, all locked.
+    let (env, open) = env_with_a_locked_project_full_of_better_matches(13);
+    let ctx = env.ctx();
+    let meaning = Fixture::installed();
+    assert_eq!(meaning.prepare(&ctx.claim_texts().unwrap()).prepared, 13 * 40 + 1);
+    let asked = |audience: Option<&Audience>| -> Vec<String> {
+        ctx.search_meaning(&meaning.state, "harbour council mentions once", 5, audience).unwrap().into_iter().map(|hit| hit.text).collect()
+    };
+    let on_screen = asked(None);
+    assert_eq!(on_screen.len(), 5);
+    assert!(!on_screen.contains(&open));
+    assert_eq!(asked(Some(&audience_of(Some("local")))), on_screen);
+    assert_eq!(asked(Some(&audience_of(None))), vec![open.clone()]);
+    assert_eq!(asked(Some(&audience_of(Some("cloud")))), vec![open]);
 }

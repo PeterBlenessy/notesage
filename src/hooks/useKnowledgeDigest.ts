@@ -4,7 +4,15 @@ import { log } from "@/lib/logger";
 import { useFlag } from "@/stores/flag-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
-import { RETRY_AFTER_MS, useKnowledgeDigestStore, WIDE_SCOPE_POLL_MS } from "@/stores/knowledge-digest-store";
+import {
+  digestRouteKey,
+  localDay,
+  RETRY_AFTER_MS,
+  useKnowledgeDigestStore,
+  WIDE_SCOPE_POLL_MS,
+} from "@/stores/knowledge-digest-store";
+import { useConnectionsStore } from "@/stores/connections-store";
+import { useRoutingStore } from "@/stores/routing-store";
 import { useKnowledgeMeaningStore } from "@/stores/knowledge-meaning-store";
 import type { MeaningDownloadProgress, MeaningProgress } from "@/lib/knowledge/types";
 
@@ -34,6 +42,10 @@ import type { MeaningDownloadProgress, MeaningProgress } from "@/lib/knowledge/t
  *    and at launch let it catch up with claims that arrived while the model
  *    was not there. Nothing happens here without the model, which only the
  *    user downloads.
+ * 7. When what stood in the way of reading may be gone — a connection added
+ *    or Agent Tasks routed elsewhere, the daily limit raised, a new day —
+ *    look again, so "no connection" and "today's limit is reached" do not
+ *    stay on screen after their cause has been dealt with.
  */
 
 /** A share writes the file and its sidecar, and several shares arrive
@@ -48,6 +60,13 @@ const READY_ATTEMPTS = 40;
 
 /** Saves arrive one per document during a pass; repaint at most this often. */
 const REFRESH_DEBOUNCE_MS = 400;
+
+/** The daily limit is typed a digit at a time; wait for the number to stand. */
+export const LIMIT_SETTLE_MS = 1000;
+
+/** How often to ask whether the day has changed. Asked rather than timed to
+ *  midnight: a timer does not run while the Mac sleeps through it. */
+export const DAY_CHECK_MS = 60 * 1000;
 
 function warn(what: string) {
   return (error: unknown) => log.warn("knowledge", what, error);
@@ -189,4 +208,52 @@ export function useKnowledgeDigest(): void {
       for (const unlisten of [progress, download]) void unlisten.then((fn) => fn?.());
     };
   }, [enabled, ready]);
+
+  // 7. The statuses `run()` leaves on its way out — no connection, one that
+  //    cannot do this, today's limit — say what was true then. Nothing else
+  //    calls it again when the cause is dealt with on a quiet Inbox.
+  useEffect(() => {
+    if (!enabled || !dir || !ready) return;
+    const reconsider = (rerouted: boolean) => {
+      useKnowledgeDigestStore.getState().reconsider({ rerouted }).catch(warn("Could not look at the reading again"));
+    };
+
+    // The route is made of two stores: which connection a use case points
+    // at, and the connections themselves (one may have just been added).
+    let route = digestRouteKey();
+    const onRouting = () => {
+      const now = digestRouteKey();
+      if (now === route) return;
+      route = now;
+      reconsider(true);
+    };
+    const unsubscribeRouting = useRoutingStore.subscribe(onRouting);
+    const unsubscribeConnections = useConnectionsStore.subscribe(onRouting);
+
+    let limitTimer: number | null = null;
+    const unsubscribeLimit = useKnowledgeDigestStore.subscribe((state, previous) => {
+      if (state.dailyLimit <= previous.dailyLimit) return;
+      if (limitTimer !== null) window.clearTimeout(limitTimer);
+      limitTimer = window.setTimeout(() => {
+        limitTimer = null;
+        reconsider(false);
+      }, LIMIT_SETTLE_MS);
+    });
+
+    let day = localDay();
+    const dayTimer = window.setInterval(() => {
+      const today = localDay();
+      if (today === day) return;
+      day = today;
+      reconsider(false);
+    }, DAY_CHECK_MS);
+
+    return () => {
+      unsubscribeRouting();
+      unsubscribeConnections();
+      unsubscribeLimit();
+      if (limitTimer !== null) window.clearTimeout(limitTimer);
+      window.clearInterval(dayTimer);
+    };
+  }, [enabled, dir, ready]);
 }

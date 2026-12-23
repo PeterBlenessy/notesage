@@ -15,7 +15,7 @@ import {
   selectPendingForConversation,
   type ToolCallDecision,
 } from '@/stores/tool-permission-store';
-import { executeToolCall } from '@/lib/tool-executor';
+import { executeToolCall, isKnowledgeSkillCall } from '@/lib/tool-executor';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { resolveMcpTool, mcpPermissionKey } from '@/lib/mcp/chat-tools';
 import { formatToolLabel } from '@/lib/ai/acp-utils';
@@ -305,8 +305,12 @@ export function useCopilotChat({
       // An `mcp__…` name that resolves to no server has nothing to approve:
       // no card, and execution reports the error to the model.
       const mcpUnresolved = isMcpTool && !mcpTarget;
+      // The bundled Knowledge skill is never run for a chat: the executor
+      // refuses it and points the model at `search_knowledge`, which asks
+      // per connection. Nothing to approve, so no card.
+      const knowledgeSkillRefused = isKnowledgeSkillCall(name, args);
 
-      if (tier === 'none' && !mcpUnresolved) {
+      if (tier === 'none' && !mcpUnresolved && !knowledgeSkillRefused) {
         const decision = await new Promise<ToolCallDecision>((resolve) => {
           useToolPermissionStore.getState().setPending({
             id: toolCallId,
