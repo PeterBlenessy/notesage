@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import { useFileOperations } from "@/hooks/useFileOperations";
 import { isSelfRename, consumeSelfRename } from "@/lib/self-rename-filter";
 import { toastExternalRename } from "@/lib/notifications";
@@ -171,6 +172,12 @@ export function useFileRenameSync(): void {
       // --- Editor store: update open documents and recent files ---
       const editorStore = useEditorStore.getState();
       editorStore.renameOpenDocument(old_path, new_path);
+
+      // --- Knowledge: a folder left out of the reading keeps being left out ---
+      // It is listed by its path; renamed in Finder, the entry would match
+      // nothing and the folder would be read. (A file's rename matches no
+      // entry, so this is not asked of `is_directory`.)
+      useKnowledgeDigestStore.getState().renameExcludedPath(old_path, new_path);
 
       // --- Toast notification ---
       // Find any open tab matching the old path (or a descendant for folders).

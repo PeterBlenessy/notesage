@@ -25,9 +25,14 @@ export const MIN_SOURCE_CHARS = 400;
 /** An answer that cannot be read is asked for once more, then given up on. */
 export const MAX_UNREADABLE_ATTEMPTS = 2;
 
-/** A PDF that cannot be opened is tried once more (the reader may simply not
- *  have been ready), then set aside. */
+/** A PDF that cannot be opened — damaged, protected by a password, too slow
+ *  to read — is tried once more, then set aside. Only what is wrong with the
+ *  document counts: a reader that would not start is not held against it. */
 export const MAX_PDF_ATTEMPTS = 2;
+
+/** When the PDF reader itself (or reading the file) fails this many times in a
+ *  row, no further PDF is tried in the pass: what stops two stops the rest. */
+export const MAX_READER_FAILURES = 2;
 
 /**
  * Why a source will not be offered again. Stored on its record.
@@ -60,8 +65,10 @@ export type DigestOutcome =
   /** Recorded as not worth digesting; never offered again. */
   | { status: "skipped"; reason: SkipReason }
   /** Not now — the file is in iCloud only, or changed mid-way, or its project
-   *  was locked to another AI connection after it was listed. No record. */
-  | { status: "deferred"; reason: "not-downloaded" | "changed" | "locked" }
+   *  was locked to another AI connection after it was listed, or the user
+   *  took it out of what is read after it was listed (`left-out`), or the
+   *  PDF reader failed for a reason of its own (`reader`). No record. */
+  | { status: "deferred"; reason: "not-downloaded" | "changed" | "locked" | "left-out" | "reader" }
   /** The model call failed or answered nonsense. Counts against the provider. */
   | { status: "failed"; error: string };
 
@@ -116,16 +123,33 @@ export interface DigestDeps {
    * a scan takes minutes: it is handed to the reader so the reading stops,
    * and a scan given up on because of it is not counted as one that failed.
    * The reader rejects when it stops early; it never hands back the pages
-   * it had as if they were the document.
+   * it had as if they were the document. Asked once more just before the
+   * model is: nothing is sent after a stop.
    */
   stopped?: () => boolean;
+  /**
+   * False once the user has taken this document out of what is read — left
+   * its folder out, or switched off what it was listed for — after it was
+   * listed. Asked before the model is, and again before anything is written:
+   * such a document is not sent, and an answer that was already on its way
+   * is dropped rather than saved (the folder may have been forgotten in the
+   * meantime, and the record would bring it back). Absent means wanted.
+   */
+  wanted?: () => boolean;
   /** Unreadable answers so far, per source id. The caller owns the map so the
-   *  count survives from one pass to the next. PDFs that would not open are
-   *  counted in it too, under `pdf:<id>`, and scans whose text recognition
-   *  failed under `scan:<id>`. */
+   *  count survives from one pass to the next. PDFs that would not open for
+   *  a reason of their own are counted in it too, under `pdf:<id>`, and scans
+   *  that could not be read as pictures for one under `scan:<id>`. */
   unreadable: Map<string, number>;
-  /** Called just before the model is asked — the point a call is spent. */
+  /** Called just before the model is asked — the point a call is spent
+   *  (`onModelCallFailed` gives it back when no answer comes). */
   onModelCall?: () => void;
+  /**
+   * Called when the call just counted came back with no answer at all (the
+   * connection refused, timed out, was not there): it is given back. A call
+   * that was answered stays spent, also when the answer was of no use.
+   */
+  onModelCallFailed?: () => void;
 }
 
 /** How much text a PDF gave, its page marks (and the space around them) not
@@ -136,6 +160,23 @@ function pdfTextLength(text: string): number {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Whether a PDF that would not be read is itself the reason: it needs a
+ * password, is damaged, or took too long. Everything else — the file could
+ * not be read from disk, the PDF engine or its worker did not load, an error
+ * the reader does not name — is the reader's failure, and says nothing about
+ * the document.
+ *
+ * Told by the `reason` of a `PdfTextError` (`pdf-text.ts`). That module is
+ * not imported for it: it brings the PDF engine with it, and this file stays
+ * free of Tauri.
+ */
+function isDocumentFault(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if (!("name" in error) || error.name !== "PdfTextError" || !("reason" in error)) return false;
+  return error.reason === "encrypted" || error.reason === "damaged" || error.reason === "timeout";
 }
 
 /**
@@ -155,7 +196,12 @@ function deferral(error: unknown): DigestOutcome | null {
 
 export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps): Promise<DigestOutcome> {
   const { api } = deps;
+  const wanted = () => deps.wanted?.() ?? true;
+  const leftOut: DigestOutcome = { status: "deferred", reason: "left-out" };
   const skip = async (id: string, reason: SkipReason): Promise<DigestOutcome> => {
+    // No record for a document that was taken out of the reading meanwhile,
+    // not even one that says it was set aside.
+    if (!wanted()) return leftOut;
     try {
       await api.knowledgeMarkSkipped(candidate.path, id, reason);
     } catch (error) {
@@ -190,7 +236,9 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
     const key = `pdf:${source.id}`;
     try {
       pdfText = await deps.readPdfText(candidate.path);
-    } catch {
+    } catch (error) {
+      // The reader's failure, not the document's: nothing is held against it.
+      if (!isDocumentFault(error)) return { status: "deferred", reason: "reader" };
       const attempts = (deps.unreadable.get(key) ?? 0) + 1;
       deps.unreadable.set(key, attempts);
       if (attempts >= MAX_PDF_ATTEMPTS) return skip(source.id, "unreadable-document");
@@ -205,9 +253,10 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
       const stopped = () => deps.stopped?.() ?? false;
       try {
         pdfText = await deps.readScannedPdfText(candidate.path, stopped);
-      } catch {
+      } catch (error) {
         // Stopped half-way is not a scan that could not be read.
         if (stopped()) return { status: "deferred", reason: "changed" };
+        if (!isDocumentFault(error)) return { status: "deferred", reason: "reader" };
         const attempts = (deps.unreadable.get(scanKey) ?? 0) + 1;
         deps.unreadable.set(scanKey, attempts);
         if (attempts >= MAX_PDF_ATTEMPTS) return skip(source.id, "no-text");
@@ -240,6 +289,12 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
     // Expected only when the store is unavailable; the save below will say so.
   }
 
+  // Minutes may have passed since this document was listed (a scan is read
+  // page by page). Nothing is sent that has been taken out of the reading
+  // since, and nothing after a stop.
+  if (!wanted()) return leftOut;
+  if (deps.stopped?.()) return { status: "deferred", reason: "changed" };
+
   let raw: string;
   deps.onModelCall?.();
   try {
@@ -247,8 +302,12 @@ export async function digestOne(candidate: KnowledgeCandidate, deps: DigestDeps)
       buildDigestPrompt({ title: source.title, url: source.url, text: source.text, knownTopics }),
     );
   } catch (error) {
+    deps.onModelCallFailed?.();
     return { status: "failed", error: message(error) };
   }
+  // Taken out of the reading while the model was answering: the answer is
+  // dropped. Nothing is written for it, neither a digest nor a skip.
+  if (!wanted()) return leftOut;
 
   const parsed = parseDigestResponse(raw);
   if (!parsed) {
@@ -290,14 +349,25 @@ export const MAX_SOURCE_FAILURES = 2;
 
 export interface QueueDeps extends DigestDeps {
   /** Failed model calls so far, per source id. The caller owns the map so a
-   *  document that failed in one pass goes to the back of the next. */
+   *  document that failed in one pass goes to the back of the next. A PDF
+   *  the reader failed on is entered too (never blamed), for the same reason. */
   failures: Map<string, SourceFailure>;
-  /** The next batch of undigested sources, newest first. */
-  candidates: (limit: number) => Promise<KnowledgeCandidate[]>;
+  /** The next batch of undigested sources, newest first. `withoutPdfs` once
+   *  the PDF reader has failed repeatedly in this pass: none is listed then. */
+  candidates: (limit: number, options?: { withoutPdfs?: boolean }) => Promise<KnowledgeCandidate[]>;
   /** Model calls still allowed today. */
   callsLeft: () => number;
   /** False as soon as the user pauses, or the feature is switched off. */
   shouldContinue: () => boolean;
+  /**
+   * Whether a listed document is still one to read. The user can leave a
+   * folder out, or switch off transcripts, PDFs or the whole library, while a
+   * pass is running; a batch is listed once and read over minutes. Asked
+   * before each document (a no ends the batch, and the next is listed under
+   * the settings as they are now) and handed to `digestOne` as `wanted`.
+   * Absent means yes.
+   */
+  stillWanted?: (candidate: KnowledgeCandidate) => boolean;
   onStart?: (candidate: KnowledgeCandidate) => void;
   onOutcome?: (candidate: KnowledgeCandidate, outcome: DigestOutcome) => void;
 }
@@ -347,11 +417,15 @@ export async function runDigestQueue(deps: QueueDeps): Promise<QueueResult> {
   let consecutiveFailures = 0;
   /** The connection produced a usable answer during this pass. */
   let answered = false;
+  /** Times in a row the PDF reader failed for a reason of its own. */
+  let readerFailures = 0;
+  /** The reader is taken to be broken: no more PDFs in this pass. */
+  let pdfsOff = false;
 
   for (;;) {
-    const offered = (await deps.candidates(BATCH + setAside.size + failures.size)).filter(
-      (c) => !setAside.has(c.id),
-    );
+    const offered = (
+      await deps.candidates(BATCH + setAside.size + failures.size, pdfsOff ? { withoutPdfs: true } : undefined)
+    ).filter((c) => !setAside.has(c.id) && !(pdfsOff && c.kind === "pdf"));
     // Documents that failed before go last. Two that always fail would
     // otherwise sit at the head of a newest-first queue and end every pass
     // before anything behind them was read.
@@ -360,12 +434,30 @@ export async function runDigestQueue(deps: QueueDeps): Promise<QueueResult> {
       fresh.length > 0 ? fresh : offered.filter((c) => (failures.get(c.id)?.blamed ?? 0) < MAX_SOURCE_FAILURES);
     if (batch.length === 0) return result;
 
+    /** Nothing of this batch has been read yet. */
+    let justListed = true;
     for (const candidate of batch) {
       if (!deps.shouldContinue()) return { ...result, end: "stopped" };
+      if (deps.stillWanted?.(candidate) === false) {
+        // What is read was narrowed after this batch was listed. The rest of
+        // it is abandoned and listed again as things are now; nothing was
+        // spent on it and nothing is held against it. A document that a
+        // listing made this moment still offers, and that is not wanted, is
+        // set aside so the pass cannot go round on it.
+        if (justListed) setAside.add(candidate.id);
+        break;
+      }
+      justListed = false;
+      // The reader gave out while this batch was being read.
+      if (pdfsOff && candidate.kind === "pdf") continue;
       if (deps.callsLeft() <= 0) return { ...result, end: "limit" };
 
       deps.onStart?.(candidate);
-      const outcome = await digestOne(candidate, { ...deps, stopped: () => !deps.shouldContinue() });
+      const outcome = await digestOne(candidate, {
+        ...deps,
+        stopped: () => !deps.shouldContinue(),
+        wanted: () => deps.stillWanted?.(candidate) ?? true,
+      });
       deps.onOutcome?.(candidate, outcome);
 
       if (outcome.status === "saved") result.saved += 1;
@@ -378,6 +470,16 @@ export async function runDigestQueue(deps: QueueDeps): Promise<QueueResult> {
         // account. From here on those failures count against the document.
         answered = true;
         for (const failure of failures.values()) failure.suspect = true;
+      }
+
+      if (outcome.status === "deferred" && outcome.reason === "reader") {
+        // To the back of the next pass, so the PDFs behind it get their turn
+        // if it is this file that cannot be read. Never blamed for it.
+        if (!failures.has(candidate.id)) failures.set(candidate.id, { suspect: false, blamed: 0 });
+        readerFailures += 1;
+        if (readerFailures >= MAX_READER_FAILURES) pdfsOff = true;
+      } else if (candidate.kind === "pdf" && (outcome.status === "saved" || outcome.status === "skipped")) {
+        readerFailures = 0;
       }
 
       if (outcome.status === "failed") {

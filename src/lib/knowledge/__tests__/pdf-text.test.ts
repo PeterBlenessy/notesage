@@ -290,6 +290,45 @@ describe("readPdfText", () => {
     expect(task.destroy).toHaveBeenCalledTimes(1);
   });
 
+  it("hands over the file's bytes once it has them, and reads from bytes it is given instead of the disk", async () => {
+    serve(fakeDoc([[""]]));
+    let kept: number[] | undefined;
+    await readPdfText("/lib/Inbox/scan.pdf", {
+      onBytes: (bytes) => {
+        kept = bytes;
+      },
+    });
+    expect(kept).toEqual([37, 80, 68, 70]);
+    expect(readBinaryFileMock).toHaveBeenCalledTimes(1);
+
+    // The second opening of the same file — a scan's pages as pictures.
+    serve(fakeDoc([["Page."]]));
+    const again = vi.fn();
+    expect(await readPdfPages("/lib/Inbox/scan.pdf", { bytes: kept, onBytes: again }, async () => "Recognised.")).toBe(
+      "Recognised.",
+    );
+    expect(readBinaryFileMock).toHaveBeenCalledTimes(1);
+    expect(again).not.toHaveBeenCalled();
+    // pdf.js is given a copy each time: it takes the buffer it is handed.
+    const [first, second] = getDocumentMock.mock.calls.map(([source]) => source.data);
+    expect(Array.from(second)).toEqual([37, 80, 68, 70]);
+    expect(second).not.toBe(first);
+  });
+
+  it("does not hand over the bytes of a file that arrived after the timeout", async () => {
+    const slowRead = deferred<number[]>();
+    readBinaryFileMock.mockReturnValue(slowRead.promise);
+    const onBytes = vi.fn();
+
+    const error = await failure(readPdfText("/lib/slow-disk.pdf", { timeoutMs: 40, onBytes }));
+    expect(error.reason).toBe("timeout");
+
+    slowRead.resolve([37, 80, 68, 70]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Nobody will ask again: a large file's bytes are not kept for nothing.
+    expect(onBytes).not.toHaveBeenCalled();
+  });
+
   it("does not open the document at all when the file arrives after the timeout", async () => {
     const slowRead = deferred<number[]>();
     readBinaryFileMock.mockReturnValue(slowRead.promise);

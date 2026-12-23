@@ -4,6 +4,7 @@ import { useEditorStore, type ScrollToTag } from "@/stores/editor-store";
 import { useInboxStore } from "@/stores/inbox-store";
 import { useRecordingsStore } from "@/stores/recordings-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { isHeldPath } from "@/lib/library-follow";
@@ -567,6 +568,10 @@ export function useFileOperations() {
         // a move reaches the same state by the other route, so it gets the
         // same treatment rather than only the tab.
         useWorkspaceStore.getState().renamePinnedPath(oldPath, newPath);
+        // So is a folder left out of Knowledge's reading. It is matched by
+        // its path, so left at the old one it matches nothing and the folder
+        // — renamed, or inside what was renamed or moved — is read again.
+        useKnowledgeDigestStore.getState().renameExcludedPath(oldPath, newPath);
         await refreshFileTree(oldPath);
         await refreshFileTree(newPath);
         refreshGitForPath(oldPath);

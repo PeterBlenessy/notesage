@@ -16,6 +16,7 @@ import { t, type MessageKey } from "@/lib/i18n";
 import { log } from "@/lib/logger";
 import { SKIP_REASONS, type SkipReason } from "@/lib/knowledge/digest-runner";
 import type { DuplicatePair, HealthReport, HealthSource, SkippedSource } from "@/lib/knowledge/types";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import { pairKey, useKnowledgeReviewStore } from "@/stores/knowledge-review-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
 
@@ -133,38 +134,85 @@ function forget(id: string, title: string): void {
 }
 
 /**
- * `readAgain`: the document is there, so forgetting what it said is how it
- * gets read once more — nothing is lost for long. `forget`: the document is
- * gone, so what it said goes for good, and that is asked about first
- * (`onForget`).
+ * Forget what a document said, then start a reading pass the way "Read now"
+ * does, so a document that is still among what Knowledge reads is read again
+ * without waiting for the next pass.
+ *
+ * Whether it IS still among them is not known here. This list also holds
+ * documents the current reading scope will never offer again: in a folder
+ * that was left out and kept, read while the whole library was switched on,
+ * in a project now locked to another connection. For those the record is
+ * simply gone, on every device, so a row with claims asks first (`onAsk` in
+ * `SourceRows`).
+ */
+function readAgain(id: string, title: string): void {
+  useKnowledgeStore
+    .getState()
+    .forgetSource(id)
+    .then(
+      () => {
+        // Not waited for: the pass says how it goes in the status line.
+        useKnowledgeDigestStore
+          .getState()
+          .run({ manual: true })
+          .catch((error: unknown) => log.warn("knowledge", "Could not start reading again", error));
+      },
+      (error: unknown) => {
+        log.warn("knowledge", "Could not forget a document", error);
+        toast.error(t("knowledge.review.forgetFailed", { title }));
+      },
+    );
+}
+
+/** What the question on the screen is about. */
+type Asked =
+  | { kind: "forget"; sources: { id: string; title: string }[] }
+  | { kind: "readAgain"; source: { id: string; title: string }; claims: number };
+
+/**
+ * `forget`: the document is gone, so what it said goes for good, and that is
+ * asked about first. `readAgain`: the document is there, and forgetting what
+ * it said is how it gets read once more, but only a document that is still
+ * among what Knowledge reads comes back (see `readAgain` above). So a row
+ * with claims asks first as well; one with none has only a summary to lose
+ * and is read again at one click.
  */
 function SourceRows({
   rows,
   action,
-  onForget,
+  onAsk,
 }: {
   rows: HealthSource[];
   action: "forget" | "readAgain";
-  onForget?: (source: HealthSource["source"]) => void;
+  onAsk: (asked: Asked) => void;
 }) {
+  const act = ({ source, claims }: HealthSource) => {
+    const named = { id: source.id, title: source.title };
+    if (action === "forget") onAsk({ kind: "forget", sources: [named] });
+    else if (claims > 0) onAsk({ kind: "readAgain", source: named, claims });
+    else readAgain(source.id, source.title);
+  };
   return (
     <>
-      {rows.map(({ source, claims }) => (
-        <Row key={source.id}>
-          <TitleButton title={source.title} path={source.path} />
-          {claims > 0 && (
-            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-              {t("knowledge.claimCount", { count: claims })}
-            </span>
-          )}
-          <RowAction
-            label={t(`knowledge.review.${action}` as MessageKey)}
-            ariaLabel={t(`knowledge.review.${action}Aria` as MessageKey, { title: source.title })}
-            onClick={() => (action === "forget" && onForget ? onForget(source) : forget(source.id, source.title))}
-            testId={`knowledge-review-${action}`}
-          />
-        </Row>
-      ))}
+      {rows.map((row) => {
+        const { source, claims } = row;
+        return (
+          <Row key={source.id}>
+            <TitleButton title={source.title} path={source.path} />
+            {claims > 0 && (
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                {t("knowledge.claimCount", { count: claims })}
+              </span>
+            )}
+            <RowAction
+              label={t(`knowledge.review.${action}` as MessageKey)}
+              ariaLabel={t(`knowledge.review.${action}Aria` as MessageKey, { title: source.title })}
+              onClick={() => act(row)}
+              testId={`knowledge-review-${action}`}
+            />
+          </Row>
+        );
+      })}
     </>
   );
 }
@@ -289,9 +337,9 @@ export function ReviewView() {
   const health = useKnowledgeStore((s) => s.health);
   const loading = useKnowledgeStore((s) => s.healthLoading);
   const dismissed = useKnowledgeReviewStore((s) => s.dismissed);
-  // What is about to be forgotten for good, while the question is up. Kept
-  // apart from `asking` so the words do not change while the dialog fades.
-  const [toForget, setToForget] = useState<{ id: string; title: string }[]>([]);
+  // What is about to be forgotten, while the question is up. Kept apart from
+  // `asking` so the words do not change while the dialog fades.
+  const [asked, setAsked] = useState<Asked>({ kind: "forget", sources: [] });
   const [asking, setAsking] = useState(false);
 
   if (!health) {
@@ -329,11 +377,16 @@ export function ReviewView() {
     health.merges.length === 0 &&
     counts.notDownloaded + counts.newer + counts.unreadable + counts.rejected === 0;
 
-  const ask = (sources: { id: string; title: string }[]) => {
-    setToForget(sources);
+  const ask = (next: Asked) => {
+    setAsked(next);
     setAsking(true);
   };
-  const forgetAsked = () => {
+  const confirmAsked = () => {
+    if (asked.kind === "readAgain") {
+      readAgain(asked.source.id, asked.source.title);
+      return;
+    }
+    const toForget = asked.sources;
     if (toForget.length === 1) {
       forget(toForget[0].id, toForget[0].title);
       return;
@@ -395,7 +448,7 @@ export function ReviewView() {
         shown={health.stale.length}
         testId="knowledge-review-stale"
       >
-        <SourceRows rows={health.stale} action="readAgain" />
+        <SourceRows rows={health.stale} action="readAgain" onAsk={ask} />
       </Section>
 
       <Section
@@ -408,14 +461,16 @@ export function ReviewView() {
             <RowAction
               label={forgetManyLabel}
               ariaLabel={forgetManyLabel}
-              onClick={() => ask(health.missing.map(({ source }) => ({ id: source.id, title: source.title })))}
+              onClick={() =>
+                ask({ kind: "forget", sources: health.missing.map(({ source }) => ({ id: source.id, title: source.title })) })
+              }
               testId="knowledge-review-forget-all"
             />
           ) : undefined
         }
         testId="knowledge-review-missing"
       >
-        <SourceRows rows={health.missing} action="forget" onForget={(source) => ask([{ id: source.id, title: source.title }])} />
+        <SourceRows rows={health.missing} action="forget" onAsk={ask} />
       </Section>
 
       <Section
@@ -425,7 +480,7 @@ export function ReviewView() {
         shown={health.withoutClaims.length}
         testId="knowledge-review-without-claims"
       >
-        <SourceRows rows={health.withoutClaims} action="readAgain" />
+        <SourceRows rows={health.withoutClaims} action="readAgain" onAsk={ask} />
       </Section>
 
       <Skipped rows={health.skipped} count={counts.skipped} />
@@ -472,18 +527,30 @@ export function ReviewView() {
         <AlertDialogContent data-testid="knowledge-review-forget-dialog">
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {toForget.length === 1
-                ? t("knowledge.review.forgetOneTitle", { title: toForget[0].title })
-                : t("knowledge.review.forgetAllTitle", { count: toForget.length })}
+              {asked.kind === "readAgain"
+                ? t("knowledge.review.readAgainTitle", { title: asked.source.title })
+                : asked.sources.length === 1
+                  ? t("knowledge.review.forgetOneTitle", { title: asked.sources[0].title })
+                  : t("knowledge.review.forgetAllTitle", { count: asked.sources.length })}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {toForget.length === 1 ? t("knowledge.review.forgetOneBody") : t("knowledge.review.forgetAllBody")}
+              {asked.kind === "readAgain"
+                ? t("knowledge.review.readAgainBody", { count: asked.claims })
+                : asked.sources.length === 1
+                  ? t("knowledge.review.forgetOneBody")
+                  : t("knowledge.review.forgetAllBody")}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
+            {/* Cancel comes first and is where the dialog puts the focus:
+                Return must not be what forgets. */}
             <AlertDialogCancel>{t("knowledge.cancel")}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={forgetAsked} data-testid="knowledge-review-forget-all-confirm">
-              {t("knowledge.review.forget")}
+            <AlertDialogAction
+              variant="destructive"
+              onClick={confirmAsked}
+              data-testid={asked.kind === "readAgain" ? "knowledge-review-read-again-confirm" : "knowledge-review-forget-all-confirm"}
+            >
+              {asked.kind === "readAgain" ? t("knowledge.review.readAgainConfirm") : t("knowledge.review.forget")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

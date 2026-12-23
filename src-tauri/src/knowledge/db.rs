@@ -83,6 +83,10 @@ pub(crate) fn open_or_create(db_path: &Path) -> Result<Connection, String> {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| format!("Failed to set knowledge schema version: {}", e))?;
     }
+    // Not part of the versioned schema: a database made before files were
+    // looked up by their hash gets it too, without being rebuilt.
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_file_hashes_id ON file_hashes(id)")
+        .map_err(|e| format!("Failed to index the remembered file hashes: {}", e))?;
 
     // Derived and rebuildable per device, like the index databases.
     crate::index::icloud::exclude_from_icloud(db_path);
@@ -792,6 +796,16 @@ pub(crate) fn ensure_known(conn: &Connection, id: &str, root: &str, state: &str)
     Ok(())
 }
 
+/// The keys of the topics the source `id` is filed under.
+pub(crate) fn source_topic_keys(conn: &Connection, id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = sql(
+        conn.prepare("SELECT t.key FROM source_topics st JOIN topics t ON t.id = st.topic_id WHERE st.source_id = ?1"),
+        "prepare",
+    )?;
+    let rows = sql(stmt.query_map([id], |row| row.get::<_, String>(0)), "query source topics")?;
+    sql(rows.collect(), "read source topics")
+}
+
 /// True when `id` has a digest (not merely a skip marker).
 pub(crate) fn has_digest(conn: &Connection, id: &str) -> Result<bool, String> {
     sql(
@@ -1491,6 +1505,18 @@ const MAX_ANY_WORDS: usize = 24;
 ///
 /// An empty query, or one FTS5 cannot make sense of, finds nothing.
 pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool) -> Result<Vec<ClaimRow>, String> {
+    search_from(conn, query, limit, 0, match_any)
+}
+
+/// [`search`], leaving out the `offset` best matches: the next page of the
+/// same list, for a caller that could not use all of the page before.
+pub(crate) fn search_from(
+    conn: &Connection,
+    query: &str,
+    limit: u32,
+    offset: u32,
+    match_any: bool,
+) -> Result<Vec<ClaimRow>, String> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -1513,11 +1539,11 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool
              -- A match in the claim itself outweighs one in the quote, and
              -- both outweigh the title, which every claim of a source shares.
              ORDER BY bm25(claims_fts, 4.0, 2.0, 1.0), c.id
-             LIMIT ?2"
+             LIMIT ?2 OFFSET ?3"
         )),
         "prepare",
     )?;
-    let rows = stmt.query_map(params![fts_query, limit], |row| {
+    let rows = stmt.query_map(params![fts_query, limit, offset], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             ClaimRow {
@@ -1553,6 +1579,13 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32, match_any: bool
 /// database.
 pub(crate) fn claim_texts(conn: &Connection) -> Result<Vec<(i64, String)>, String> {
     let mut stmt = sql(conn.prepare_cached("SELECT id, text FROM claims ORDER BY id"), "prepare")?;
+    let rows = sql(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))), "query")?;
+    sql(rows.collect(), "rows")
+}
+
+/// Which source each claim is from, by the claim's row id.
+pub(crate) fn claim_sources(conn: &Connection) -> Result<HashMap<i64, String>, String> {
+    let mut stmt = sql(conn.prepare_cached("SELECT id, source_id FROM claims"), "prepare")?;
     let rows = sql(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))), "query")?;
     sql(rows.collect(), "rows")
 }
@@ -1630,6 +1663,38 @@ pub(crate) fn file_hashes(conn: &Connection, limit: usize) -> Result<Vec<FileHas
         "query file hashes",
     )?;
     sql(rows.collect(), "read file hashes")
+}
+
+/// The hash remembered for the file at `path`, if any.
+pub(crate) fn file_hash_at(conn: &Connection, path: &str) -> Result<Option<FileHash>, String> {
+    sql(
+        conn.query_row("SELECT path, mtime, size, id, title FROM file_hashes WHERE path = ?1", [path], |row| {
+            Ok(FileHash {
+                path: row.get(0)?,
+                mtime_ns: row.get(1)?,
+                size: row.get(2)?,
+                id: row.get(3)?,
+                title: row.get(4)?,
+            })
+        })
+        .optional(),
+        "read file hash",
+    )
+}
+
+/// The paths a file with one of the hashes `ids` was last seen at, by hash,
+/// each list in path order. What is there now is for the caller to check.
+pub(crate) fn paths_with_hashes(conn: &Connection, ids: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut stmt = sql(conn.prepare_cached("SELECT path FROM file_hashes WHERE id = ?1 ORDER BY path"), "prepare")?;
+    let mut found: HashMap<String, Vec<String>> = HashMap::new();
+    for id in ids {
+        let rows = sql(stmt.query_map([id], |row| row.get::<_, String>(0)), "query file hashes")?;
+        let paths: Vec<String> = sql(rows.collect(), "read file hashes")?;
+        if !paths.is_empty() {
+            found.insert(id.clone(), paths);
+        }
+    }
+    Ok(found)
 }
 
 /// Remember a file's hash. A title that is known is not replaced by none.

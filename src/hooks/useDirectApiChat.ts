@@ -10,7 +10,7 @@ import { getAIProvider } from '@/lib/ai';
 import type { ChatMessage, Citation, ToolDefinition, ToolCallSegment, ImageAttachment } from '@/lib/ai/types';
 import type { Connection } from '@/lib/ai/connections';
 import type { ResolvedCredentials } from '@/lib/ai/credentials';
-import { executeToolCall, isSkillScriptTool, resolveSkillScriptTarget } from '@/lib/tool-executor';
+import { executeToolCall, isKnowledgeSkillCall, isSkillScriptTool, resolveSkillScriptTarget } from '@/lib/tool-executor';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { resolveMcpTool, mcpPermissionKey } from '@/lib/mcp/chat-tools';
 import { tauriApi } from '@/lib/tauri';
@@ -509,11 +509,16 @@ export function useDirectApiChat({
             // An `mcp__…` name that resolves to no server has nothing to
             // approve: no card, and execution reports the error to the model.
             const mcpUnresolved = isMcpTool && !mcpTarget;
+            // The bundled Knowledge skill is never run for a chat: the
+            // executor refuses it and points the model at `search_knowledge`,
+            // which asks per connection. Nothing to approve, so no card; and
+            // no skill-script approval, old or new, can let it through.
+            const knowledgeSkillRefused = isKnowledgeSkillCall(call.name, call.arguments);
             const tier = requireAll ? 'none' : rawTier;
             // Tracks how this specific call was authorized — recorded on the activity.
             let approvalMode: import('@/lib/ai/types').ActivityApprovalMode = 'auto';
 
-            if (tier === 'none' && !mcpUnresolved) {
+            if (tier === 'none' && !mcpUnresolved && !knowledgeSkillRefused) {
               // Show permission card and wait for user decision
               log.info('ai', `Requesting permission for tool: ${call.name}`);
               runAwaitingPermission(conversationId, call.id);

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertDialog,
@@ -44,6 +44,13 @@ interface Pending {
  * learned from it is a separate question, asked once, at the moment the
  * folder is added: forgetting is not undone by reading the folder again
  * without a model call per document.
+ *
+ * A folder is listed by its path. The app carries the entry along when it
+ * renames or moves the folder itself, and when it hears of a rename; a folder
+ * renamed or moved behind its back leaves an entry that matches nothing, and
+ * the folder is read under its new name. The list cannot know where it went,
+ * so it says that the folder was not found and keeps the entry — dropping it
+ * would be one more silent change.
  */
 export function ExcludedFolders() {
   const folders = useKnowledgeDigestStore((s) => s.excludedFolders);
@@ -52,6 +59,27 @@ export function ExcludedFolders() {
   // Kept while the dialog fades out, so its words do not change under it.
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
+  /** Listed folders that are not on the disk (any more). */
+  const [missing, setMissing] = useState<readonly string[]>([]);
+
+  // Looked at when the list changes and whenever the window comes back to the
+  // front: a folder goes missing in Finder, not here.
+  useEffect(() => {
+    let cancelled = false;
+    const check = () => {
+      Promise.all(folders.map(async (folder) => ((await tauriApi.pathExists(folder)) ? null : folder)))
+        .then((gone) => {
+          if (!cancelled) setMissing(gone.filter((folder): folder is string => folder !== null));
+        })
+        .catch((error: unknown) => log.warn("knowledge", "Could not check the folders that are left out", error));
+    };
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", check);
+    };
+  }, [folders]);
 
   const add = async () => {
     if (!inbox || busy) return;
@@ -123,10 +151,14 @@ export function ExcludedFolders() {
         <ul className="flex flex-col" aria-label={t("knowledge.exclude.title")}>
           {folders.map((folder) => {
             const label = folderLabel(folder, inbox);
+            const notFound = missing.includes(folder);
             return (
               <li key={folder} className="flex items-center gap-3 py-0.5" data-testid="knowledge-excluded-folder">
-                <span className="min-w-0 flex-1 truncate text-foreground" title={folder}>
-                  {label}
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-foreground" title={folder}>
+                    {label}
+                  </span>
+                  {notFound && <span data-testid="knowledge-excluded-missing">{t("knowledge.exclude.missing")}</span>}
                 </span>
                 <Button
                   variant="ghost"

@@ -116,17 +116,36 @@ function asKind(value: unknown): TopicKind {
 }
 
 /**
- * Read a model's answer into a digest, or `null` when it is not usable JSON.
+ * Read a model's answer into a digest, or `null` when it is not one.
  *
  * Shape errors inside an otherwise valid object are repaired by dropping the
  * offending entry, not by failing the whole document: one malformed claim
  * should not cost the other nineteen. Limits and quote verification are the
  * backend's job — this only makes the value well-typed.
+ *
+ * What counts as a digest:
+ *
+ * - `summary`, `topics` and `claims` all present with the right types (a
+ *   string and two lists). With all three empty this is the reply the prompt
+ *   asks for when a document has no content, and the only thing that is read
+ *   as that. Lists that had entries of which none could be used, under an
+ *   empty summary, are not that reply: the model tried and failed.
+ * - Otherwise — a key missing or of the wrong type — whatever topics and
+ *   claims could still be read, as long as there is at least one. Claims
+ *   without a topics list are kept (a claim names its own topics), and so are
+ *   a summary and topics without claims.
+ *
+ * Everything else is `null`: `{}`, an error or a refusal in an object, the
+ * digest wrapped in another object, other spellings of the keys, a summary
+ * with nothing beside it. Reading those as "no content" would record the
+ * document as empty for good, on the strength of an answer that said nothing
+ * about it.
  */
 export function parseDigestResponse(raw: string): ParsedDigest | null {
   const parsed = extractJsonObject(raw);
   if (parsed === undefined) return null;
   const object = parsed as Record<string, unknown>;
+  const complete = typeof object.summary === "string" && Array.isArray(object.topics) && Array.isArray(object.claims);
 
   const topics: TopicInput[] = [];
   const seen = new Set<string>();
@@ -136,35 +155,45 @@ export function parseDigestResponse(raw: string): ParsedDigest | null {
     seen.add(key);
     topics.push({ name, kind });
   };
-  if (Array.isArray(object.topics)) {
-    for (const entry of object.topics) {
-      // A bare string is a topic too — models flatten the list often enough.
-      if (typeof entry === "string") addTopic(asText(entry), "other");
-      else if (entry !== null && typeof entry === "object") {
-        const topic = entry as Record<string, unknown>;
-        addTopic(asText(topic.name), asKind(topic.kind));
-      }
+  const givenTopics: unknown[] = Array.isArray(object.topics) ? object.topics : [];
+  for (const entry of givenTopics) {
+    // A bare string is a topic too — models flatten the list often enough.
+    if (typeof entry === "string") addTopic(asText(entry), "other");
+    else if (entry !== null && typeof entry === "object") {
+      const topic = entry as Record<string, unknown>;
+      addTopic(asText(topic.name), asKind(topic.kind));
     }
   }
 
   const claims: ClaimInput[] = [];
-  if (Array.isArray(object.claims)) {
-    for (const entry of object.claims) {
-      if (entry === null || typeof entry !== "object") continue;
-      const claim = entry as Record<string, unknown>;
-      const text = asText(claim.text);
-      // The quote keeps its own whitespace: it has to be found in the source.
-      const quote = typeof claim.quote === "string" ? claim.quote.trim() : "";
-      if (!text || !quote) continue;
-      const claimTopics = Array.isArray(claim.topics) ? claim.topics.map(asText).filter((name) => name !== "") : [];
-      claims.push({ text, quote, topics: [...new Set(claimTopics)] });
-    }
+  const givenClaims: unknown[] = Array.isArray(object.claims) ? object.claims : [];
+  for (const entry of givenClaims) {
+    if (entry === null || typeof entry !== "object") continue;
+    const claim = entry as Record<string, unknown>;
+    const text = asText(claim.text);
+    // The quote keeps its own whitespace: it has to be found in the source.
+    const quote = typeof claim.quote === "string" ? claim.quote.trim() : "";
+    if (!text || !quote) continue;
+    const claimTopics = Array.isArray(claim.topics) ? claim.topics.map(asText).filter((name) => name !== "") : [];
+    claims.push({ text, quote, topics: [...new Set(claimTopics)] });
   }
 
-  return { summary: asText(object.summary), topics, claims };
+  const summary = asText(object.summary);
+  const nothingKept = summary === "" && topics.length === 0 && claims.length === 0;
+  if (complete) {
+    // Empty because it was sent empty, or because nothing in it could be used?
+    if (nothingKept && givenTopics.length + givenClaims.length > 0) return null;
+    return { summary, topics, claims };
+  }
+  if (topics.length === 0 && claims.length === 0) return null;
+  return { summary, topics, claims };
 }
 
-/** A digest with nothing in it — the model found no content to keep. */
+/**
+ * A digest with nothing in it — the model found no content to keep.
+ * `parseDigestResponse` only returns one for the reply the prompt asks for in
+ * that case: all three keys, all three empty.
+ */
 export function isEmptyDigest(digest: ParsedDigest): boolean {
   return digest.summary === "" && digest.topics.length === 0 && digest.claims.length === 0;
 }

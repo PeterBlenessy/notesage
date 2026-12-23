@@ -2,6 +2,7 @@ import type { FileEntry } from "@/lib/tauri";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useProjectMetadataStore } from "@/stores/project-metadata-store";
 import { useEditorStore } from "@/stores/editor-store";
+import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 
 /**
  * Everything that has to change when ONE project's folder moves.
@@ -82,4 +83,10 @@ export async function applyProjectMoved(
   // separator, and covers the same state (open documents, persisted tabs, the
   // persisted active path, recents, scroll positions).
   useEditorStore.getState().renameOpenDocument(oldPath, newPath);
+
+  // A folder left out of Knowledge's reading is listed by its absolute path.
+  // One inside the project (or the project itself) has to follow it, or the
+  // entry matches nothing and the folder is read, and sent to an AI
+  // connection, without anyone having asked for that.
+  useKnowledgeDigestStore.getState().renameExcludedPath(oldPath, newPath);
 }

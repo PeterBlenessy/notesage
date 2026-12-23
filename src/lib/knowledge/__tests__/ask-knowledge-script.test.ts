@@ -10,7 +10,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -42,6 +42,10 @@ interface Source {
   digestedAt: string;
   topics?: string[];
   claims: Claim[];
+  /** What is in the library at the place of the source's record file: the
+   *  record (the default), the placeholder of an evicted one, or nothing
+   *  (the document was forgotten on another Mac). */
+  record?: "evicted" | "gone";
 }
 
 interface Fixture {
@@ -80,6 +84,14 @@ function build(home: string, fixture: Fixture): string {
   const dataPath = path.join(home, "data.json");
   writeFileSync(schemaPath, realSchema());
   writeFileSync(dataPath, JSON.stringify(fixture));
+  // A source in the database has its record in the library, as in the app.
+  for (const source of fixture.sources) {
+    if (source.record === "gone") continue;
+    const dir = path.join(source.root, ".notesage", "knowledge", "sources");
+    mkdirSync(dir, { recursive: true });
+    const name = source.record === "evicted" ? `.${source.id}.json.icloud` : `${source.id}.json`;
+    writeFileSync(path.join(dir, name), "{}");
+  }
   const built = spawnSync(process.execPath, [BUILDER, dbPath, schemaPath, dataPath], { encoding: "utf8" });
   if (built.status !== 0) throw new Error(`fixture database not built: ${built.stderr || built.stdout}`);
   return dbPath;
@@ -370,6 +382,157 @@ describe("ask-knowledge/scripts/search.mjs", () => {
     expect(claims(result.stdout)).toEqual(["The open gadget is red."]);
     // The file line is where the document is now, not where it was read.
     expect(result.stdout).toContain(`   File: ${kept.path}`);
+  });
+
+  it("finds a moved PDF by the app's note of it, and leaves out one whose place another PDF took", () => {
+    const { home, lib } = newHome();
+    // Read in the Inbox, filed into an open project: the app has noted where.
+    const filed = put(lib, "Open/paper.pdf", "%PDF-1.7 the paper that was filed");
+    // Read in the Inbox and moved who knows where (a locked project, for
+    // all this script can tell); another scan has its name now.
+    const lostId = sha("%PDF-1.7 the first scan");
+    const taken = put(lib, "Inbox/scan.pdf", "%PDF-1.7 a second scan with the same name");
+    // A note that was edited where it lies is still the same document.
+    const editedId = sha("the note as it was read");
+    const edited = put(lib, "Inbox/note.md", "the note, edited afterwards");
+    const source = (id: string, file: string, word: string): Source => ({
+      id,
+      root: lib,
+      path: file,
+      title: `${word} document`,
+      digestedAt: "2026-04-01T00:00:00Z",
+      claims: [{ text: `The ${word} sprocket is grey.`, quote: `${word} sprocket`, topics: [`${word} sprockets`] }],
+    });
+    build(home, {
+      sources: [
+        source(filed.id, path.join(lib, "Inbox", "paper.pdf"), "filed"),
+        source(lostId, taken.path, "lost"),
+        source(editedId, edited.path, "edited"),
+      ],
+      fileHashes: [{ path: filed.path, id: filed.id }],
+    });
+
+    const result = run(home, ["sprocket", "--limit", "20"]);
+
+    expect(result.status).toBe(0);
+    expect(claims(result.stdout).sort()).toEqual(["The edited sprocket is grey.", "The filed sprocket is grey."]);
+    expect(result.stdout).toContain(`   File: ${filed.path}`);
+    expect(result.stdout).not.toContain("lost");
+    expect(claims(run(home, ["--topic", "lost sprockets"]).stdout)).toEqual([]);
+  });
+
+  it("takes a link for where it leads: a folder linked into a locked project is locked", () => {
+    const { home, lib } = newHome();
+    // The folders really lie below a locked project, outside the library...
+    const vault = path.join(home, "Vault");
+    put(vault, "secret/.notesage/project.json", JSON.stringify({ aiLock: { connectionId: "conn-local" } }));
+    const hidden = put(vault, "secret/deep/Inbox/memo.md", "a memo that lies in a locked project");
+    // ...and the library's Inbox is a link to one of them. The link names no
+    // folder that has settings, so nothing on the way down the names is locked.
+    symlinkSync(path.join(vault, "secret", "deep", "Inbox"), path.join(lib, "Inbox"));
+    // A link to a folder that nothing locks is still just a folder.
+    const shelf = put(path.join(home, "Shelf"), "open/note.md", "a note on an open shelf");
+    symlinkSync(path.join(home, "Shelf", "open"), path.join(lib, "Shelf"));
+    const source = (id: string, file: string, word: string): Source => ({
+      id,
+      root: lib,
+      path: file,
+      title: `${word} note`,
+      digestedAt: "2026-04-01T00:00:00Z",
+      claims: [{ text: `The ${word} lever is brass.`, quote: `${word} lever`, topics: [`${word} levers`] }],
+    });
+    build(home, {
+      sources: [
+        source(hidden.id, path.join(lib, "Inbox", "memo.md"), "linked"),
+        source(shelf.id, path.join(lib, "Shelf", "note.md"), "shelved"),
+      ],
+    });
+
+    const result = run(home, ["lever", "--limit", "20"]);
+
+    expect(result.status).toBe(0);
+    expect(claims(result.stdout)).toEqual(["The shelved lever is brass."]);
+    expect(result.stdout).not.toContain("linked");
+    expect(claims(run(home, ["--topic", "linked levers"]).stdout)).toEqual([]);
+    expect(run(home, ["levers"]).stdout).not.toContain("linked levers");
+  });
+
+  it("leaves out what the user had forgotten on another Mac, before the app has noticed", () => {
+    const { home, lib } = newHome();
+    const kept = put(lib, "Inbox/kept.md", "a note whose record is in the library");
+    const forgotten = put(lib, "Inbox/forgotten.md", "a note that was forgotten on another Mac");
+    const evicted = put(lib, "Inbox/evicted.md", "a note whose record is not downloaded");
+    const source = (file: { path: string; id: string }, word: string, record?: Source["record"]): Source => ({
+      id: file.id,
+      root: lib,
+      path: file.path,
+      title: `${word} note`,
+      digestedAt: "2026-04-01T00:00:00Z",
+      record,
+      claims: [{ text: `The ${word} valve is open.`, quote: `${word} valve`, topics: [`${word} valves`] }],
+    });
+    // The database still has all three: it is reconciled by the app, later.
+    build(home, {
+      sources: [source(kept, "kept"), source(forgotten, "forgotten", "gone"), source(evicted, "evicted", "evicted")],
+    });
+
+    const result = run(home, ["valve", "--limit", "20"]);
+
+    expect(result.status).toBe(0);
+    // A record that is only not downloaded is not a forgotten one.
+    expect(claims(result.stdout).sort()).toEqual(["The evicted valve is open.", "The kept valve is open."]);
+    expect(result.stdout).not.toContain("forgotten");
+    const byTopic = run(home, ["--topic", "forgotten valves"]);
+    expect(claims(byTopic.stdout)).toEqual([]);
+    expect(byTopic.stdout).toContain('There is no topic named "forgotten valves"');
+    expect(run(home, ["valves"]).stdout).not.toContain("forgotten valves");
+  });
+
+  it("is not emptied by better matches it may not show", () => {
+    const { home, lib } = newHome();
+    put(lib, "Locked/.notesage/project.json", JSON.stringify({ aiLock: { connectionId: "conn-local" } }));
+    const ledger = put(lib, "Locked/ledger.md", "the ledger of the locked project");
+    const open = put(lib, "Inbox/town.md", "a note about the town");
+    // More claims than one page of the search, every one a better match
+    // than the one claim that may be shown.
+    const locked: Claim[] = Array.from({ length: 230 }, (_, n) => ({
+      text: `Flange flange ${n}.`,
+      quote: `flange flange entry ${n}`,
+      start: n,
+    }));
+    const sources: Source[] = [
+      { id: ledger.id, root: lib, path: ledger.path, title: "Flange ledger", digestedAt: "2026-04-01T00:00:00Z", claims: locked },
+      {
+        id: open.id,
+        root: lib,
+        path: open.path,
+        title: "Town",
+        digestedAt: "2026-04-01T00:00:00Z",
+        claims: [
+          {
+            text: "A long statement about the town, its council and the weather that week, which mentions a flange once.",
+            quote: "mentions a flange once",
+          },
+        ],
+      },
+    ];
+    const shown = ["A long statement about the town, its council and the weather that week, which mentions a flange once."];
+    build(home, { sources });
+    expect(claims(run(home, ["flange"]).stdout)).toEqual(shown);
+    expect(claims(run(home, ["what about the flange"]).stdout)).toEqual(shown);
+
+    // The same without the full-text index.
+    const plain = newHome();
+    const relocate = (source: Source): Source => ({
+      ...source,
+      root: plain.lib,
+      path: source.path.replace(lib, plain.lib),
+    });
+    put(plain.lib, "Locked/.notesage/project.json", JSON.stringify({ aiLock: { connectionId: "conn-local" } }));
+    put(plain.lib, "Locked/ledger.md", "the ledger of the locked project");
+    put(plain.lib, "Inbox/town.md", "a note about the town");
+    build(plain.home, { sources: sources.map(relocate), dropFts: true });
+    expect(claims(run(plain.home, ["flange"]).stdout)).toEqual(shown);
   });
 
   it("honours a lock above the library: a library kept inside a locked project", () => {

@@ -3,7 +3,10 @@ import "@/test/tauri-mock";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { emitMockEvent, getListenerCount, setMockInvokeHandler } from "@/test/tauri-mock";
-import { DIGEST_SETTLE_MS, useKnowledgeDigest } from "@/hooks/useKnowledgeDigest";
+import { DAY_CHECK_MS, DIGEST_SETTLE_MS, LIMIT_SETTLE_MS, useKnowledgeDigest } from "@/hooks/useKnowledgeDigest";
+import type { Connection } from "@/lib/ai/connections";
+import { useConnectionsStore } from "@/stores/connections-store";
+import { useRoutingStore } from "@/stores/routing-store";
 import { useFlagStore } from "@/stores/flag-store";
 import { useInboxStore, type InboxItem } from "@/stores/inbox-store";
 import { useKnowledgeStore } from "@/stores/knowledge-store";
@@ -23,9 +26,22 @@ function item(name: string): InboxItem {
   return { path: `/lib/Inbox/${name}`, name, kind: "html", modified: 1 } as unknown as InboxItem;
 }
 
+const connection = {
+  id: "c1", provider: "openai", authMethod: "api_key", label: "OpenAI",
+  credentials: { type: "api_key" }, config: { model: "gpt-x" },
+} as unknown as Connection;
+
+function route(to: Connection | null, model?: string) {
+  useRoutingStore.setState({
+    getConnectionForUseCase: () => to,
+    getModelForUseCase: () => model,
+  } as unknown as Partial<ReturnType<typeof useRoutingStore.getState>>);
+}
+
 describe("useKnowledgeDigest", () => {
   const invoked: string[] = [];
   let run: ReturnType<typeof vi.fn<(options?: { manual?: boolean }) => Promise<void>>>;
+  let reconsider: ReturnType<typeof vi.fn<(options?: { rerouted?: boolean }) => Promise<void>>>;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -40,8 +56,13 @@ describe("useKnowledgeDigest", () => {
     record("knowledge_topics", []);
     record("knowledge_for_sources", {});
     run = vi.fn(async () => {});
+    // Also so that a test whose clock happens to pass midnight starts nothing.
+    reconsider = vi.fn(async () => {});
+    route(null);
     useKnowledgeDigestStore.setState({
       run,
+      reconsider,
+      dailyLimit: 30,
       retryAt: 0,
       status: "idle",
       includeTranscripts: false,
@@ -334,5 +355,144 @@ describe("useKnowledgeDigest", () => {
     });
     expect(getListenerCount("knowledge-meaning-progress")).toBe(0);
     expect(getListenerCount("knowledge-meaning-download-progress")).toBe(0);
+  });
+
+  describe("when what stood in the way of reading may be gone", () => {
+    /** The hook mounted, the library known, and the first pass behind it. */
+    async function mounted() {
+      useFlagStore.setState({ enabled: ["knowledge"] });
+      const hook = renderHook(() => useKnowledgeDigest());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS + 10);
+      });
+      expect(useKnowledgeStore.getState().ready).toBe(true);
+      expect(reconsider).not.toHaveBeenCalled();
+      return hook;
+    }
+
+    it("looks again when a connection is added or Agent Tasks is routed elsewhere", async () => {
+      await mounted();
+      act(() => route(connection));
+      expect(reconsider).toHaveBeenCalledTimes(1);
+      expect(reconsider).toHaveBeenLastCalledWith({ rerouted: true });
+
+      // Another model on the same connection is another route.
+      act(() => route(connection, "gpt-small"));
+      expect(reconsider).toHaveBeenCalledTimes(2);
+
+      // And so is having none.
+      act(() => route(null));
+      expect(reconsider).toHaveBeenCalledTimes(3);
+    });
+
+    it("hears of a connection that appears in the list, not only of the routing", async () => {
+      // The routing names a connection that is not there yet.
+      useRoutingStore.setState({
+        getConnectionForUseCase: () => useConnectionsStore.getState().connections[0] ?? null,
+        getModelForUseCase: () => undefined,
+      } as unknown as Partial<ReturnType<typeof useRoutingStore.getState>>);
+      const before = useConnectionsStore.getState().connections;
+      useConnectionsStore.setState({ connections: [] });
+      try {
+        await mounted();
+        act(() => useConnectionsStore.setState({ connections: [connection] }));
+        expect(reconsider).toHaveBeenCalledTimes(1);
+        expect(reconsider).toHaveBeenLastCalledWith({ rerouted: true });
+      } finally {
+        useConnectionsStore.setState({ connections: before });
+      }
+    });
+
+    it("does not look again for a change that leaves the route as it was", async () => {
+      route(connection);
+      await mounted();
+      act(() => route(connection));
+      act(() => useConnectionsStore.setState({}));
+      expect(reconsider).not.toHaveBeenCalled();
+    });
+
+    it("looks again once the daily limit has been raised, however many digits it took", async () => {
+      await mounted();
+      await act(async () => {
+        // "300", typed over "30".
+        useKnowledgeDigestStore.setState({ dailyLimit: 31 });
+        await vi.advanceTimersByTimeAsync(LIMIT_SETTLE_MS / 2);
+        useKnowledgeDigestStore.setState({ dailyLimit: 300 });
+        await vi.advanceTimersByTimeAsync(LIMIT_SETTLE_MS / 2);
+      });
+      expect(reconsider).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(LIMIT_SETTLE_MS);
+      });
+      expect(reconsider).toHaveBeenCalledTimes(1);
+      expect(reconsider).toHaveBeenLastCalledWith({ rerouted: false });
+    });
+
+    it("does not look again when the limit is lowered", async () => {
+      await mounted();
+      await act(async () => {
+        useKnowledgeDigestStore.setState({ dailyLimit: 5 });
+        await vi.advanceTimersByTimeAsync(LIMIT_SETTLE_MS * 3);
+      });
+      expect(reconsider).not.toHaveBeenCalled();
+    });
+
+    it("looks again when a new day begins", async () => {
+      vi.setSystemTime(new Date(2026, 4, 17, 23, 58, 0));
+      await mounted();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DAY_CHECK_MS);
+      });
+      // Still the 17th.
+      expect(reconsider).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DAY_CHECK_MS * 2);
+      });
+      expect(reconsider).toHaveBeenCalledTimes(1);
+      expect(reconsider).toHaveBeenLastCalledWith({ rerouted: false });
+      // Once a day, not once a minute.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(DAY_CHECK_MS * 5);
+      });
+      expect(reconsider).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops watching when the flag is turned off, or the hook goes away", async () => {
+      vi.setSystemTime(new Date(2026, 4, 17, 12, 0, 0));
+      const hook = await mounted();
+      await act(async () => {
+        useKnowledgeDigestStore.setState({ dailyLimit: 40 });
+        useFlagStore.setState({ enabled: [] });
+      });
+      await act(async () => {
+        route(connection);
+        vi.setSystemTime(new Date(2026, 4, 18, 12, 0, 0));
+        await vi.advanceTimersByTimeAsync(DAY_CHECK_MS * 2 + LIMIT_SETTLE_MS);
+      });
+      expect(reconsider).not.toHaveBeenCalled();
+
+      await act(async () => {
+        useFlagStore.setState({ enabled: ["knowledge"] });
+        await vi.advanceTimersByTimeAsync(DIGEST_SETTLE_MS);
+      });
+      hook.unmount();
+      await act(async () => {
+        route(null);
+        useKnowledgeDigestStore.setState({ dailyLimit: 50 });
+        vi.setSystemTime(new Date(2026, 4, 19, 12, 0, 0));
+        await vi.advanceTimersByTimeAsync(DAY_CHECK_MS * 2 + LIMIT_SETTLE_MS);
+      });
+      expect(reconsider).not.toHaveBeenCalled();
+    });
+
+    it("watches nothing while the flag is off", async () => {
+      renderHook(() => useKnowledgeDigest());
+      await act(async () => {
+        route(connection);
+        useKnowledgeDigestStore.setState({ dailyLimit: 40 });
+        await vi.advanceTimersByTimeAsync(LIMIT_SETTLE_MS * 2);
+      });
+      expect(reconsider).not.toHaveBeenCalled();
+    });
   });
 });

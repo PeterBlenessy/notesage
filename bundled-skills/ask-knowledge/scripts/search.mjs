@@ -9,7 +9,11 @@
 // A project can be locked to one AI connection: nothing in it may go to any
 // other. This script cannot know which connection the agent running it
 // belongs to, so it lists a claim only when it can find the claim's document
-// and see for itself that no folder above it is locked.
+// and see for itself that no folder above it is locked: not above the path
+// it is found by, and not above where that path really leads (a link is
+// where it leads). A claim whose record is no longer in the library (the
+// user had the document forgotten, here or on another Mac) is not listed
+// either, whatever the database still says.
 // Everything else is left out, without saying how much that was.
 //
 // Exit code 0: results, nothing found, or no knowledge base on this computer.
@@ -22,9 +26,9 @@
 // kind of text. Keep the two in step.
 
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, extname, join, sep } from "node:path";
 
 const DEFAULT_LIMIT = 8;
 const MAX_LIMIT = 20;
@@ -42,12 +46,18 @@ const MAX_ALIAS_HOPS = 16;
 const MAX_HASHED_BYTES = 16 * 1024 * 1024;
 /** Project settings larger than this are not read, and so count as locked. */
 const MAX_PROJECT_SETTINGS_BYTES = 4 * 1024 * 1024;
-/** Rows looked at per query: some are left out, and the list should still fill. */
+/** Rows looked at per query, a page at a time: some are left out, and the
+ *  list should still fill with the best of what may be shown. */
 const SCAN_ROWS = 200;
+/** No further down the matches than this, however few may be shown. */
+const MAX_SCAN_ROWS = 2000;
 /** Claims of one topic that are looked at. */
 const TOPIC_SCAN_ROWS = 500;
 /** Topic names looked at for the suggestions. */
 const TOPIC_SCAN_NAMES = 25;
+/** What the app's index lists, with a hash for each file. A PDF is not among
+ *  them: where one is can only be learned from the app's own note of it. */
+const INDEXED_EXTENSIONS = ["html", "htm", "md", "markdown", "mdx", "txt"];
 
 const USAGE = 'Usage: node search.mjs <query> [--topic "name"] [--limit 8]';
 
@@ -199,7 +209,7 @@ function formatResult(result) {
 
 const CLAIM_COLUMNS =
   "c.id AS claimId, c.text AS text, c.quote AS quote, c.start AS start, " +
-  "s.id AS sourceId, s.root AS root, s.abs_path AS recordedPath, s.title AS title, s.url AS url, s.digested_at AS digestedAt";
+  "s.id AS sourceId, s.kind AS kind, s.abs_path AS recordedPath, s.title AS title, s.url AS url, s.digested_at AS digestedAt";
 
 /** A topic's identity: its name with inner whitespace collapsed, lowercased. */
 function topicKey(name) {
@@ -231,7 +241,7 @@ function anyWordFtsQuery(query) {
   return queryWords(query).map((word) => `"${word}"`).join(" OR ");
 }
 
-function ftsSearch(db, ftsQuery, limit) {
+function ftsSearch(db, ftsQuery, limit, offset) {
   if (!ftsQuery) return [];
   return db
     .prepare(
@@ -241,9 +251,9 @@ function ftsSearch(db, ftsQuery, limit) {
        JOIN sources s ON s.id = c.source_id
        WHERE claims_fts MATCH ?
        ORDER BY bm25(claims_fts, 4.0, 2.0, 1.0), c.id
-       LIMIT ?`,
+       LIMIT ? OFFSET ?`,
     )
-    .all(ftsQuery, limit);
+    .all(ftsQuery, limit, offset);
 }
 
 /** `LIKE` folds case for ASCII only, so a word is also tried in the cases a
@@ -260,7 +270,7 @@ function likePatterns(word) {
  * substring matching on the claim, its quote and its source's title. A match
  * in the claim counts most, as in the indexed search.
  */
-function likeSearch(db, query, limit, matchAny) {
+function likeSearch(db, query, limit, offset, matchAny) {
   const words = queryWords(query);
   if (words.length === 0) return [];
   const params = [];
@@ -285,8 +295,8 @@ function likeSearch(db, query, limit, matchAny) {
      ORDER BY (${terms.map((_, i) => `(w${i} > 0)`).join(" + ")}) DESC,
               (${terms.map((_, i) => `w${i}`).join(" + ")}) DESC,
               claimId
-     LIMIT ?`;
-  return db.prepare(sql).all(...params, limit);
+     LIMIT ? OFFSET ?`;
+  return db.prepare(sql).all(...params, limit, offset);
 }
 
 function hasTable(db, name) {
@@ -349,9 +359,14 @@ function isInside(path, root) {
  * documents, and what was learned from them, go to one AI connection only.
  * The app knows which connection a chat uses and applies that exactly. This
  * script does not, so it fails closed: a document is shown only when it is
- * found on disk and every folder above it is seen to have no lock. Settings
- * that cannot be read, cannot be parsed or are not downloaded count as a
- * lock, and so does a document that cannot be found.
+ * found on disk and every folder above it is seen to have no lock, by the
+ * path it is found by and by where that path really leads. Settings that
+ * cannot be read, cannot be parsed or are not downloaded count as a lock,
+ * and so does a document that cannot be found.
+ *
+ * A source whose record file is not in its library any more is not shown
+ * at all: the user had it forgotten (on another Mac, perhaps), and the
+ * database has not caught up.
  *
  * A folder that cannot be looked into at all counts as a lock from the
  * document up to its library or project root. Above that root it does not:
@@ -405,12 +420,30 @@ function createGate(db) {
     return open;
   };
 
-  /** Every folder above the file is open. */
+  /** Where a library or project root really is, or null when that cannot
+   *  be told. */
+  const realRoots = new Map();
+  const realRoot = (root) => {
+    if (!realRoots.has(root)) {
+      let real = null;
+      try {
+        real = realpathSync(root);
+      } catch {
+        // Not there, or not to be looked at.
+      }
+      realRoots.set(root, real);
+    }
+    return realRoots.get(root);
+  };
+
+  /** Every folder above the file is open: above the path it has, and above
+   *  where that path really leads. */
   const placeOpen = (path, extraRoots) => {
     // The outermost root the file is in: everything from the file up to it
     // must be seen to be open.
+    const roots = [...knowledgeRoots, ...extraRoots];
     let root = null;
-    for (const candidate of [...knowledgeRoots, ...extraRoots]) {
+    for (const candidate of roots) {
       if (isInside(path, candidate) && (root === null || candidate.length < root.length)) root = candidate;
     }
     // Outside every library and project that is known: nothing vouches for
@@ -421,7 +454,38 @@ function createGate(db) {
       if (!folderOpen(dir, isInside(dir, top))) return false;
       if (dirname(dir) === dir) break;
     }
+    // A link is where it leads. A library, an Inbox or a folder that is a
+    // link into a locked project has no settings of its own to say so: the
+    // folders the file really lies in are asked as well. (A file that cannot
+    // be followed to where it is throws, and is then not vouched for.)
+    const real = realpathSync(path);
+    if (real === path) return true;
+    const inside = roots.flatMap((known) => [known, realRoot(known)]).filter(Boolean);
+    for (let dir = dirname(real); ; dir = dirname(dir)) {
+      if (!folderOpen(dir, inside.some((known) => isInside(dir, known)))) return false;
+      if (dirname(dir) === dir) break;
+    }
     return true;
+  };
+
+  /** A record file for the source is in a library right now, downloaded or
+   *  not (an evicted one leaves a `.name.icloud` placeholder on older macOS).
+   *  Metadata only. */
+  const recordPresent = (sourceId) => {
+    for (const root of knowledgeRoots) {
+      const dir = join(root, ".notesage", "knowledge", "sources");
+      if (statOrNull(join(dir, `${sourceId}.json`)) !== null) return true;
+      if (statOrNull(join(dir, `.${sourceId}.json.icloud`)) !== null) return true;
+    }
+    return false;
+  };
+
+  /** A document of a kind no index lists (a PDF): when another file has its
+   *  place, nothing says where it went. */
+  const unlisted = (row) => {
+    const extension = extname(row.recordedPath || "").slice(1).toLowerCase();
+    if (INDEXED_EXTENSIONS.includes(extension)) return false;
+    return extension === "pdf" || row.kind === "pdf";
   };
 
   // Where the app's index (and Knowledge's own note of files the index does
@@ -474,6 +538,8 @@ function createGate(db) {
    */
   const decide = (row) => {
     try {
+      // Forgotten, and the database does not know it yet.
+      if (!recordPresent(row.sourceId)) return null;
       const recorded = row.recordedPath || null;
       const recordedStat = recorded ? statOrNull(recorded) : null;
       const recordedHash = recordedStat ? hashOf(recorded, recordedStat) : null;
@@ -500,9 +566,14 @@ function createGate(db) {
       }
 
       if (recordedStat) {
-        if (!placeOpen(recorded, [])) return null;
         // Read and different: changed. Not read (too large, evicted): unknown.
-        return { path: recorded, stale: recordedHash !== null };
+        const changed = recordedHash !== null;
+        // A note that changed where it lies is an edit. A PDF is not edited:
+        // another one is here now, and the one that was read may have been
+        // filed into a locked project. The app withholds it too.
+        if (changed && unlisted(row)) return null;
+        if (!placeOpen(recorded, [])) return null;
+        return { path: recorded, stale: changed };
       }
       return null;
     } catch {
@@ -573,20 +644,28 @@ function search(db, { query, topic, limit }) {
     // The full-text index first. A SQLite without FTS5 cannot read it at all
     // ("no such module"), and then plain substring matching does the job.
     let useFts = hasTable(db, "claims_fts");
-    const run = (matchAny) => {
+    const run = (matchAny, offset) => {
       if (useFts) {
         try {
-          return ftsSearch(db, matchAny ? anyWordFtsQuery(query) : allWordsFtsQuery(query), SCAN_ROWS);
+          return ftsSearch(db, matchAny ? anyWordFtsQuery(query) : allWordsFtsQuery(query), SCAN_ROWS, offset);
         } catch {
           useFts = false;
         }
       }
-      return likeSearch(db, query, SCAN_ROWS, matchAny);
+      return likeSearch(db, query, SCAN_ROWS, offset, matchAny);
     };
-    for (const row of run(false)) add(row);
-    if (hits.length < limit) {
-      for (const row of run(true)) add(row);
-    }
+    // What may not be shown must not use up the places of what may: the
+    // matches are gone through a page at a time, best first, until the list
+    // is full.
+    const scan = (matchAny) => {
+      for (let offset = 0; hits.length < limit && offset < MAX_SCAN_ROWS; offset += SCAN_ROWS) {
+        const rows = run(matchAny, offset);
+        for (const row of rows) add(row);
+        if (rows.length < SCAN_ROWS) break;
+      }
+    };
+    scan(false);
+    if (hits.length < limit) scan(true);
   }
 
   const topics = [];

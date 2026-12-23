@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Sparkles, Terminal } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useSkillStore, type SkillEntry } from '@/stores/skill-store';
+import { useRoutingStore } from '@/stores/routing-store';
 import { getSessionInfo, subscribeSessionInfo } from '@/lib/ai/acp-agent-state';
+import { agentRunsItsOwnTools, isBundledKnowledgeSkill } from '@/lib/knowledge/ask-skill';
 import { t } from "@/lib/i18n";
 import { useLocale } from "@/lib/useLocale";
 
@@ -19,6 +21,10 @@ import { useLocale } from "@/lib/useLocale";
  *     were already captured from `available_commands_update` but had no
  *     reader, so nothing the agent offered was reachable — including the only
  *     compaction control an ACP agent has, since it owns its own context.
+ *   - The bundled `ask-knowledge` skill is listed only when the chat is run
+ *     by an agent with its own tools. Every other chat has the
+ *     `search_knowledge` tool, which asks per AI connection, and the skill's
+ *     script is refused there (`tool-executor.ts`).
  *   - `/` (empty filter) lists EVERY skill, alphabetically. `/s` lists every
  *     skill whose name starts with "s", alphabetically. No cap — the parent
  *     picker tray (`flex-1 min-h-0 overflow-y-auto`) scrolls, and the parent's
@@ -127,9 +133,17 @@ function SkillMode({
   // data actually changes.
   const skills = useSkillStore((state) => state.skills);
   const enabledOverrides = useSkillStore((state) => state.enabledOverrides);
+  // The connection the command bar sends to (the same one
+  // `FloatingCommandBar` reads). The store hands back the connection object
+  // it holds, so the snapshot is stable.
+  const interactiveConnection = useRoutingStore((state) => state.getConnectionForUseCase('interactive'));
+  const offerKnowledgeSkill = agentRunsItsOwnTools(interactiveConnection);
   const allSkills = useMemo(
-    () => useSkillStore.getState().getActiveSkills(),
-    [skills, enabledOverrides],
+    () => {
+      const active = useSkillStore.getState().getActiveSkills();
+      return offerKnowledgeSkill ? active : active.filter((s) => !isBundledKnowledgeSkill(s));
+    },
+    [skills, enabledOverrides, offerKnowledgeSkill],
   );
   // Commands advertised by the connected ACP agent. `getSessionInfo` returns a
   // stable reference until the session actually changes, so it is safe as a

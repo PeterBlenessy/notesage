@@ -518,3 +518,73 @@ fn the_tiny_model_is_not_what_the_app_ships() {
     assert_ne!(models::catalogue().id, TINY_MODEL.id);
     assert_ne!(models::catalogue().id, WORDS_MODEL.id);
 }
+
+#[test]
+fn what_is_forgotten_while_a_preparation_runs_is_neither_written_nor_kept() {
+    let fixture = Fixture::installed();
+    let claims = numbered(40);
+    // One of the forgotten claims is in the batch the model is about to
+    // work on, one in a later batch; neither has a vector yet.
+    let gone = texts(&["statement number 3", "statement number 30"]);
+    let live: Vec<String> = claims.iter().filter(|text| !gone.contains(text)).cloned().collect();
+    let state = fixture.state.clone();
+    let mut forgot = false;
+    // The user forgets a document when the pass has listed its claims and
+    // before it has made a vector.
+    let done = fixture
+        .state
+        .prepare_on(
+            &claims,
+            &mut |progress| {
+                if !forgot {
+                    assert_eq!(progress.prepared, 0);
+                    assert_eq!(state.forget(&gone, &live).unwrap(), 0);
+                    forgot = true;
+                }
+            },
+            1000,
+        )
+        .unwrap();
+    assert!(forgot);
+    assert_eq!((done.prepared, done.total, done.stopped), (38, 40, false));
+
+    // Not in memory and not in the file.
+    assert_eq!(fixture.state.count_prepared(&gone).unwrap(), (0, 2));
+    assert_eq!(fixture.restarted().count_prepared(&gone).unwrap(), (0, 2));
+    assert_eq!(fixture.restarted().count_prepared(&live).unwrap(), (38, 38));
+    // The noting ended with the pass: a claim forgotten then and read again
+    // later is prepared like any other.
+    assert!(fixture.state.with_vectors(|vectors| Ok(vectors.forgotten.is_none())).unwrap());
+    assert_eq!(fixture.prepare(&claims).prepared, 40);
+}
+
+#[test]
+fn what_is_forgotten_between_two_batches_of_a_preparation_stays_forgotten() {
+    let fixture = Fixture::installed();
+    let claims = numbered(40);
+    // Already written by the first batch, and still to come in the third.
+    let gone = texts(&["statement number 2", "statement number 35"]);
+    let live: Vec<String> = claims.iter().filter(|text| !gone.contains(text)).cloned().collect();
+    let state = fixture.state.clone();
+    let mut forgot = false;
+    fixture
+        .state
+        .prepare_on(
+            &claims,
+            &mut |progress| {
+                if progress.prepared == 16 && !forgot {
+                    assert_eq!(state.forget(&gone, &live).unwrap(), 1);
+                    forgot = true;
+                }
+            },
+            1000,
+        )
+        .unwrap();
+    assert!(forgot);
+    assert_eq!(fixture.restarted().count_prepared(&gone).unwrap(), (0, 2));
+    // A pass much later, with the claims that are left: nothing of the
+    // forgotten ones was kept to be found then.
+    fixture.state.prepare_on(&live, &mut |_| {}, 1000 + KEEP_DAYS + 1).unwrap();
+    assert_eq!(fixture.restarted().count_prepared(&gone).unwrap(), (0, 2));
+    assert_eq!(fixture.state.with_vectors(|vectors| Ok(vectors.by_key.len())).unwrap(), 38);
+}

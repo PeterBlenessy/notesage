@@ -8,6 +8,7 @@ import {
   BUILT_IN_TOOLS,
   KNOWLEDGE_SEARCH_TOOL,
   KNOWLEDGE_SKILL_NAME,
+  isBundledKnowledgeSkill,
   isSkillHiddenByFlag,
   type SkillEntry,
   type SkillToolEntry,
@@ -134,6 +135,17 @@ describe('skill-store: asking Knowledge from a chat', () => {
 
       setFlag(true);
       expect(isSkillHiddenByFlag(askKnowledge())).toBe(false);
+    });
+
+    it('is known as the bundled copy by name and source, whatever the flag says', () => {
+      // What the tool executor and the command bar's picker go by: the copy
+      // the app ships is not for a chat whose tool loop the app runs.
+      expect(isBundledKnowledgeSkill(askKnowledge())).toBe(true);
+      setFlag(true);
+      expect(isBundledKnowledgeSkill(askKnowledge())).toBe(true);
+      expect(isBundledKnowledgeSkill(skill({ name: 'ask-knowledge', source: 'notesage-project' }))).toBe(false);
+      expect(isBundledKnowledgeSkill(skill({ name: 'ask-knowledge', source: 'claude' }))).toBe(false);
+      expect(isBundledKnowledgeSkill(otherSkill())).toBe(false);
     });
 
     it('is not kept by a scan while the flag is off, so nothing that lists skills can offer it', async () => {

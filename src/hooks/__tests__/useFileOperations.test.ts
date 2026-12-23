@@ -10,6 +10,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useInboxStore } from '@/stores/inbox-store';
 import { useRecordingsStore } from '@/stores/recordings-store';
+import { useKnowledgeDigestStore } from '@/stores/knowledge-digest-store';
 
 // Mock modules that useFileOperations imports but that aren't relevant to unit tests
 vi.mock('@/lib/refresh-notes-tree', () => ({
@@ -390,6 +391,59 @@ describe('useFileOperations', () => {
       expect(callOrder).toContain('mark_self_write:/project/new.md');
       expect(callOrder.indexOf('mark_self_write:/project/old.md')).toBeLessThan(renameIndex);
       expect(callOrder.indexOf('mark_self_write:/project/new.md')).toBeLessThan(renameIndex);
+    });
+
+    // A folder left out of Knowledge's reading is listed by its path. This is
+    // the one primitive behind the sidebar's rename and "Move to…", drag and
+    // drop, and filing: if it does not carry the entry along, the entry
+    // matches nothing and the folder is read and sent to an AI connection.
+    describe('a folder left out of Knowledge\'s reading', () => {
+      beforeEach(() => {
+        setMockInvokeHandler('mark_self_write', () => undefined);
+        setMockInvokeHandler('rename_path', () => undefined);
+        setMockInvokeHandler('list_directory', () => []);
+        setMockInvokeHandler('knowledge_candidates', () => []);
+        useKnowledgeDigestStore.setState({ excludedFolders: ['/lib/Clients/Acme', '/lib/Diary'] });
+      });
+      const listed = () => useKnowledgeDigestStore.getState().excludedFolders;
+
+      it('stays left out when it is renamed', async () => {
+        const { result } = renderHook(() => useFileOperations());
+        await act(async () => {
+          await result.current.renamePath('/lib/Diary', '/lib/Journal');
+        });
+        expect(listed()).toEqual(['/lib/Clients/Acme', '/lib/Journal']);
+      });
+
+      it('stays left out when a folder above it is renamed, or moved elsewhere', async () => {
+        const { result } = renderHook(() => useFileOperations());
+        await act(async () => {
+          await result.current.renamePath('/lib/Clients', '/lib/Customers');
+        });
+        expect(listed()).toEqual(['/lib/Customers/Acme', '/lib/Diary']);
+        await act(async () => {
+          await result.current.renamePath('/lib/Customers', '/lib/Archive/2026/Customers');
+        });
+        expect(listed()).toEqual(['/lib/Archive/2026/Customers/Acme', '/lib/Diary']);
+      });
+
+      it('is not touched by a rename that failed, or by a file being renamed', async () => {
+        const { result } = renderHook(() => useFileOperations());
+        await act(async () => {
+          await result.current.renamePath('/lib/Diary/2026.md', '/lib/Diary/2027.md');
+        });
+        expect(listed()).toEqual(['/lib/Clients/Acme', '/lib/Diary']);
+
+        setMockInvokeHandler('rename_path', () => {
+          throw new Error('Target already exists');
+        });
+        await expect(
+          act(async () => {
+            await result.current.renamePath('/lib/Diary', '/lib/Journal');
+          }),
+        ).rejects.toThrow('Target already exists');
+        expect(listed()).toEqual(['/lib/Clients/Acme', '/lib/Diary']);
+      });
     });
   });
 

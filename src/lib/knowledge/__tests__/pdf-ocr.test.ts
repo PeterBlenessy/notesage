@@ -76,6 +76,18 @@ describe("readScannedPdfText", () => {
     expect(text).toBe("Text of picture-1.\f\f\n\nText of picture-3.");
   });
 
+  it("reads the scan from the bytes it is given, without bringing the file over again", async () => {
+    serve(1);
+    const text = await readScannedPdfText("/lib/scan.pdf", {
+      bytes: [37, 80, 68, 70, 45],
+      render: async () => "p",
+      recognize: async () => "Recognised.",
+    });
+    expect(text).toBe("Recognised.");
+    expect(readBinaryFileMock).not.toHaveBeenCalled();
+    expect(Array.from(getDocumentMock.mock.calls[0][0].data)).toEqual([37, 80, 68, 70, 45]);
+  });
+
   it("asks the backend to recognise when nothing else is given", async () => {
     serve(1);
     ocrRecognizeImageMock.mockResolvedValue("Recognised on this Mac.");

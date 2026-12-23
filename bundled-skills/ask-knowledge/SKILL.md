@@ -58,9 +58,12 @@ them.
 A project in Notesage can be locked to one AI connection: nothing in it may be
 sent to any other. The script cannot know which connection you are running
 under, so it leaves out **every** claim whose document is in a locked project.
-It also leaves out a claim when it cannot find the document, or cannot look at
-the folders above it (for example because they are outside the folders you may
-read). It does not say how many claims were left out.
+A folder that is a link counts as the place it leads to. It also leaves out a
+claim when it cannot find the document (a PDF that was moved is found again
+only once Notesage itself has seen where it went), when it cannot look at the
+folders above it (for example because they are outside the folders you may
+read), and when the user has had the document forgotten. It does not say how
+many claims were left out.
 
 So a search that finds nothing, or less than the user expects, may mean the
 rest is locked or out of your reach. Do not try to get at it another way (do

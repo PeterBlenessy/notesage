@@ -250,3 +250,77 @@ describe("rewrites follow the renames the migration made (2026-09-06)", () => {
     ]);
   });
 });
+
+/**
+ * A folder left out of Knowledge's reading is listed by its absolute path and
+ * matched as text. A library that moves — to iCloud, or back — without the
+ * list moving with it has every exclusion silently lifted: the folders are
+ * read under the new root and sent to an AI connection.
+ */
+describe("the folders left out of Knowledge's reading move with the library", () => {
+  const base = {
+    oldRoot: OLD,
+    newRoot: NEW,
+    projectPaths: [],
+    documentPaths: [],
+    sidecarFilePaths: [],
+    commentsDir: COMMENTS,
+  };
+
+  it("plans a rewrite for each one under the old root, and for nothing else", () => {
+    const plan = planPathRewrites({
+      ...base,
+      excludedFolders: [`${OLD}/Diary`, `${OLD}/Clients/Acme`, "/Users/p/Local/Private", `${OLD} Backup/Diary`],
+    });
+    expect(plan.excludedFolders).toEqual([
+      { from: `${OLD}/Diary`, to: `${NEW}/Diary` },
+      { from: `${OLD}/Clients/Acme`, to: `${NEW}/Clients/Acme` },
+    ]);
+  });
+
+  it("sends one to where its folder actually landed when the migration renamed it", () => {
+    // Two projects called `Clients`: this Mac's is kept beside the other one.
+    // A plain rebase would leave out the wrong project's folder.
+    const plan = planPathRewrites({
+      ...base,
+      excludedFolders: [`${OLD}/Clients/Acme`, `${OLD}/Clients Archive`],
+      renames: [{ from: "Clients", to: "Clients (from iCloud Drive)" }],
+    });
+    expect(plan.excludedFolders).toEqual([
+      { from: `${OLD}/Clients/Acme`, to: `${NEW}/Clients (from iCloud Drive)/Acme` },
+      { from: `${OLD}/Clients Archive`, to: `${NEW}/Clients Archive` },
+    ]);
+  });
+
+  it("plans none when none is given", () => {
+    expect(planPathRewrites(base).excludedFolders).toEqual([]);
+  });
+
+  it("applies them with the other store updates, before the sidecars that may fail", async () => {
+    const plan = planPathRewrites({ ...base, sidecarFilePaths: [`${OLD}/loose.md`], excludedFolders: [`${OLD}/Diary`] });
+    const order: string[] = [];
+    await expect(
+      applyPathRewrites(plan, {
+        updateProjectPath: () => {},
+        renameOpenDocument: () => {},
+        updateFilePaths: () => {},
+        renameExcludedFolder: (from, to) => order.push(`excluded ${from} -> ${to}`),
+        migrateSidecars: async () => {
+          order.push("sidecars");
+          throw new Error("disk full");
+        },
+      }),
+    ).rejects.toThrow("disk full");
+    expect(order).toEqual([`excluded ${OLD}/Diary -> ${NEW}/Diary`, "sidecars"]);
+  });
+
+  it("is applied without a word from a caller that keeps no such list", async () => {
+    const plan = planPathRewrites({ ...base, excludedFolders: [`${OLD}/Diary`] });
+    await applyPathRewrites(plan, {
+      updateProjectPath: () => {},
+      renameOpenDocument: () => {},
+      updateFilePaths: () => {},
+      migrateSidecars: async () => {},
+    });
+  });
+});
