@@ -55,8 +55,9 @@ export function SourceModeEditor({
   onToggleWordWrap,
   onCmViewChange,
 }: SourceModeEditorProps) {
-  // Source mode: holds the full raw text (frontmatter + body) for CodeMirror
-  const [sourceContent, setSourceContent] = useState("");
+  // Source mode: holds the full raw text (frontmatter + body) for CodeMirror.
+  // Starts with the note's text, so the editor is never created empty.
+  const [sourceContent, setSourceContent] = useState(() => serializeFrontmatter(frontmatter, content));
   // Prevents the init effect from clobbering user edits
   const sourceUserEditRef = useRef(false);
   const [cmView, setCmView] = useState<CMEditorView | null>(null);
@@ -118,6 +119,7 @@ export function SourceModeEditor({
     <div className="flex-1 overflow-auto relative">
       <SourceEditor
         content={sourceContent}
+        documentId={tabId}
         wordWrap={sourceWordWrap}
         onUpdate={handleUpdate}
         onSave={handleSave}

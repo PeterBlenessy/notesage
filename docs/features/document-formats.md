@@ -33,7 +33,8 @@ Export notes to professionally typeset PDFs using the embedded Typst engine.
 - Bundled fonts: Inter (sans-serif), Source Serif 4 (serif), JetBrains Mono (code) — all OFL-licensed, \~2.7MB total
 - Template `.typ` files loaded via `include_str!` with parameterized `#show` rules
 - Tauri commands: `export_pdf` (compile), `save_binary_file` (write to disk)
-- Drawing blocks: `.excalidraw` image references rewritten to `.svg` paths; SVG files resolved from project root via `project_root` parameter
+- Images: a local image is loaded into the Typst world when it lies inside the document's folder or the project root (looked up relative to the document first, as in the editor, then relative to the project root). A remote image, a missing file, a file outside those two folders or a format Typst cannot decode becomes a grey `[Image: …]` placeholder instead of failing the export. The filesystem root, the home folder and any folder containing it are never used as one of the two folders, so a document saved directly in the home folder exports its images as placeholders unless a project root covers them. A local path with spaces is read as the editor writes it, parentheses included (`![a](photo (1) copy.png)`); image syntax inside code, HTML blocks or front matter stays text (the exact rule is under `export_pdf` in `docs/tauri-commands.md`)
+- Drawing blocks: `.excalidraw` image references rewritten to `.svg` paths; SVG files resolved from project root via `project_root` parameter (a missing sidecar gets the same placeholder)
 - Dynamic table support: parses `<!-- type:currency,summary:sum -->` HTML comments from header cells, computes aggregation footer rows, applies number/currency/percentage formatting, degrades `{{spark:...}}` to comma-separated text
 
 ## EPUB Viewer

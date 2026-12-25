@@ -283,7 +283,7 @@ describe('useFileOperations', () => {
   describe('deletePath', () => {
     it('deletes a file and marks the tab as deleted', async () => {
       setMockInvokeHandler('read_file', () => 'Content');
-      setMockInvokeHandler('delete_path', () => undefined);
+      setMockInvokeHandler('trash_path', () => undefined);
       setMockInvokeHandler('list_directory', () => []);
 
       const { result } = renderHook(() => useFileOperations());
@@ -304,8 +304,8 @@ describe('useFileOperations', () => {
       expect(useEditorStore.getState().openDocuments[0].deleted).toBe(true);
     });
 
-    it('still refreshes tree and throws when delete_path fails', async () => {
-      setMockInvokeHandler('delete_path', () => {
+    it('still refreshes tree and throws when trash_path fails', async () => {
+      setMockInvokeHandler('trash_path', () => {
         throw new Error('Permission denied');
       });
       setMockInvokeHandler('list_directory', () => {
@@ -322,6 +322,58 @@ describe('useFileOperations', () => {
 
       // Tree should still be refreshed (error path refreshes tree)
       // The list_directory call happens during refreshFileTree
+    });
+
+    // The sidebar's "Move to trash" is this function's only caller, and its
+    // dialog says the item can be restored from the system trash. It must
+    // reach `trash_path` (recoverable), never `delete_path` (`fs::remove_*`).
+    it('moves the path to the system trash instead of deleting it permanently', async () => {
+      const trashed: unknown[] = [];
+      const permanentlyDeleted: unknown[] = [];
+      setMockInvokeHandler('trash_path', (args) => {
+        trashed.push((args as { path: string }).path);
+      });
+      setMockInvokeHandler('delete_path', (args) => {
+        permanentlyDeleted.push((args as { path: string }).path);
+      });
+      setMockInvokeHandler('list_directory', () => []);
+
+      const { result } = renderHook(() => useFileOperations());
+
+      await act(async () => {
+        await result.current.deletePath('/project/folder');
+      });
+
+      expect(trashed).toEqual(['/project/folder']);
+      expect(permanentlyDeleted).toEqual([]);
+    });
+
+    it('keeps the open-document, pin and recent bookkeeping when trashing a folder', async () => {
+      setMockInvokeHandler('read_file', () => 'Content');
+      setMockInvokeHandler('trash_path', () => undefined);
+      setMockInvokeHandler('list_directory', () => []);
+
+      const { result } = renderHook(() => useFileOperations());
+
+      await act(async () => {
+        await result.current.openFile('/project/folder/note.md', 'note.md');
+      });
+      useWorkspaceStore.setState({
+        pinnedFiles: ['/project/folder/note.md', '/project/other.md'],
+      });
+      expect(
+        useEditorStore.getState().recentFiles.some((r) => r.path === '/project/folder/note.md'),
+      ).toBe(true);
+
+      await act(async () => {
+        await result.current.deletePath('/project/folder');
+      });
+
+      expect(useEditorStore.getState().openDocuments[0].deleted).toBe(true);
+      expect(useWorkspaceStore.getState().pinnedFiles).toEqual(['/project/other.md']);
+      expect(
+        useEditorStore.getState().recentFiles.some((r) => r.path === '/project/folder/note.md'),
+      ).toBe(false);
     });
   });
 

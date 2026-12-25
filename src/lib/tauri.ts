@@ -1191,6 +1191,30 @@ export const tauriApi = {
   },
 
   /**
+   * Hand the backend the open document's unsaved text (the whole file as a
+   * save would write it), so it can be written when the app exits. `seq` must
+   * grow with every call to this or `clearUnsavedDocument`. See
+   * `lib/unsaved-stash.ts`.
+   */
+  async stashUnsavedDocument(path: string, content: string, seq: number): Promise<void> {
+    await invoke("stash_unsaved_document", { path, content, seq });
+  },
+
+  /** The open document has no unsaved text any more (saved, closed, deleted). */
+  async clearUnsavedDocument(seq: number): Promise<void> {
+    await invoke("clear_unsaved_document", { seq });
+  },
+
+  /**
+   * Have the backend write whatever a previous WebView of this process left
+   * held, before this one reads any document. Resolves to the path written,
+   * or `null` when nothing was held. See `recoverUnsavedFromBeforeReload`.
+   */
+  async recoverUnsavedDocument(): Promise<string | null> {
+    return (await invoke<string | null>("recover_unsaved_document")) ?? null;
+  },
+
+  /**
    * `maxDepth: 0` lists only the directory itself: subfolders come back
    * `truncated` with empty `children`, without being walked.
    */
@@ -1407,6 +1431,8 @@ export const tauriApi = {
     includePageNumbers: boolean;
     pageSize: string;
     projectRoot?: string;
+    /** The Markdown file being exported: its images are looked up relative to its folder. */
+    documentPath?: string;
     typography?: BackendTypographyPresets;
     embeddedSvgs?: string[];
   }): Promise<number[]> {

@@ -3,14 +3,18 @@ import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLi
 import { EditorState, Compartment } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
 import { yamlFrontmatter } from "./codemirror-frontmatter";
-import { defaultKeymap, indentWithTab, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, indentWithTab, historyKeymap } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput } from "@codemirror/language";
 import { notesageExtensions } from "./codemirror-theme";
 import { ghostTextExtensionCM } from "./codemirror-ghost-text";
+import { resettableHistory } from "./codemirror-load";
 
 interface SourceEditorProps {
   content: string;
+  /** The document being shown. When it changes the undo history starts
+   *  afresh, even if the new document happens to hold the same text. */
+  documentId?: string;
   wordWrap?: boolean;
   onUpdate?: (content: string) => void;
   onSave?: () => void;
@@ -20,7 +24,10 @@ interface SourceEditorProps {
   onViewReady?: (view: EditorView | null) => void;
 }
 
-export function SourceEditor({ content, wordWrap = true, onUpdate, onSave, onToggleViewMode, onToggleWordWrap, onViewReady }: SourceEditorProps) {
+/** More than a burst of typing can leave waiting for its render. */
+const MAX_UNECHOED_TEXTS = 64;
+
+export function SourceEditor({ content, documentId, wordWrap = true, onUpdate, onSave, onToggleViewMode, onToggleWordWrap, onViewReady }: SourceEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onUpdateRef = useRef(onUpdate);
@@ -28,6 +35,9 @@ export function SourceEditor({ content, wordWrap = true, onUpdate, onSave, onTog
   const onToggleViewModeRef = useRef(onToggleViewMode);
   const onToggleWordWrapRef = useRef(onToggleWordWrap);
   const wrapCompartment = useRef(new Compartment());
+  // Undo history that a load can start afresh (see `codemirror-load.ts`).
+  const undoHistory = useRef(resettableHistory());
+  const shownDocumentId = useRef(documentId);
 
   // Keep refs in sync
   onUpdateRef.current = onUpdate;
@@ -37,6 +47,9 @@ export function SourceEditor({ content, wordWrap = true, onUpdate, onSave, onTog
 
   // Track whether we're programmatically setting content (to avoid feedback loops)
   const settingContent = useRef(false);
+  // Texts sent out through onUpdate that have not come back as `content` yet.
+  // See the content effect below.
+  const emittedNotEchoed = useRef<string[]>([]);
 
   const handleSave = useCallback(() => {
     onSaveRef.current?.();
@@ -73,6 +86,9 @@ export function SourceEditor({ content, wordWrap = true, onUpdate, onSave, onTog
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged && !settingContent.current) {
         const value = update.state.doc.toString();
+        const pending = emittedNotEchoed.current;
+        pending.push(value);
+        if (pending.length > MAX_UNECHOED_TEXTS) pending.shift();
         onUpdateRef.current?.(value);
       }
     });
@@ -91,7 +107,7 @@ export function SourceEditor({ content, wordWrap = true, onUpdate, onSave, onTog
         bracketMatching(),
         indentOnInput(),
         foldGutter(),
-        history(),
+        undoHistory.current.extension,
         highlightSelectionMatches(),
         markdown({ extensions: [yamlFrontmatter] }),
         cmPlaceholder("Start typing markdown..."),
@@ -141,18 +157,32 @@ export function SourceEditor({ content, wordWrap = true, onUpdate, onSave, onTog
     if (!view) return;
 
     const currentContent = view.state.doc.toString();
-    if (currentContent !== content) {
-      settingContent.current = true;
-      view.dispatch({
-        changes: {
-          from: 0,
-          to: view.state.doc.length,
-          insert: content,
-        },
-      });
-      settingContent.current = false;
+    // This editor's own text, coming back as a prop. When a keystroke lands
+    // before this effect runs, the prop is that keystroke BEHIND the view;
+    // it is an echo, not a document to load. Loading it put the older text
+    // back, dropping the keystroke, and emptied the undo history.
+    const pending = emittedNotEchoed.current;
+    const echoAt = pending.lastIndexOf(content);
+    if (echoAt >= 0) {
+      pending.splice(0, echoAt + 1);
+    } else {
+      pending.length = 0;
     }
-  }, [content]);
+    if (echoAt >= 0 && shownDocumentId.current === documentId) {
+      return;
+    }
+    if (currentContent !== content) {
+      // A load, not an edit: ⌘Z must not go back past it.
+      settingContent.current = true;
+      undoHistory.current.load(view, content);
+      settingContent.current = false;
+    } else if (shownDocumentId.current !== documentId) {
+      // Same text under another document: nothing to load, but the undo
+      // steps still belong to the document that was open before.
+      undoHistory.current.reset(view);
+    }
+    shownDocumentId.current = documentId;
+  }, [content, documentId]);
 
   return (
     <div className="h-full">

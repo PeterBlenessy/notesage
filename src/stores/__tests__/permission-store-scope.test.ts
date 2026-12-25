@@ -1,13 +1,16 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { usePermissionStore } from '../permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE, approvalProjectScope } from '../permission-store';
 
 /**
  * Scope matching semantics for the v2 permission-store.
  *
  * Rule: a stored `ScopedApproval` entry matches a query `(toolName, connId, projRoot)` iff
  *   - tool names are equal AND
- *   - (entry.connectionId is null OR query connId is null OR they're equal) AND
- *   - (entry.projectRoot is null OR query projRoot is null OR they're equal)
+ *   - (entry.connectionId is null OR it equals the query connId) AND
+ *   - (entry.projectRoot is null OR it equals the query projRoot)
+ *
+ * `null` is a wildcard only in a STORED entry ("any"). A `null` in the query
+ * means the caller does not know the scope, and matches only such entries.
  *
  * Removal is strict: `removeAlways` requires exact equality on all three
  * fields — nulls do NOT act as wildcards when removing.
@@ -77,13 +80,33 @@ describe('permission-store scope semantics', () => {
       expect(store.isAutoAllowed('write_file', null, null)).toBe(true);
     });
 
-    it('null-null query matches any stored entry with the same toolName', () => {
+    it('a null in the query is not a wildcard: a scoped entry needs its own scope', () => {
       const store = usePermissionStore.getState();
       store.allowAlways('write_file', 'c1', '/a');
 
-      // A null-null query is the "forward-compat" shape used by callers that
-      // don't yet thread scope. Behaviour: query null acts as wildcard too.
-      expect(store.isAutoAllowed('write_file', null, null)).toBe(true);
+      // A query with no scope used to match every stored entry, so a caller
+      // that did not pass one was approved by a grant made for any project
+      // under any connection. It now matches only entries stored for "any".
+      expect(store.isAutoAllowed('write_file', null, null)).toBe(false);
+      expect(store.isAutoAllowed('write_file', 'c1', null)).toBe(false);
+      expect(store.isAutoAllowed('write_file', null, '/a')).toBe(false);
+      expect(store.getToolTier('write_file', null, null)).toBe('none');
+    });
+
+    it('a project-less scope is a scope of its own, not "any project"', () => {
+      const store = usePermissionStore.getState();
+      expect(approvalProjectScope([])).toBe(NO_PROJECT_SCOPE);
+      expect(approvalProjectScope(undefined)).toBe(NO_PROJECT_SCOPE);
+      expect(approvalProjectScope(['/a', '/b'])).toBe('/a');
+
+      store.allowAlways('write_file', 'c1', NO_PROJECT_SCOPE);
+      expect(store.isAutoAllowed('write_file', 'c1', NO_PROJECT_SCOPE)).toBe(true);
+      // Granted in a chat with no project: does not reach into a project…
+      expect(store.isAutoAllowed('write_file', 'c1', '/a')).toBe(false);
+
+      // …and a grant made in a project does not apply to a project-less chat.
+      store.allowAlways('execute', 'c1', '/a');
+      expect(store.isAutoAllowed('execute', 'c1', NO_PROJECT_SCOPE)).toBe(false);
     });
 
     it('fully-scoped query does NOT match entry with mismatching connectionId', () => {
@@ -189,6 +212,15 @@ describe('permission-store scope semantics', () => {
 
       expect(store.isToolAllowed('write_file', 'c1', '/a')).toBe('always');
       expect(store.isToolAllowed('write_file', 'c2', '/b')).toBe('always');
+      expect(store.isToolAllowed('write_file', 'c1', NO_PROJECT_SCOPE)).toBe('always');
+    });
+
+    it('a query with no scope does not match a scoped entry', () => {
+      const store = usePermissionStore.getState();
+      store.allowToolAlways('write_file', 'c1', '/a');
+
+      expect(store.isToolAllowed('write_file', null, null)).toBe('none');
+      expect(store.isToolAllowed('write_file', 'c1', null)).toBe('none');
     });
   });
 

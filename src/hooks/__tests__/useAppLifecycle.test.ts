@@ -123,6 +123,21 @@ vi.mock('@/hooks/useAIOperations', () => ({ stopAcpAgent: vi.fn(), stopAllAcpAge
 vi.mock('@/hooks/useAgentTaskOperations', () => ({ stopTaskAgent: vi.fn() }));
 vi.mock('sonner', () => ({ toast: { info: vi.fn(), warning: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }));
 
+// --- The two save paths the hook wires up (each has its own test file) ---
+const { mockStopStash, mockStartStash, mockSaveThenReload } = vi.hoisted(() => {
+  const stop = vi.fn();
+  return {
+    mockStopStash: stop,
+    mockStartStash: vi.fn(() => stop),
+    mockSaveThenReload: vi.fn(async () => {}),
+  };
+});
+vi.mock('@/lib/unsaved-stash', () => ({
+  startUnsavedStash: mockStartStash,
+  recoverUnsavedFromBeforeReload: () => Promise.resolve(),
+}));
+vi.mock('@/lib/save-before-exit', () => ({ saveThenReload: mockSaveThenReload }));
+
 import { useAppLifecycle } from '@/hooks/useAppLifecycle';
 
 let captured: CmdBarEvent[];
@@ -167,4 +182,29 @@ describe('useAppLifecycle — mention click routing', () => {
     ]);
   });
 
+});
+
+describe('useAppLifecycle — unsaved text', () => {
+  it('keeps the backend holding unsaved text while the app is mounted', () => {
+    mockStartStash.mockClear();
+    mockStopStash.mockClear();
+
+    const { unmount } = renderHook(() => useAppLifecycle());
+    expect(mockStartStash).toHaveBeenCalledTimes(1);
+    expect(mockStopStash).not.toHaveBeenCalled();
+
+    unmount();
+    expect(mockStopStash).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves the open document before reloading after a slow wake-up', async () => {
+    const { tauriApi } = await import('@/lib/tauri');
+    vi.mocked(tauriApi.ping).mockRejectedValueOnce(new Error('backend asleep'));
+    mockSaveThenReload.mockClear();
+
+    renderHook(() => useAppLifecycle());
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    await vi.waitFor(() => expect(mockSaveThenReload).toHaveBeenCalledTimes(1));
+  });
 });

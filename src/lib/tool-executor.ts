@@ -215,12 +215,32 @@ export interface ToolCallOptions {
 }
 
 /**
+ * The directory a skill script runs in: the conversation's project root. The
+ * backend opens the script's sandbox on this directory (and on the skill's
+ * own), so a script can write its output into the project and nowhere else
+ * under the home directory. With no project the backend runs the script in
+ * the skill's directory.
+ *
+ * `scope` comes first: it is the scope this same call's file tools are gated
+ * on, and every caller that passes one passes the project of the conversation
+ * or task that owns the call. `mcpProjectPaths` is the same conversation scope
+ * for the one caller that passes no `scope` (Copilot chat).
+ */
+function skillScriptWorkingDir(
+  scope: ToolCallScope | undefined,
+  options: ToolCallOptions | undefined,
+): string | null {
+  return scope?.projectRoots[0] ?? options?.mcpProjectPaths?.[0] ?? null;
+}
+
+/**
  * Execute a skill tool call by routing through execute_skill_script.
  */
 async function executeSkillTool(
   toolName: string,
   args: Record<string, unknown>,
-  expectedHash?: string | null,
+  expectedHash: string | null | undefined,
+  workingDir: string | null,
 ): Promise<string> {
   const store = useSkillStore.getState();
   const skillTool = store.getSkillToolByName(toolName);
@@ -246,7 +266,7 @@ async function executeSkillTool(
     skillPath: skill.path,
     script: skillTool.script_path,
     args: scriptArgs,
-    workingDir: null,
+    workingDir,
     env: null,
     timeoutMs: null,
     ...(expectedHash ? { expectedHash } : {}),
@@ -458,7 +478,7 @@ export async function executeToolCall(
           skillPath: skill.path,
           script,
           args: scriptArgs,
-          workingDir: null,
+          workingDir: skillScriptWorkingDir(scope, options),
           env: null,
           timeoutMs: null,
           ...(options?.expectedSkillScriptHash
@@ -760,7 +780,12 @@ export async function executeToolCall(
         }
         // Skill tool routing: skill__{skill}__{script}
         if (name.startsWith(SKILL_TOOL_PREFIX)) {
-          content = await executeSkillTool(name, args, options?.expectedSkillScriptHash);
+          content = await executeSkillTool(
+            name,
+            args,
+            options?.expectedSkillScriptHash,
+            skillScriptWorkingDir(scope, options),
+          );
           break;
         }
         throw new Error(`Unknown tool: ${name}`);

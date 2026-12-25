@@ -5,10 +5,19 @@ import { cn } from '@/lib/utils';
 import { useEditorStore } from '@/stores/editor-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { handleLinkNavigation } from '@/lib/link-utils';
+import { GuardedImage } from '@/components/GuardedImage';
 
 interface MarkdownContentProps {
   content: string;
   className?: string;
+  /**
+   * What to do with an image that is not on this machine. The default,
+   * `'ask'`, is for model and agent output: nothing is fetched until the user
+   * asks (see `GuardedImage`). `'load'` is ONLY for a document of the user's
+   * own that is being previewed, which shows its images as the editor does.
+   * Never pass it for anything a model wrote.
+   */
+  remoteImages?: 'ask' | 'load';
 }
 
 // Resolve workspace roots + openTab at click time via getState() rather than
@@ -34,7 +43,7 @@ async function handleLinkClick(e: React.MouseEvent<HTMLAnchorElement>, href: str
 // nothing render-scoped — safe to share a single instance across all renders.
 const REMARK_PLUGINS = [remarkGfm];
 
-const MARKDOWN_COMPONENTS: Components = {
+const DOCUMENT_COMPONENTS: Components = {
   a: ({ href, children, ...props }) => (
     <a
       {...props}
@@ -47,7 +56,17 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 };
 
-function MarkdownContentImpl({ content, className }: MarkdownContentProps) {
+const MARKDOWN_COMPONENTS: Components = {
+  ...DOCUMENT_COMPONENTS,
+  // What this component renders is mostly model and agent output, and showing
+  // it must not make a network request: react-markdown's default `<img>`
+  // fetched a remote image as soon as the message appeared. `GuardedImage`
+  // holds a remote image back until the user asks for it. `node` is
+  // react-markdown's own prop and is not passed on.
+  img: ({ node, ...props }) => <GuardedImage {...props} />,
+};
+
+function MarkdownContentImpl({ content, className, remoteImages = 'ask' }: MarkdownContentProps) {
   return (
     <div
       className={cn(
@@ -55,15 +74,18 @@ function MarkdownContentImpl({ content, className }: MarkdownContentProps) {
         className,
       )}
     >
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        components={remoteImages === 'load' ? DOCUMENT_COMPONENTS : MARKDOWN_COMPONENTS}
+      >
         {content}
       </ReactMarkdown>
     </div>
   );
 }
 
-// Memoized on (content, className): markdown parsing via ReactMarkdown is the
-// hot cost in the chat list. Without this, every chat-store change (e.g. the
+// Memoized on its props (content, className, remoteImages): markdown parsing
+// via ReactMarkdown is the hot cost in the chat list. Without this, every chat-store change (e.g. the
 // isLoading toggle at the start/end of a send, or a single message streaming)
 // re-rendered ALL rendered messages and re-parsed each one's full markdown.
 // Now an instance only re-parses when its own `content` actually changes — the

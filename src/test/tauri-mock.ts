@@ -145,6 +145,10 @@ export function registerDefaultHandlers(): void {
   setMockInvokeHandler('allow_asset_dir', () => undefined);
   setMockInvokeHandler('mark_self_write', () => undefined);
   setMockInvokeHandler('clear_self_write', () => undefined);
+  setMockInvokeHandler('stash_unsaved_document', () => undefined);
+  setMockInvokeHandler('clear_unsaved_document', () => undefined);
+  setMockInvokeHandler('recover_unsaved_document', () => null);
+  setMockInvokeHandler('trash_path', () => undefined);
   setMockInvokeHandler('trash_paths', () => []);
   setMockInvokeHandler('open_folder_dialog', () => null);
   setMockInvokeHandler('get_credential', () => null);

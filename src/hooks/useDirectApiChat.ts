@@ -13,6 +13,7 @@ import type { ResolvedCredentials } from '@/lib/ai/credentials';
 import { executeToolCall, isKnowledgeSkillCall, isSkillScriptTool, resolveSkillScriptTarget } from '@/lib/tool-executor';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { resolveMcpTool, mcpPermissionKey } from '@/lib/mcp/chat-tools';
+import { approvalScope, rememberToolAlways, rememberSkillScriptAlways } from '@/lib/ai/approval-scope';
 import { tauriApi } from '@/lib/tauri';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -463,8 +464,7 @@ export function useDirectApiChat({
             // auto-allow so even read-only/built-in tools prompt every time.
             const requireAll = useSettingsStore.getState().requireAllToolConfirmations;
             // Skill scripts are approved per SCRIPT CONTENT, never per tool
-            // name. The name-only check below treats a `null` scope as a
-            // wildcard, so one "Always" on `execute_skill_script` (or on a
+            // name. A name-only "Always" on `execute_skill_script` (or on a
             // generated `skill__…` tool) used to allow every skill and script
             // from then on — including ones written to the skills folder
             // later (audit 2026-11-22 §6). They go through the same
@@ -493,10 +493,17 @@ export function useDirectApiChat({
             const mcpTarget = isMcpTool ? resolveMcpTool(call.name, mcpScopePaths) : null;
             const mcpKey = mcpTarget ? mcpPermissionKey(mcpTarget) : null;
             const permissionConnectionId = effectiveConnection?.id ?? resolved.connectionId ?? null;
+            // Where an "Allow always" for a built-in tool or a skill script
+            // applies: this turn's connection and the project of the
+            // conversation that owns the send. Looked up and stored with the
+            // same pair. Both used to be `null`, which the store reads as
+            // "any": a grant given in one project under one connection
+            // approved the tool in every project under every connection.
+            const grantScope = approvalScope(permissionConnectionId, mcpScopePaths);
             const isKnowledgeAsk = !isMcpTool && !isSkillScript && isKnowledgeAskTool(call.name);
             const rawTier = isSkillScript
               ? (scriptTarget && scriptHash
-                  ? usePermissionStore.getState().isSkillScriptAllowed(scriptTarget.skillName, null, null, scriptHash)
+                  ? usePermissionStore.getState().isSkillScriptAllowed(scriptTarget.skillName, grantScope.connectionId, grantScope.projectRoot, scriptHash)
                   : 'none')
               : mcpTarget && mcpKey
                 ? usePermissionStore.getState().isToolAllowed(mcpKey, permissionConnectionId, mcpTarget.projectRoot)
@@ -505,7 +512,7 @@ export function useDirectApiChat({
                 // connection is the one this turn's stream goes to.
                 : isKnowledgeAsk
                   ? knowledgeAskTier(resolved.connectionId)
-                  : usePermissionStore.getState().isToolAllowed(call.name, null, null);
+                  : usePermissionStore.getState().isToolAllowed(call.name, grantScope.connectionId, grantScope.projectRoot);
             // An `mcp__…` name that resolves to no server has nothing to
             // approve: no card, and execution reports the error to the model.
             const mcpUnresolved = isMcpTool && !mcpTarget;
@@ -588,7 +595,7 @@ export function useDirectApiChat({
                   if (decision === 'session') {
                     usePermissionStore.getState().allowSkillScriptSession(scriptTarget.skillName);
                   } else if (decision === 'always') {
-                    usePermissionStore.getState().allowSkillScriptAlways(scriptTarget.skillName, null, null, scriptHash);
+                    rememberSkillScriptAlways(scriptTarget.skillName, grantScope, scriptHash);
                   }
                 }
               } else if (mcpTarget && mcpKey) {
@@ -604,7 +611,7 @@ export function useDirectApiChat({
               } else if (decision === 'session') {
                 usePermissionStore.getState().allowToolSession(call.name);
               } else if (decision === 'always') {
-                usePermissionStore.getState().allowToolAlways(call.name, null, null);
+                rememberToolAlways(call.name, grantScope);
               }
               // 'allow' = once, no persistence
             }
@@ -640,7 +647,11 @@ export function useDirectApiChat({
               timestamp: Date.now(),
             } as ToolCallSegment, conversationId);
 
-            const scopeRoots = opts?.sandboxPaths ?? selectProjectPaths(useChatStore.getState());
+            // The project of the conversation that owns this turn, the one
+            // the approval above was looked up for. Not the conversation in
+            // the foreground: the user may have opened another one while
+            // this turn was running.
+            const scopeRoots = mcpScopePaths;
             const scopeHomeDir = useSettingsStore.getState().homeDir ?? '';
             const result = await executeToolCall(call.id, call.name, call.arguments, {
               projectRoots: scopeRoots,

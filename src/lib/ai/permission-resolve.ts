@@ -30,8 +30,10 @@ function approveAcpRequest(req: PermissionRequest): void {
 
 /**
  * Resolve an ACP permission request at the given tier. Mirrors `PermissionCard`:
- * `session`/`always` persist the tool kind and clear every pending request of
- * that kind; `deny` responds with no option and posts a denial message.
+ * `session` remembers the tool kind and clears every pending request of that
+ * kind; `always` persists it for the request's connection and project and
+ * clears the pending requests of that kind in the same scope; `deny` responds
+ * with no option and posts a denial message.
  *
  * @param denyLabel Friendly tool label for the denial chat message.
  */
@@ -51,12 +53,35 @@ export function resolveAcpPermission(
         approveAcpRequest(req);
       }
       return;
-    case 'always':
-      store.allowAlways(request.toolKind, null, null);
-      for (const req of usePermissionStore.getState().requests.filter((r) => r.toolKind === request.toolKind)) {
-        approveAcpRequest(req);
+    case 'always': {
+      // Stored with the scope the request was checked under (its agent's
+      // connection and its conversation's project), so the grant applies
+      // there and nowhere else. It used to be stored with no scope, which
+      // the store reads as "any": one click approved the tool kind in every
+      // project and for every agent.
+      const connectionId = request.connectionId ?? null;
+      const projectRoot = request.projectRoot ?? null;
+      if (!connectionId || !projectRoot) {
+        // No scope to store it under. Nothing is persisted without one: the
+        // answer holds for this session, as "Allow for session" would.
+        store.allowSession(request.toolKind);
+        for (const req of store.requests.filter((r) => r.toolKind === request.toolKind)) {
+          approveAcpRequest(req);
+        }
+        return;
       }
+      store.allowAlways(request.toolKind, connectionId, projectRoot);
+      // Only the waiting requests this grant covers: a card of the same tool
+      // kind in another project, or for another agent, stays up.
+      const covered = usePermissionStore.getState().requests.filter(
+        (r) =>
+          r.toolKind === request.toolKind &&
+          (r.connectionId ?? null) === connectionId &&
+          (r.projectRoot ?? null) === projectRoot,
+      );
+      for (const req of covered) approveAcpRequest(req);
       return;
+    }
     case 'deny':
       invoke('acp_permission_respond', {
         instanceId: request.instanceId,

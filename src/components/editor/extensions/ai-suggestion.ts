@@ -5,6 +5,7 @@ import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import DOMPurify from 'dompurify';
 import { parseMarkdownToHtmlFull } from '@/lib/pm-replace';
+import { sanitizeModelPreviewHtml } from '@/lib/remote-image-guard';
 
 export interface AISuggestion {
   from: number;
@@ -126,7 +127,9 @@ function createDiffDecorations(
       newText.className = 'ai-suggestion-insert';
       const parsedHtml = parseMarkdownToHtmlFull(editor, suggestion.suggestedText);
       if (parsedHtml) {
-        newText.innerHTML = DOMPurify.sanitize(parsedHtml);
+        // Shown before the user accepts: it must not fetch anything (a
+        // remote image in the suggested text would load at once).
+        newText.innerHTML = sanitizeModelPreviewHtml(parsedHtml);
       } else {
         newText.textContent = suggestion.suggestedText;
       }

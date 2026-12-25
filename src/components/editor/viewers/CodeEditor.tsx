@@ -9,10 +9,11 @@ import {
   rectangularSelection,
 } from "@codemirror/view";
 import { EditorState, Compartment } from "@codemirror/state";
-import { defaultKeymap, indentWithTab, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, indentWithTab, historyKeymap } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches, openSearchPanel } from "@codemirror/search";
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput } from "@codemirror/language";
 import { notesageCodeExtensions } from "../codemirror-theme";
+import { resettableHistory } from "../codemirror-load";
 import { loadLanguage, getLanguageName, getExtension } from "@/lib/codemirror-languages";
 import { ViewerToolbarPill } from "./ViewerToolbarPill";
 
@@ -41,6 +42,8 @@ export function CodeEditor({
   const onSaveRef = useRef(saveFileWithContent);
   const settingContent = useRef(false);
   const languageCompartment = useRef(new Compartment());
+  // Undo history that a load can start afresh (see `codemirror-load.ts`).
+  const undoHistory = useRef(resettableHistory());
   const currentTabId = useRef(tabId);
 
   // Keep refs in sync
@@ -88,7 +91,7 @@ export function CodeEditor({
         bracketMatching(),
         indentOnInput(),
         foldGutter(),
-        history(),
+        undoHistory.current.extension,
         highlightSelectionMatches(),
         languageCompartment.current.of([]),
         keymap.of([
@@ -151,7 +154,8 @@ export function CodeEditor({
     if (!view) return;
 
     // If the tab changed, reload the language
-    if (currentTabId.current !== tabId) {
+    const fileChanged = currentTabId.current !== tabId;
+    if (fileChanged) {
       currentTabId.current = tabId;
       const ext = getExtension(fileName);
       if (ext) {
@@ -167,15 +171,15 @@ export function CodeEditor({
 
     const currentContent = view.state.doc.toString();
     if (currentContent !== content) {
+      // A load, not an edit: ⌘Z must not go back past it — this one editor
+      // serves every code file, so "back" is the previous file's text.
       settingContent.current = true;
-      view.dispatch({
-        changes: {
-          from: 0,
-          to: view.state.doc.length,
-          insert: content,
-        },
-      });
+      undoHistory.current.load(view, content);
       settingContent.current = false;
+    } else if (fileChanged) {
+      // Same text under another file: nothing to load, but the undo steps
+      // still belong to the file that was open before.
+      undoHistory.current.reset(view);
     }
   }, [content, tabId, fileName]);
 

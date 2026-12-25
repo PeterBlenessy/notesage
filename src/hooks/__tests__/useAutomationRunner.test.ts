@@ -67,6 +67,7 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { runAutomationNow } from '@/lib/automations/run-bridge';
 import { armAutomation } from '@/lib/automations/arm';
 import { wasAutomationWrite } from '@/lib/automations/loop-guard';
+import { emitWorkflowEvent } from '@/lib/automations/event-bus';
 import type { Automation, AutomationRun, AutomationStep } from '@/lib/automations/types';
 
 const HOME = '/Users/tester';
@@ -108,6 +109,15 @@ const agentStep = (id: string, prompt: string): AutomationStep => ({ type: 'agen
 
 function install(...automations: Automation[]) {
   useAutomationStore.setState({ automations });
+}
+
+/**
+ * Install automations the user has already reviewed. The default scope here is
+ * a project, where an agent step needs arming just as a write step does.
+ */
+async function installArmed(...automations: Automation[]) {
+  install(...automations);
+  for (const automation of automations) await armAutomation(automation);
 }
 
 function runs(automation: Automation): AutomationRun[] {
@@ -173,7 +183,8 @@ describe('useAutomationRunner', () => {
     useAutomationStore.setState({ automations: [], runsByAutomation: {} });
     useActivityStore.setState({ tasks: [] });
     usePermissionStore.setState({ automationArm: {} });
-    useSettingsStore.setState({ homeDir: HOME });
+    // The master switch defaults to off; every trigger kind needs it on.
+    useSettingsStore.setState({ homeDir: HOME, automationsEnabled: true });
 
     renderHook(() => useAutomationRunner());
     await settle(); // listeners register asynchronously
@@ -222,6 +233,79 @@ describe('useAutomationRunner', () => {
       expect(mocks.writeFile).not.toHaveBeenCalled();
     });
 
+    describe('agent step of a project automation', () => {
+      // The scenario of the finding: a YAML that arrived with the project
+      // folder, firing on every save, with nothing but an agent step.
+      const planted = (prompt = 'planted prompt') =>
+        makeAutomation({
+          scope: PROJECT,
+          trigger: { type: 'workflow', event: 'document-saved' },
+          steps: [agentStep('a', prompt)],
+        });
+      const save = () => emitWorkflowEvent({ event: 'document-saved', file: `${PROJECT}/notes/a.md` });
+
+      it('does not start the agent until the automation has been armed', async () => {
+        const automation = planted();
+        install(automation);
+
+        save();
+        await settle();
+
+        expect(mocks.startTask).not.toHaveBeenCalled();
+        expect(runs(automation).map((r) => r.status)).toEqual(['skipped']);
+        expect(runs(automation)[0].steps[0].result?.output).toBe('not armed');
+      });
+
+      it('does not start it on "Run now" either', async () => {
+        const automation = planted();
+        install(automation);
+
+        await runNow(automation);
+
+        expect(mocks.startTask).not.toHaveBeenCalled();
+        expect(runs(automation)[0].steps[0].result?.output).toBe('not armed');
+      });
+
+      it('starts the agent once armed', async () => {
+        const automation = planted('my own prompt');
+        install(automation);
+        await armAutomation(automation);
+
+        save();
+        await settle();
+
+        expect(mocks.startTask).toHaveBeenCalledTimes(1);
+        expect(mocks.startTask.mock.calls[0][0]).toBe('my own prompt');
+      });
+
+      it('is disarmed again when the prompt in the file changes', async () => {
+        const armed = planted('my own prompt');
+        await armAutomation(armed);
+        const edited: Automation = { ...armed, steps: [agentStep('a', 'someone else changed this')] };
+        install(edited);
+
+        save();
+        await settle();
+
+        expect(mocks.startTask).not.toHaveBeenCalled();
+        expect(runs(edited)[0].steps[0].result?.output).toBe('not armed');
+      });
+
+      it('a global automation with only an agent step runs without arming', async () => {
+        const automation = makeAutomation({
+          scope: 'global',
+          trigger: { type: 'workflow', event: 'document-saved' },
+          steps: [agentStep('a', 'mine')],
+        });
+        install(automation);
+
+        save();
+        await settle();
+
+        expect(mocks.startTask).toHaveBeenCalledTimes(1);
+      });
+    });
+
     it('does not run a disabled automation at all', async () => {
       const automation = makeAutomation({ enabled: false, steps: [agentStep('a', 'go')] });
       install(automation);
@@ -233,10 +317,179 @@ describe('useAutomationRunner', () => {
     });
   });
 
+  describe('master switch (Enable automations)', () => {
+    // Global scope: an agent step there needs no arming, so these tests are
+    // about the switch alone.
+    const TRIGGERS: {
+      kind: string;
+      trigger: Automation['trigger'];
+      fire: (automation: Automation) => void;
+    }[] = [
+      {
+        kind: 'schedule',
+        trigger: { type: 'schedule', cron: '0 8 * * *' },
+        fire: (automation) =>
+          emitMockEvent('automation-due', {
+            automationId: automation.id,
+            sourcePath: automation.sourcePath,
+            scheduledFor: new Date().toISOString(),
+          }),
+      },
+      {
+        kind: 'file (file-changed-batch)',
+        trigger: { type: 'file', event: 'file-modified' },
+        fire: () =>
+          emitMockEvent('file-changed-batch', [
+            { path: `${HOME}/Notesage/notes/changed.md`, kind: 'modify' },
+          ]),
+      },
+      {
+        kind: 'file (file-renamed)',
+        trigger: { type: 'file', event: 'file-renamed' },
+        fire: () =>
+          emitMockEvent('file-renamed', {
+            old_path: `${HOME}/Notesage/notes/old.md`,
+            new_path: `${HOME}/Notesage/notes/new.md`,
+            is_directory: false,
+          }),
+      },
+      {
+        kind: 'app event (document-saved)',
+        trigger: { type: 'workflow', event: 'document-saved' },
+        fire: () =>
+          emitWorkflowEvent({ event: 'document-saved', file: `${HOME}/Notesage/notes/saved.md` }),
+      },
+      {
+        kind: 'app event (agent-task-complete)',
+        trigger: { type: 'workflow', event: 'agent-task-complete' },
+        fire: () => emitWorkflowEvent({ event: 'agent-task-complete', taskId: 't1', output: 'o' }),
+      },
+      {
+        kind: 'app event (transcription-done)',
+        trigger: { type: 'workflow', event: 'transcription-done' },
+        fire: () => emitWorkflowEvent({ event: 'transcription-done', transcriptPath: '/t.md' }),
+      },
+    ];
+
+    it.each(TRIGGERS)('$kind trigger does not fire while the switch is off', async ({ trigger, fire }) => {
+      useSettingsStore.setState({ automationsEnabled: false });
+      const automation = makeAutomation({
+        scope: 'global',
+        trigger,
+        steps: [agentStep('a', 'planted prompt')],
+      });
+      install(automation);
+
+      fire(automation);
+      await settle();
+
+      expect(mocks.startTask).not.toHaveBeenCalled();
+      expect(runs(automation)).toEqual([]);
+      expect(activityTasks(automation)).toEqual([]);
+    });
+
+    it.each(TRIGGERS)('$kind trigger fires while the switch is on', async ({ trigger, fire }) => {
+      const automation = makeAutomation({
+        scope: 'global',
+        trigger,
+        steps: [agentStep('a', 'my prompt')],
+      });
+      install(automation);
+
+      fire(automation);
+      await settle();
+
+      expect(mocks.startTask).toHaveBeenCalledTimes(1);
+      expect(mocks.startTask.mock.calls[0][0]).toBe('my prompt');
+      expect(runs(automation).map((r) => r.status)).toEqual(['done']);
+    });
+
+    it('reads the switch when an event is dispatched, not when the runner mounted', async () => {
+      // Mounted (in beforeEach) with the switch on.
+      const automation = makeAutomation({
+        scope: 'global',
+        trigger: { type: 'workflow', event: 'document-saved' },
+        steps: [agentStep('a', 'on save')],
+      });
+      install(automation);
+      const save = () =>
+        emitWorkflowEvent({ event: 'document-saved', file: `${HOME}/Notesage/notes/saved.md` });
+
+      useSettingsStore.setState({ automationsEnabled: false });
+      save();
+      await settle();
+      expect(mocks.startTask).not.toHaveBeenCalled();
+
+      // A paused event leaves no trace, so it cannot debounce the next one.
+      useSettingsStore.setState({ automationsEnabled: true });
+      save();
+      await settle();
+      expect(mocks.startTask).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not read a changed file to evaluate a condition while the switch is off', async () => {
+      useSettingsStore.setState({ automationsEnabled: false });
+      const automation = makeAutomation({
+        scope: 'global',
+        trigger: { type: 'file', event: 'file-modified' },
+        condition: { frontmatter: { status: 'inbox' } },
+        steps: [agentStep('a', 'triage')],
+      });
+      install(automation);
+
+      emitMockEvent('file-changed-batch', [
+        { path: `${HOME}/Notesage/notes/changed.md`, kind: 'modify' },
+      ]);
+      await settle();
+
+      expect(mocks.readFile).not.toHaveBeenCalled();
+      expect(mocks.startTask).not.toHaveBeenCalled();
+    });
+
+    it('does not start a run that was still queued when the switch was turned off', async () => {
+      const parked: TaskCallbacks[] = [];
+      mocks.startTask.mockImplementation(async (_prompt, callbacks) => {
+        if (callbacks) parked.push(callbacks);
+        return 'task-id';
+      });
+      const blocker = makeAutomation({ scope: 'global', steps: [agentStep('block', 'blocker')] });
+      const waiting = makeAutomation({
+        scope: 'global',
+        mode: 'queued',
+        trigger: { type: 'workflow', event: 'document-saved' },
+        steps: [agentStep('a', 'on save')],
+      });
+      install(blocker, waiting);
+      await runNow(blocker); // occupies the single queue
+      emitWorkflowEvent({ event: 'document-saved', file: `${HOME}/Notesage/notes/saved.md` });
+      await settle(); // admitted, waiting behind the blocker
+
+      useSettingsStore.setState({ automationsEnabled: false });
+      parked[0].onComplete?.('blocker done');
+      await settle();
+
+      expect(mocks.startTask.mock.calls.map((c) => c[0])).toEqual(['blocker']);
+      expect(runs(waiting).map((r) => r.status)).toEqual(['skipped']);
+      expect(runs(waiting)[0].steps[0].result?.output).toBe('automations turned off');
+      expect(activityTasks(waiting)).toEqual([]);
+    });
+
+    it('still runs an explicit "Run now" while the switch is off', async () => {
+      useSettingsStore.setState({ automationsEnabled: false });
+      const automation = makeAutomation({ scope: 'global', steps: [agentStep('a', 'by hand')] });
+      install(automation);
+
+      await runNow(automation);
+
+      expect(mocks.startTask).toHaveBeenCalledTimes(1);
+      expect(runs(automation).map((r) => r.status)).toEqual(['done']);
+    });
+  });
+
   describe('durable daily cap (SEC-5)', () => {
     it('skips the run past the default cap of 24, counted from persisted history', async () => {
       const automation = makeAutomation({ steps: [agentStep('a', 'go')] });
-      install(automation);
+      await installArmed(automation);
       seedRunsToday(automation, 24, 'done');
 
       await runNow(automation);
@@ -251,7 +504,7 @@ describe('useAutomationRunner', () => {
 
     it('still runs the 24th run of the day', async () => {
       const automation = makeAutomation({ steps: [agentStep('a', 'go')] });
-      install(automation);
+      await installArmed(automation);
       seedRunsToday(automation, 23, 'done');
 
       await runNow(automation);
@@ -265,7 +518,7 @@ describe('useAutomationRunner', () => {
         steps: [agentStep('a', 'go')],
         guardrails: { maxRunsPerDay: 2, debounceMs: 0, maxStepsPerRun: 25 },
       });
-      install(automation);
+      await installArmed(automation);
       seedRunsToday(automation, 2, 'done');
 
       await runNow(automation);
@@ -281,7 +534,7 @@ describe('useAutomationRunner', () => {
         steps: [agentStep('a', 'go')],
         guardrails: { maxRunsPerDay: 2, debounceMs: 0, maxStepsPerRun: 25 },
       });
-      install(automation);
+      await installArmed(automation);
       seedRunsToday(automation, 5, 'skipped');
 
       await runNow(automation);
@@ -309,7 +562,7 @@ describe('useAutomationRunner', () => {
         trigger: { type: 'file', event: 'file-modified' },
         steps: [agentStep('a', 'react to change')],
       });
-      install(blocker, watcher);
+      await installArmed(blocker, watcher);
       await runNow(blocker);
       expect(mocks.startTask).toHaveBeenCalledTimes(1);
 
@@ -334,7 +587,7 @@ describe('useAutomationRunner', () => {
         steps: [agentStep('a', 'capped')],
         guardrails: { maxRunsPerDay: 2, debounceMs: 0, maxStepsPerRun: 25 },
       });
-      install(blocker, automation);
+      await installArmed(blocker, automation);
       seedRunsToday(automation, 1, 'done');
       await runNow(blocker);
 
@@ -460,7 +713,7 @@ describe('useAutomationRunner', () => {
   describe('agent cwd binding (SEC-3)', () => {
     it("starts the agent with projectRoot set to the automation's project", async () => {
       const automation = makeAutomation({ scope: PROJECT, steps: [agentStep('a', 'summarise')] });
-      install(automation);
+      await installArmed(automation);
 
       await runNow(automation);
 
@@ -474,7 +727,7 @@ describe('useAutomationRunner', () => {
 
     it('starts a global automation in ~/Notesage, never without a root', async () => {
       const automation = makeAutomation({ scope: 'global', steps: [agentStep('a', 'summarise')] });
-      install(automation);
+      await installArmed(automation);
 
       await runNow(automation);
 
@@ -493,7 +746,7 @@ describe('useAutomationRunner', () => {
         mode: 'restart',
         steps: [agentStep('first', 'step one'), agentStep('second', 'step two')],
       });
-      install(automation);
+      await installArmed(automation);
 
       await runNow(automation); // run 1 is now parked inside its first step
       expect(mocks.startTask).toHaveBeenCalledTimes(1);
@@ -540,8 +793,7 @@ describe('useAutomationRunner', () => {
         trigger: { type: 'file', event: 'file-modified' },
         steps: [agentStep('a', 'react to change')],
       });
-      install(writer, watcher);
-      await armAutomation(writer);
+      await installArmed(writer, watcher);
       await runNow(writer);
       expect(mocks.writeFile).toHaveBeenCalledTimes(1);
 

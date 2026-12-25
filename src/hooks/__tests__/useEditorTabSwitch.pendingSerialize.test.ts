@@ -25,6 +25,7 @@ import { Markdown } from "tiptap-markdown";
 import { EditorState } from "@tiptap/pm/state";
 import { useEditorStore, type Tab } from "@/stores/editor-store";
 import { useEditorTabSwitch } from "@/hooks/useEditorTabSwitch";
+import { applyEditorUpdate } from "@/lib/editor-update";
 import {
   SERIALIZE_DEBOUNCE_MS,
   flushPendingSerialize,
@@ -75,13 +76,8 @@ function storeTab(id: string): Tab | undefined {
   return useEditorStore.getState().openDocuments.find((t) => t.id === id);
 }
 
-/** Mirrors `handleUpdate` in Editor.tsx: write under the id the edit carries. */
-function handleUpdate(content: string, documentId: string | null): void {
-  if (!documentId) return;
-  const tab = storeTab(documentId);
-  if (!tab) return;
-  useEditorStore.getState().updateTabContent(tab.id, content, content !== tab.content);
-}
+/** The editor's own update handler (Editor.tsx passes this same function). */
+const handleUpdate = applyEditorUpdate;
 
 interface Harness {
   editor: Editor;

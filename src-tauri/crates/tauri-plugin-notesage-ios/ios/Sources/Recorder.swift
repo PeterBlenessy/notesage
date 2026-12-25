@@ -35,6 +35,20 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
 
     private(set) var state: State = .idle
     private(set) var interrupted = false
+    /// Is the recording paused because an interruption paused it WHILE IT WAS
+    /// RUNNING, with that interruption still in progress? Only then may its
+    /// end resume — the same rule as `interruptedWhilePlaying` in
+    /// `SpeechPlayer` and `AudioPlayer`.
+    ///
+    /// Not `interrupted`: that one is the island's label (*Paused — call
+    /// ended · Resume*) and deliberately outlives the interruption, until
+    /// someone resumes. This is the permission to resume, and it is spent at
+    /// the end of the interruption that set it — otherwise a recording iOS
+    /// declined to resume, and the user then left paused, would start again
+    /// by itself when the NEXT call ended. Main-thread only, like `state` and
+    /// `interrupted`: the observers run on the main queue and every control
+    /// call arrives there.
+    private var interruptedWhileRecording = false
     private var recorder: AVAudioRecorder?
     private var stagingDir: URL?
     private var startedAt: Date?
@@ -367,6 +381,7 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
         startedAt = Date()
         self.language = language
         interrupted = false
+        interruptedWhileRecording = false
         state = .recording
         installObservers()
         startTick()
@@ -377,6 +392,12 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
     }
 
     func pause() {
+        // A pause somebody ASKS for is theirs, and the end of a call must not
+        // undo it. Ahead of the guard on purpose: asked for while a call
+        // already has the recording paused (a headset, the lock screen), the
+        // guard returns — and that is exactly the pause that has to stick.
+        // The interruption observer sets the flag again after calling this.
+        interruptedWhileRecording = false
         guard state == .recording, let recorder else { return }
         recorder.pause()
         state = .paused
@@ -388,6 +409,11 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
         guard state == .paused, let recorder else { return }
         interrupted = false
         guard recorder.record() else { return }
+        // Running again, whoever asked: no interruption is the reason it is
+        // paused any more. Only once it HAS started — a resume refused in the
+        // middle of a call leaves the recording paused by that call, whose
+        // end may still bring it back.
+        interruptedWhileRecording = false
         state = .recording
         updateNowPlaying()
         emit(["event": "resumed"])
@@ -400,6 +426,10 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
             throw RecorderError.notRecording
         }
         state = .finalizing
+        // Nothing is paused once it is stopped; neither flag may outlive the
+        // recording it described.
+        interrupted = false
+        interruptedWhileRecording = false
         let duration = recorder.currentTime
         recorder.stop()
         stopTick()
@@ -676,17 +706,35 @@ final class Recorder: NSObject, AVAudioRecorderDelegate {
             case .began:
                 // A call. Pause, and say so — the user is told the recording
                 // paused rather than left guessing.
-                if self.state == .recording {
+                let wasRecording = self.state == .recording
+                if wasRecording {
                     self.pause()
                     self.interrupted = true
                     self.emit(["event": "interrupted", "reason": "began"])
                 }
+                // Remember whether THIS interruption is what paused it — set
+                // after the pause above, which clears the flag like any other
+                // pause. False when the recording was already paused, by the
+                // user or by an earlier interruption iOS did not resume, so
+                // that the end of this one leaves it alone.
+                self.interruptedWhileRecording = wasRecording
             case .ended:
                 let raw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                if AVAudioSession.InterruptionOptions(rawValue: raw).contains(.shouldResume), self.state == .paused {
-                    self.resume()
-                } else if self.state == .paused {
-                    self.emit(["event": "interrupted", "reason": "ended"])
+                // Only a recording this interruption paused. One the user
+                // paused on purpose is `.paused` as well, and resuming on the
+                // state alone put a live microphone back on a conversation
+                // they had deliberately stopped recording, the moment a call,
+                // Siri or an alarm ended.
+                let pausedByInterruption = self.interruptedWhileRecording && self.state == .paused
+                // Spent either way: the interruption is over, and its
+                // permission to resume does not carry to the next one.
+                self.interruptedWhileRecording = false
+                if pausedByInterruption {
+                    if AVAudioSession.InterruptionOptions(rawValue: raw).contains(.shouldResume) {
+                        self.resume()
+                    } else {
+                        self.emit(["event": "interrupted", "reason": "ended"])
+                    }
                 }
             @unknown default:
                 break

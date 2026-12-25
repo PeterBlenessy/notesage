@@ -4,7 +4,7 @@ import '@/test/tauri-mock';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { renderWithProviders, screen, fireEvent, within, act } from '@/test/component-harness';
 import { ApprovalsSettings } from '@/components/settings/ApprovalsSettings';
-import { usePermissionStore } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE } from '@/stores/permission-store';
 import { useConnectionsStore } from '@/stores/connections-store';
 import type { Connection } from '@/lib/ai/connections';
 
@@ -322,5 +322,33 @@ describe('ApprovalsSettings', () => {
     expect(state.toolCallAlways.find((a) => a.projectRoot === '/work/projB')).toBeDefined();
     // projA domain bucket removed; global bucket preserved
     expect(state.domainAlwaysAllowed['conn-claude']).toEqual({ global: ['api.github.com'] });
+  });
+
+  // An "Allow always" given in a chat with no project is stored under a
+  // scope of its own. It is not a path and not "any".
+  it('lists an approval given with no project as "No project", and can revoke it', () => {
+    seedConnections();
+    usePermissionStore.setState({
+      toolCallAlways: [
+        { toolName: 'write_file', connectionId: 'conn-claude', projectRoot: NO_PROJECT_SCOPE, grantedAt: 1 },
+        { toolName: 'bash', connectionId: 'conn-claude', projectRoot: '/work/projA', grantedAt: 2 },
+      ],
+    });
+
+    renderWithProviders(<ApprovalsSettings />);
+
+    expect(screen.getByText('No project')).toBeTruthy();
+    expect(screen.queryByText(NO_PROJECT_SCOPE)).toBeNull();
+    // Scoped, so not flagged as a broad legacy approval.
+    expect(screen.queryByText(/legacy, broad/i)).toBeNull();
+
+    const bulk = screen.getByRole('button', { name: /revoke all for chats with no project selected/i });
+    expect(bulk.textContent).toContain('No project');
+    act(() => {
+      fireEvent.click(bulk);
+    });
+
+    const state = usePermissionStore.getState();
+    expect(state.toolCallAlways.map((a) => a.toolName)).toEqual(['bash']);
   });
 });

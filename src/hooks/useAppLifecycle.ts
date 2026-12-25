@@ -28,6 +28,8 @@ import { stopTaskAgent } from "@/hooks/useAgentTaskOperations";
 import { recoverOrphanRecordings } from "@/hooks/useMeetingRecording";
 import { emitCmdBarEvent } from "@/lib/cmd-bar-events";
 import { toast } from "sonner";
+import { startUnsavedStash, recoverUnsavedFromBeforeReload } from "@/lib/unsaved-stash";
+import { saveThenReload } from "@/lib/save-before-exit";
 import { t } from '@/lib/i18n';
 
 /**
@@ -100,6 +102,11 @@ export function useAppLifecycle() {
     };
   }, []);
 
+  // --- Keep the backend holding the open document's unsaved text ---
+  // Quitting gives this WebView no turn to save; the backend writes what it
+  // holds when the app exits. See `lib/unsaved-stash.ts`.
+  useEffect(() => startUnsavedStash(), []);
+
   // --- Visibility-change wake handler ---
   const lastWakeCheckRef = useRef(0);
   useEffect(() => {
@@ -123,7 +130,8 @@ export function useAppLifecycle() {
       } catch {
         // Expected: backend may be unresponsive after sleep/wake — reload recovers
         log.info("lifecycle", "Ping failed or timed out, reloading WebView");
-        window.location.reload();
+        // The reload drops the editor's state: save what auto-save has not.
+        await saveThenReload();
         return;
       }
 
@@ -943,6 +951,11 @@ async function reloadTreesBody(progress: StartupProgress) {
 async function restorePersistedTabs() {
   const { persistedTabs, persistedActiveFilePath } = useEditorStore.getState();
   if (persistedTabs.length === 0) return;
+
+  // A WebView that was reloaded (not relaunched) may have left unsaved text
+  // with the backend. It is written to its file first, so that what is read
+  // below includes it.
+  await recoverUnsavedFromBeforeReload();
 
   // Phase 1: Create ALL tabs as placeholders in their persisted order so the
   // tab bar renders with correct ordering immediately. Then load the active

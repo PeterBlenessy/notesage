@@ -388,6 +388,54 @@ describe('executeToolCall', () => {
       expect(executeArgs).toBeDefined();
       expect(executeArgs).not.toHaveProperty('expectedHash');
     });
+
+    // The backend opens the script's sandbox on its working directory. It
+    // must be the conversation's project, never left for the backend to
+    // default (that default was the whole home directory).
+    it('runs the generic tool in the conversation project root', async () => {
+      await executeToolCall(
+        'call-w1',
+        'execute_skill_script',
+        { skill_name: 'my-skill', script: 'run.sh' },
+        { projectRoots: ['/Users/me/proj', '/Users/me/other'], homeDir: '/Users/me' },
+      );
+      expect(executeArgs).toMatchObject({ workingDir: '/Users/me/proj' });
+    });
+
+    it('runs a generated skill tool in the conversation project root', async () => {
+      await executeToolCall(
+        'call-w2',
+        'skill__my-skill__convert',
+        { args: ['a.md'] },
+        { projectRoots: ['/Users/me/proj'], homeDir: '/Users/me' },
+      );
+      expect(executeArgs).toMatchObject({ workingDir: '/Users/me/proj' });
+    });
+
+    it('uses the project scope from the options when the caller passes no scope', async () => {
+      await executeToolCall('call-w3', 'skill__my-skill__convert', { args: ['a.md'] }, undefined, {
+        mcpProjectPaths: ['/Users/me/proj'],
+      });
+      expect(executeArgs).toMatchObject({ workingDir: '/Users/me/proj' });
+      await executeToolCall(
+        'call-w4',
+        'execute_skill_script',
+        { skill_name: 'my-skill', script: 'run.sh' },
+        undefined,
+        { mcpProjectPaths: ['/Users/me/proj'] },
+      );
+      expect(executeArgs).toMatchObject({ workingDir: '/Users/me/proj' });
+    });
+
+    it('names no working directory when the conversation has no project', async () => {
+      await executeToolCall(
+        'call-w5',
+        'execute_skill_script',
+        { skill_name: 'my-skill', script: 'run.sh' },
+        { projectRoots: [], homeDir: '/Users/me' },
+      );
+      expect(executeArgs).toMatchObject({ workingDir: null });
+    });
   });
 
   // ---------------------------------------------------------------------------

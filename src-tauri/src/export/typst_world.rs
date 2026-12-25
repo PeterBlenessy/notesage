@@ -80,6 +80,19 @@ impl NotesageWorld {
         self.files.lock().unwrap().insert(id, Bytes::new(data));
     }
 
+    /// Remove a virtual binary file again.
+    pub fn remove_file(&self, path: &str) {
+        let id = FileId::new(None, VirtualPath::new(path));
+        self.files.lock().unwrap().remove(&id);
+    }
+
+    /// Replace the main source. Lets the same world (and its loaded fonts)
+    /// compile a throwaway source before the real document.
+    pub fn set_main_source(&self, content: String) {
+        let source = Source::new(self.main_id, content);
+        self.sources.lock().unwrap().insert(self.main_id, source);
+    }
+
     /// Compile the main source to a paged document.
     pub fn compile(&self) -> Result<PagedDocument, String> {
         let warned = typst::compile::<PagedDocument>(self);

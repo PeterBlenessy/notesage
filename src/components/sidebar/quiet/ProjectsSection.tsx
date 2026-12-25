@@ -17,17 +17,14 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceStore, type WorkspaceProject } from "@/stores/workspace-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useFileOperations } from "@/hooks/useFileOperations";
-import { parseFrontmatter } from "@/lib/frontmatter";
-import { getFileType, isBinaryFileType } from "@/lib/file-utils";
-import { setBinaryData } from "@/lib/binary-cache";
-import { tauriApi, type FileEntry } from "@/lib/tauri";
+import { openDocument } from "@/lib/open-document";
+import type { FileEntry } from "@/lib/tauri";
 import { FolderPeek, derivePeekChildren, type PeekChildren } from "./FolderPeek";
 import { FilePreview, isPreviewable } from "./FilePreview";
 import { subscribeToSidebarEvents } from "@/lib/sidebar-events";
@@ -165,39 +162,16 @@ function findEntryToOpen(
 }
 
 /**
- * Opens a file via `read_file`, routing through the parse-frontmatter /
- * openTab pipeline shared by the rest of the quiet sidebar. Shows a toast
- * on failure.
+ * Opens a file from the tree through `openDocument`, which saves the open
+ * document first and handles binary formats. Shows a toast on failure.
  *
- * Live-test 2026-04-25 — guard against binary file types (PDF, EPUB,
- * DOCX, images, etc.). The previous implementation always called the
- * UTF-8 `read_file` command, which crashes with "stream did not contain
- * valid UTF-8" on binary content. We now check `isBinaryFileType`
- * first and use `readBinaryFile` for those — matching the path
- * `useFileOperations.openFile` takes for the same case.
+ * This used to read the file and call `openTab` itself, which skipped the
+ * save: clicking another file within a second of typing dropped the text
+ * auto-save had not written yet.
  */
 async function openFileEntry(entry: FileEntry): Promise<void> {
   try {
-    const fileType = getFileType(entry.name);
-    if (fileType === "image" || isBinaryFileType(fileType)) {
-      if (isBinaryFileType(fileType)) {
-        const bytes = await tauriApi.readBinaryFile(entry.path);
-        setBinaryData(entry.path, new Uint8Array(bytes));
-      }
-      useEditorStore
-        .getState()
-        .openTab(entry.path, entry.name, "", null, fileType);
-      return;
-    }
-    const raw = await invoke<string>("read_file", { path: entry.path });
-    if (fileType === "markdown") {
-      const { frontmatter, content } = parseFrontmatter(raw);
-      useEditorStore
-        .getState()
-        .openTab(entry.path, entry.name, content, frontmatter, fileType);
-    } else {
-      useEditorStore.getState().openTab(entry.path, entry.name, raw, null, fileType);
-    }
+    await openDocument(entry.path, entry.name);
   } catch (error) {
     toast.error(`Failed to open file: ${String(error)}`);
   }
@@ -359,18 +333,7 @@ export function ProjectsSection({ onAdd, onAddExisting, filter }: ProjectsSectio
     const entry = findEntryToOpen(project.path, project.fileTree, recentFiles);
     if (!entry) return;
     try {
-      const raw = await invoke<string>("read_file", { path: entry.path });
-      const fileType = getFileType(entry.name);
-      if (fileType === "markdown") {
-        const { frontmatter, content } = parseFrontmatter(raw);
-        useEditorStore
-          .getState()
-          .openTab(entry.path, entry.name, content, frontmatter, fileType);
-      } else {
-        useEditorStore
-          .getState()
-          .openTab(entry.path, entry.name, raw, null, fileType);
-      }
+      await openDocument(entry.path, entry.name);
     } catch (error) {
       toast.error(`Failed to open project: ${String(error)}`);
     }

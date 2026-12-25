@@ -35,6 +35,15 @@ import type {
 } from '@/lib/automations/types';
 
 /**
+ * The "Enable automations" master switch, read from the store at the moment a
+ * trigger is dispatched — never captured at mount — so switching it off pauses
+ * schedule, file and app-event triggers at once. (The Rust scheduler reads its
+ * own copy for the cron tick; this is the gate for everything the frontend
+ * dispatches.)
+ */
+const automationsPaused = (): boolean => !useSettingsStore.getState().automationsEnabled;
+
+/**
  * The automations runtime. Mounted ONCE at the App root (the listeners must
  * outlive any panel — see MEMORY "always-mounted listeners"). Listens for
  * `automation-due` from the Rust scheduler and for `runAutomationNow` requests
@@ -164,6 +173,11 @@ export function useAutomationRunner() {
    try {
     if (!automation.enabled) return;
 
+    // Master switch: off pauses every trigger kind. The one thing that still
+    // runs is an explicit user request (Run now, Save & run, a pick in the
+    // missed-runs chooser) — those arrive with `manual: true`.
+    if (trigger.manual !== true && automationsPaused()) return;
+
     // Arm gate: a write/script step requires a content-pinned arm record that
     // matches the current definition (editing the automation auto-disarms it).
     if (needsArming(automation) && !(await isArmed(automation))) {
@@ -202,6 +216,13 @@ export function useAutomationRunner() {
       automation.sourcePath,
       automation.mode ?? 'single',
       async (signal) => {
+        // The job may have waited in the queue behind another run; the master
+        // switch is re-read here so a run admitted before it was turned off
+        // does not start afterwards.
+        if (trigger.manual !== true && automationsPaused()) {
+          recordSkipped(automation, trigger, 'automations turned off');
+          return;
+        }
         await executeRun(automation, trigger, signal);
       },
     );
@@ -252,6 +273,7 @@ export function useAutomationRunner() {
     };
     const handleFileEvent = async (file: string, event: FileEventName) => {
       try {
+        if (automationsPaused()) return; // master switch off — don't even read the file
         if (wasAutomationWrite(file)) return; // an automation's own write — don't re-fire
         const autos = useAutomationStore
           .getState()
@@ -292,6 +314,7 @@ export function useAutomationRunner() {
     // / transcription-done, delivered via the in-process event bus.
     const handleWorkflowEvent = async (e: WorkflowEvent) => {
       try {
+        if (automationsPaused()) return; // master switch off
         const autos = useAutomationStore
           .getState()
           .automations.filter((a) => a.enabled && workflowEventMatches(a, e.event));

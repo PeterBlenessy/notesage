@@ -22,10 +22,19 @@ import {
   iosSpeechVoices,
   iosArticleThumbnail,
   iosPostToReport,
+  iosReloadLibraryScreens,
 } from "@/lib/ios-api";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { renderMarkdownFragment } from "@/lib/markdown-render";
 import { useMobileStore } from "@/stores/mobile-store";
+import { reportActionError } from "@/lib/mobile-action-report";
+import {
+  draftKey,
+  forgetUnsavedDraft,
+  keepUnsavedDraft,
+  registerDraftFlush,
+  unsavedDraft,
+} from "@/lib/mobile-draft-flush";
 import { collectFolders } from "./library-folders";
 import { evictThumbnail } from "@/lib/mobile-thumbnails";
 import { t } from "@/lib/i18n";
@@ -45,7 +54,7 @@ import { splitSpeechParagraphs } from "./speech-text";
 import { documentToSpeechText } from "./speech-text";
 import { SpeechPlayerBar } from "./SpeechPlayerBar";
 import { RecordingBar } from "./RecordingBar";
-import { formatElapsed, pauseRecording, resumeRecording, stopRecording } from "@/lib/recording-controller";
+import { LIBRARY_CHANGED_EVENT, formatElapsed, pauseRecording, resumeRecording, stopRecording } from "@/lib/recording-controller";
 import { AudioPlayerBar } from "./AudioPlayerBar";
 import { useAudioChrome } from "./useAudioChrome";
 import { useTranscriptAudio } from "./transcript-audio";
@@ -115,6 +124,23 @@ type ReaderState =
   // every consumer — find, cleanup, the render switch — has to pick one.
   | { status: "html-native" }
   | { status: "pdf"; filePath: string };
+
+/** How a save of the draft ended. `rel` is the path the note now has, or null
+ *  when there was nothing to persist (an empty note that was never created). */
+type DraftSaveResult = { ok: true; rel: string | null } | { ok: false };
+
+/** One save of one draft — see `persistOnce`. */
+interface SavedDraft {
+  text: string;
+  /** The write has finished, successfully. */
+  settled: boolean;
+  /** The write failed; the text is kept and the user has been told. */
+  failed: boolean;
+  /** A way of leaving the screen has already taken care of this save — the
+   *  ones that follow it for the same departure have nothing to add. */
+  left: boolean;
+  result: Promise<DraftSaveResult>;
+}
 
 /**
  * Repair a saved article that lost its `<!doctype html>` to #805, returning
@@ -551,14 +577,30 @@ export function Reader() {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const editable = state.status === "markdown" || state.status === "text";
+  // Mirrors for the save that runs when the screen is LEFT (below): it is
+  // called from outside React — by the store, or from this component's own
+  // unmount — and must see what was last typed, not what some earlier render
+  // closed over.
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  // Where a draft whose save failed after the screen had gone is kept.
+  const unsavedKey = draftKey(relPath, isNew);
+
+  // What the note held on disk when the editor was opened. Leaving with the
+  // draft still equal to it is not an edit, and saves nothing (`flushOnLeave`).
+  const editBaseRef = useRef<string | null>(null);
 
   const startEdit = useCallback(() => {
     setFindQuery("");
-    setDraft(
-      state.status === "text" ? state.content : (rawMarkdownRef.current ?? ""),
-    );
+    const onDisk = state.status === "text" ? state.content : (rawMarkdownRef.current ?? "");
+    editBaseRef.current = onDisk;
+    // Text that could not be saved the last time this note was left comes
+    // back, rather than what is on disk — see `mobile-draft-flush`.
+    setDraft(unsavedDraft(unsavedKey) ?? onDisk);
     setEditing(true);
-  }, [state]);
+  }, [state, unsavedKey]);
 
   // A just-created empty note opens directly in edit mode (once per doc —
   // the ref guards against re-entering after the user deliberately saves an
@@ -569,18 +611,21 @@ export function Reader() {
     const empty =
       (state.status === "markdown" && (rawMarkdownRef.current ?? "").trim() === "") ||
       (state.status === "text" && state.content.trim() === "");
-    if (empty) {
+    // A note left with text that could not be saved reopens in the editor
+    // with that text: it is the only copy there is.
+    const kept = editable && unsavedDraft(unsavedKey) !== undefined;
+    if (empty || kept) {
       autoEditRef.current = relPath;
       startEdit();
     }
-  }, [state, editing, relPath, startEdit]);
+  }, [state, editing, editable, relPath, unsavedKey, startEdit]);
 
   /** Persist the draft. Existing notes: write + title-rename. Pending notes
    *  (`isNew`): CREATE the file — directly under its title-derived name — but
    *  only when the draft is non-empty; an empty draft returns null and leaves
    *  no file behind. Returns the final relative path, or null when nothing
    *  was (or should be) persisted. */
-  const persistDraft = useCallback(async (): Promise<string | null> => {
+  const persistDraft = useCallback(async (draft: string): Promise<string | null> => {
     if (isNew) {
       if (draft.trim() === "") return null;
       const title = deriveNoteTitle(draft) ?? "Untitled";
@@ -602,20 +647,121 @@ export function Reader() {
       }
     }
     return relPath;
-  }, [isNew, relPath, draft, kind, name]);
+  }, [isNew, relPath, kind, name]);
+
+  /**
+   * The one save of the draft as it stands: at most one write per draft.
+   *
+   * Three things can ask for the same text to be saved — the ✓, Back, and the
+   * screen being left (`flushOnLeave`) — and two of them routinely arrive
+   * together: ✓ and then the system's pop before the coordinated write has
+   * answered, or Back, which saves and then unmounts this component. A second
+   * `persistDraft` there writes the file twice, and for a pending note
+   * creates TWO notes, the second one deduped to `Title-1.md`. So a save is
+   * remembered by the text it saved, and asking again for the same text gets
+   * the same answer — in flight or finished — rather than another write.
+   *
+   * Never rejects. A failure is handled HERE, once, because whoever asked may
+   * be gone by the time it is known: the text is kept (`mobile-draft-flush`)
+   * and the user is told on the surface they are actually looking at — the
+   * toast while this document is still the one on screen, the native sheet
+   * once it is not, since a toast is drawn by a web view that a native folder
+   * screen covers. Asking again after a failure — a second ✓, or leaving —
+   * does try again.
+   */
+  const savedDraftRef = useRef<SavedDraft | null>(null);
+  const persistOnce = useCallback((): Promise<DraftSaveResult> => {
+    const text = draftRef.current;
+    const prior = savedDraftRef.current;
+    if (prior && prior.text === text && !prior.failed) return prior.result;
+    const entry: SavedDraft = {
+      text,
+      settled: false,
+      failed: false,
+      left: false,
+      result: persistDraft(text).then(
+        (rel): DraftSaveResult => {
+          entry.settled = true;
+          forgetUnsavedDraft(unsavedKey);
+          return { ok: true, rel };
+        },
+        (err): DraftSaveResult => {
+          entry.failed = true;
+          keepUnsavedDraft(unsavedKey, text);
+          const message = t("reader.saveFailed", { error: String(err) });
+          if (useMobileStore.getState().openDoc?.relPath === relPath) toast.error(message);
+          else void reportActionError(message);
+          return { ok: false };
+        },
+      ),
+    };
+    savedDraftRef.current = entry;
+    return entry.result;
+  }, [persistDraft, relPath, unsavedKey]);
+
+  /**
+   * Save the draft because the screen is being LEFT, by something that did
+   * not ask this component first: the system's pop (which has already
+   * happened when `didPop` arrives), a notification tap, the document being
+   * closed from anywhere else. Called through `flushOpenDraft()` by the store
+   * and the navigation shell, and from this component's own unmount.
+   *
+   * Nothing here waits, because nothing can: the screen is going or gone. The
+   * write is started with the text as it is now, and the listings — which
+   * were read when the folder reappeared, before the write finished — are
+   * read again once it has. Without that a note created this way is on disk
+   * and not in the list until the folder is left and re-entered.
+   */
+  const flushOnLeave = useCallback(() => {
+    if (!editingRef.current) return;
+    // Opening the editor is not an edit. Writing an unchanged note on the way
+    // out would touch (and sync) the file on every Back, and the title rule
+    // would rename a note whose first line differs from its file name.
+    if (!isNew && draftRef.current === editBaseRef.current) return;
+    const prior = savedDraftRef.current;
+    const current = prior && prior.text === draftRef.current ? prior : null;
+    // Nothing to add for this text: it is saved, and whoever saved it waited
+    // for the write before leaving; or an earlier caller in this same
+    // departure has already been through here (the store, then the unmount it
+    // causes), and one save — and one report if it fails — is enough.
+    if (current && (current.settled || current.left)) return;
+    void persistOnce().then((saved) => {
+      if (!saved.ok || saved.rel === null) return;
+      void iosReloadLibraryScreens().catch(() => {});
+      window.dispatchEvent(new CustomEvent(LIBRARY_CHANGED_EVENT, { detail: { relPath: saved.rel } }));
+    });
+    // `persistOnce` has recorded the save by now, synchronously.
+    if (savedDraftRef.current) savedDraftRef.current.left = true;
+  }, [persistOnce, isNew]);
+  const flushOnLeaveRef = useRef(flushOnLeave);
+  flushOnLeaveRef.current = flushOnLeave;
+  // Offered to the store and the shell only while there is a draft to save.
+  useEffect(() => {
+    if (!editing) return;
+    return registerDraftFlush(() => flushOnLeaveRef.current());
+  }, [editing]);
+  // …and the backstop: whatever else takes this screen away.
+  useEffect(() => () => flushOnLeaveRef.current(), []);
 
   // `load` is declared further down (it needs the chrome hook's siblings);
   // the ref indirection lets save re-trigger it without reordering the
   // component.
   const loadRef = useRef<(() => Promise<void>) | null>(null);
   const saveEdit = useCallback(async () => {
+    const saved = await persistOnce();
+    if (!saved.ok) return;
+    const finalRel = saved.rel;
+    // The user left while the save ran — the system's pop does not wait for
+    // it. What is on screen now is theirs: re-opening the note from here would
+    // drag them back into the document they just walked out of.
+    const open = useMobileStore.getState().openDoc?.relPath;
+    if (open !== relPath && (finalRel === null || open !== finalRel)) return;
+    if (finalRel === null) {
+      // Empty pending note — nothing to keep. Leave without a file.
+      goBack();
+      return;
+    }
     try {
-      const finalRel = await persistDraft();
-      if (finalRel === null) {
-        // Empty pending note — nothing to keep. Leave without a file.
-        goBack();
-        return;
-      }
       setEditing(false);
       if (isNew || finalRel !== relPath) {
         // Re-open under the new name (the Reader is keyed by relPath — this
@@ -629,24 +775,25 @@ export function Reader() {
     } catch (err) {
       toast.error(t("reader.saveFailed", { error: String(err) }));
     }
-  }, [persistDraft, relPath, name, isNew, goBack, openDocument]);
+  }, [persistOnce, relPath, name, isNew, goBack, openDocument]);
 
   // Back while editing saves first (Notes semantics — no unsaved-changes
   // dialog), then leaves; the browser relists on mount so a rename shows.
+  // This is the WEB Back control. With the navigation bar up there is none:
+  // the system pops, and the draft is saved by `flushOnLeave` instead.
   const backAction = useCallback(() => {
     if (!editing) {
       goBack();
       return;
     }
-    void (async () => {
-      try {
-        await persistDraft();
-      } catch (err) {
-        toast.error(t("reader.saveFailed", { error: String(err) }));
-      }
+    void persistOnce().then(() => {
+      // This IS the departure, and it waited for the write: the unmount that
+      // `goBack` causes must not save — or, after a failure, fail and report
+      // — a second time.
+      if (savedDraftRef.current) savedDraftRef.current.left = true;
       goBack();
-    })();
-  }, [editing, persistDraft, goBack]);
+    });
+  }, [editing, persistOnce, goBack]);
 
   // Swipe in from the left edge to leave, the way every iOS navigation stack
   // behaves. It goes through `backAction`, so an edit in progress is saved

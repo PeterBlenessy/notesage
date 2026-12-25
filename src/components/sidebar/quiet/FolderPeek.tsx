@@ -9,15 +9,11 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Folder } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
-import { tauriApi } from "@/lib/tauri";
 import { emitSidebarEvent } from "@/lib/sidebar-events";
-import { setBinaryData } from "@/lib/binary-cache";
+import { openDocument } from "@/lib/open-document";
 import { toast } from "sonner";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
-import { parseFrontmatter } from "@/lib/frontmatter";
-import { getFileType, isBinaryFileType } from "@/lib/file-utils";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 import { log, PERF } from "@/lib/logger";
 import type { FileEntry } from "@/lib/tauri";
@@ -170,7 +166,6 @@ export function FolderPeek({
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const triggerRef = useRef<HTMLDivElement | null>(null);
   const reducedMotion = useReducedMotion();
-  const openTab = useEditorStore((s) => s.openTab);
 
   const projectName = useMemo(() => projectBasename(projectPath), [projectPath]);
   const showHiddenFiles = useSettingsStore((s) => s.showHiddenFiles);
@@ -343,33 +338,14 @@ export function FolderPeek({
   const openFile = useCallback(
     async (entry: FileEntry) => {
       try {
-        // Binary file handling (live-test 2026-04-26) — read the
-        // bytes via `readBinaryFile` and cache via `setBinaryData` so
-        // PdfViewer / EpubViewer / DocxViewer can find them. Without
-        // the cache write, viewers showed "no PDF data available".
-        // Images use convertFileSrc and don't need caching, but the
-        // call is cheap.
-        const fileType = getFileType(entry.name);
-        if (fileType === "image" || isBinaryFileType(fileType)) {
-          if (isBinaryFileType(fileType)) {
-            const bytes = await tauriApi.readBinaryFile(entry.path);
-            setBinaryData(entry.path, new Uint8Array(bytes));
-          }
-          openTab(entry.path, entry.name, "", null, fileType);
-          return;
-        }
-        const raw = await invoke<string>("read_file", { path: entry.path });
-        if (fileType === "markdown") {
-          const { frontmatter, content } = parseFrontmatter(raw);
-          openTab(entry.path, entry.name, content, frontmatter, fileType);
-        } else {
-          openTab(entry.path, entry.name, raw, null, fileType);
-        }
+        // `openDocument` saves the open document first and handles binary
+        // formats (PDF / EPUB / DOCX need their bytes cached for the viewers).
+        await openDocument(entry.path, entry.name);
       } catch (error) {
         toast.error(`Failed to open file: ${String(error)}`);
       }
     },
-    [openTab],
+    [],
   );
 
   const handleFileClick = useCallback(

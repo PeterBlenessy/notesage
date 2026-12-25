@@ -27,7 +27,7 @@ import type { Conversation } from '@/stores/chat-store';
 import { resetCopilotStreams } from '@/lib/ai/copilot-correlation';
 import { executeToolCall } from '@/lib/tool-executor';
 import { useToolPermissionStore } from '@/stores/tool-permission-store';
-import { usePermissionStore } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE } from '@/stores/permission-store';
 import { useSkillStore } from '@/stores/skill-store';
 import { useFlagStore } from '@/stores/flag-store';
 import { invoke } from '@tauri-apps/api/core';
@@ -1142,8 +1142,8 @@ describe('useCopilotChat — event correlation and cancellation', () => {
   // --- the bundled Knowledge skill -----------------------------------------
   // A Copilot chat searches Knowledge with `search_knowledge`, which asks per
   // connection. The bundled skill's script returns the same claims and
-  // quotes, and here a skill script is approved by tool name alone, for
-  // every skill and every chat.
+  // quotes under a skill-script approval, so the executor never runs it for
+  // a chat, whatever was approved.
 
   describe('the bundled ask-knowledge skill', () => {
     const knowledgeCall = {
@@ -1183,6 +1183,11 @@ describe('useCopilotChat — event correlation and cancellation', () => {
     });
 
     it('is not run under an "always" given for skill scripts in another chat', async () => {
+      // An approval of this very script, pinned to its content as approvals
+      // of skill scripts are, plus what an "Always" click used to store.
+      setMockInvokeHandler('hash_skill_script', () => 'hash-search');
+      usePermissionStore.getState().allowSkillScriptAlways('ask-knowledge', null, null, 'hash-search');
+      usePermissionStore.getState().allowSkillScriptSession('ask-knowledge');
       usePermissionStore.getState().allowToolAlways('execute_skill_script', null, null);
       usePermissionStore.getState().allowToolSession('execute_skill_script');
       const { result } = renderCopilot();
@@ -1240,6 +1245,266 @@ describe('useCopilotChat — event correlation and cancellation', () => {
       });
       expect(scriptRuns()).toHaveLength(1);
       expect(toolResultSpy.mock.calls[0][1]).toMatchObject({ content: 'CLAIMS AND QUOTES', is_error: false });
+    });
+  });
+
+  // --- skill scripts are approved by content ------------------------------
+  // One "Allow for session" or "Always" on `execute_skill_script` used to be
+  // stored under the tool name: it covered every script of every skill,
+  // including ones written or changed afterwards, and the script ran without
+  // a hash check. The approval is now pinned to the script body, as on the
+  // direct-API path.
+
+  describe('skill-script approvals are pinned to content', () => {
+    let scriptHash = 'hash-v1';
+    const scriptCall = (requestId: string, skill = 'demo') => ({
+      requestId,
+      id: `tc-${requestId}`,
+      name: 'execute_skill_script',
+      arguments: { skill_name: skill, script: 'run.sh', args: [] },
+      conversationId: 'cop-1',
+    });
+    /** The options `executeToolCall` was last given. */
+    const lastRunOptions = () => {
+      const runs = vi.mocked(executeToolCall).mock.calls;
+      return runs[runs.length - 1]?.[4];
+    };
+
+    beforeEach(() => {
+      scriptHash = 'hash-v1';
+      useSettingsStore.setState({ requireAllToolConfirmations: false });
+      useSkillStore.setState({
+        skills: [
+          { name: 'demo', description: 'Demo', source: 'notesage-global', path: '/skills/demo', has_scripts: true, has_references: false },
+          { name: 'other', description: 'Other', source: 'notesage-global', path: '/skills/other', has_scripts: true, has_references: false },
+        ],
+        skillTools: [],
+        enabledOverrides: {},
+      });
+      usePermissionStore.setState({ skillScriptSession: new Set(), skillScriptAlways: [] });
+      setMockInvokeHandler('hash_skill_script', async () => scriptHash);
+    });
+
+    afterEach(() => {
+      useSkillStore.setState({ skills: [], skillTools: [] });
+      usePermissionStore.setState({ skillScriptSession: new Set(), skillScriptAlways: [] });
+    });
+
+    async function startBoundTurn() {
+      const rendered = renderCopilot();
+      const token = await startTurn(rendered.result);
+      await emit('copilot-chat-begin', { token, conversationId: 'cop-1' });
+      return rendered;
+    }
+
+    it('a name-only approval of execute_skill_script does not run a script', async () => {
+      // What "Always" and "Allow for session" used to store, and what a
+      // store saved by an older version still holds.
+      usePermissionStore.getState().allowToolAlways('execute_skill_script', null, null);
+      usePermissionStore.getState().allowToolSession('execute_skill_script');
+      await startBoundTurn();
+
+      await emit('copilot-tool-call', scriptCall('tool-1'));
+
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+      expect(executeToolCall).not.toHaveBeenCalled();
+    });
+
+    it('"Always" pins the approval to the script hash, stores no name-only grant, and runs that body only', async () => {
+      await startBoundTurn();
+      await emit('copilot-tool-call', scriptCall('tool-1'));
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+
+      await act(async () => {
+        pendingCard()?.resolve('always');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      const permissions = usePermissionStore.getState();
+      expect(permissions.toolCallAlways).toEqual([]);
+      expect(permissions.toolCallSession.size).toBe(0);
+      expect(permissions.skillScriptAlways).toEqual([
+        expect.objectContaining({
+          toolName: 'demo',
+          contentHash: 'hash-v1',
+          connectionId: 'conn-copilot-lsp',
+          projectRoot: NO_PROJECT_SCOPE,
+        }),
+      ]);
+      // The backend is told which body was approved, so it can refuse a swap.
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+      expect(lastRunOptions()).toMatchObject({ expectedSkillScriptHash: 'hash-v1' });
+    });
+
+    it('the pinned approval runs the same script silently, and asks again once it changes', async () => {
+      usePermissionStore.getState().allowSkillScriptAlways('demo', 'conn-copilot-lsp', NO_PROJECT_SCOPE, 'hash-v1');
+      await startBoundTurn();
+
+      await emit('copilot-tool-call', scriptCall('tool-1'));
+      expect(pendingCard()).toBeNull();
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+      expect(lastRunOptions()).toMatchObject({ expectedSkillScriptHash: 'hash-v1' });
+
+      // The script is rewritten (for example by an agent that can write to
+      // the skills folder).
+      scriptHash = 'hash-v2';
+      await emit('copilot-tool-call', scriptCall('tool-2'));
+
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+    });
+
+    it('an approval of one skill does not cover another, or a script written later', async () => {
+      usePermissionStore.getState().allowSkillScriptAlways('demo', 'conn-copilot-lsp', NO_PROJECT_SCOPE, 'hash-v1');
+      await startBoundTurn();
+
+      await emit('copilot-tool-call', scriptCall('tool-1', 'other'));
+
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+      expect(executeToolCall).not.toHaveBeenCalled();
+    });
+
+    it('"Allow for session" is remembered for the skill, not for the tool', async () => {
+      await startBoundTurn();
+      await emit('copilot-tool-call', scriptCall('tool-1'));
+      await act(async () => {
+        pendingCard()?.resolve('session');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(usePermissionStore.getState().toolCallSession.size).toBe(0);
+      expect(usePermissionStore.getState().skillScriptSession.has('demo')).toBe(true);
+
+      // Another skill's script still asks.
+      await emit('copilot-tool-call', scriptCall('tool-2', 'other'));
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+    });
+
+    it('asks when the script cannot be hashed, and "Always" then stores nothing', async () => {
+      setMockInvokeHandler('hash_skill_script', async () => { throw new Error('file vanished'); });
+      // An unpinned legacy grant must not satisfy a call that cannot be hashed.
+      usePermissionStore.getState().allowSkillScriptAlways('demo', null, null);
+      const before = usePermissionStore.getState().skillScriptAlways;
+      await startBoundTurn();
+
+      await emit('copilot-tool-call', scriptCall('tool-1'));
+      expect(pendingCard()?.name).toBe('execute_skill_script');
+      await act(async () => {
+        pendingCard()?.resolve('always');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(usePermissionStore.getState().skillScriptAlways).toEqual(before);
+      expect(usePermissionStore.getState().toolCallAlways).toEqual([]);
+    });
+
+    it('"Always" on a confirmation card is pinned to the script too', async () => {
+      await startBoundTurn();
+      await emit('copilot-tool-confirmation', {
+        requestId: 'confirm-1',
+        name: 'execute_skill_script',
+        arguments: { skill_name: 'demo', script: 'run.sh', args: [] },
+        conversationId: 'cop-1',
+      });
+      expect(pendingCard()?.id).toBe('confirm-1');
+
+      await act(async () => {
+        pendingCard()?.resolve('always');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(confirmationSpy).toHaveBeenCalledWith('confirm-1', true);
+      expect(usePermissionStore.getState().toolCallAlways).toEqual([]);
+      expect(usePermissionStore.getState().skillScriptAlways).toEqual([
+        expect.objectContaining({ toolName: 'demo', contentHash: 'hash-v1', connectionId: 'conn-copilot-lsp' }),
+      ]);
+    });
+  });
+
+  // --- "Allow always" is scoped --------------------------------------------
+  // It used to be stored, and looked up, with no connection and no project,
+  // which the store reads as "any".
+
+  describe('"Allow always" is scoped to the connection and the chat\'s project', () => {
+    const PROJECT_A = '/projects/a';
+    const writeCall = (requestId: string) => ({
+      requestId, id: `tc-${requestId}`, name: 'write_file', arguments: { path: 'a.md' }, conversationId: 'cop-1',
+    });
+
+    beforeEach(() => {
+      useSettingsStore.setState({ requireAllToolConfirmations: false });
+      useChatStore.setState({
+        conversations: [{
+          ...makeConv('note-A'),
+          projectPaths: [PROJECT_A],
+          segments: [{ projectPaths: [PROJECT_A], sessionId: null, startMessageIndex: 0, historyIncluded: false }],
+        }],
+        activeConversationId: 'note-A',
+      });
+    });
+
+    async function startBoundTurn() {
+      const rendered = renderCopilot();
+      const token = await startTurn(rendered.result);
+      await emit('copilot-chat-begin', { token, conversationId: 'cop-1' });
+      return rendered;
+    }
+
+    it('stores the grant with this chat\'s connection and project', async () => {
+      await startBoundTurn();
+      await emit('copilot-tool-call', writeCall('tool-1'));
+      expect(pendingCard()?.name).toBe('write_file');
+
+      await act(async () => {
+        pendingCard()?.resolve('always');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(usePermissionStore.getState().toolCallAlways).toEqual([
+        expect.objectContaining({ toolName: 'write_file', connectionId: 'conn-copilot-lsp', projectRoot: PROJECT_A }),
+      ]);
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+
+      // The same chat is not asked again.
+      await emit('copilot-tool-call', writeCall('tool-2'));
+      expect(pendingCard()).toBeNull();
+      expect(executeToolCall).toHaveBeenCalledTimes(2);
+    });
+
+    it('is not approved by a grant made in another project or for another connection', async () => {
+      usePermissionStore.getState().allowToolAlways('write_file', 'conn-copilot-lsp', '/projects/b');
+      usePermissionStore.getState().allowToolAlways('write_file', 'conn-ollama', PROJECT_A);
+      usePermissionStore.getState().allowToolAlways('write_file', 'conn-copilot-lsp', NO_PROJECT_SCOPE);
+      await startBoundTurn();
+
+      await emit('copilot-tool-call', writeCall('tool-1'));
+
+      expect(pendingCard()?.name).toBe('write_file');
+      expect(executeToolCall).not.toHaveBeenCalled();
+    });
+
+    it('a grant saved before approvals were scoped keeps working, as Settings lists it', async () => {
+      usePermissionStore.getState().allowToolAlways('write_file', null, null);
+      await startBoundTurn();
+
+      await emit('copilot-tool-call', writeCall('tool-1'));
+
+      expect(pendingCard()).toBeNull();
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+    });
+
+    it('"Always" on a confirmation card is stored with the same scope', async () => {
+      await startBoundTurn();
+      await emit('copilot-tool-confirmation', { requestId: 'confirm-1', name: 'run_in_terminal', arguments: {}, conversationId: 'cop-1' });
+      await act(async () => {
+        pendingCard()?.resolve('always');
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(confirmationSpy).toHaveBeenCalledWith('confirm-1', true);
+      expect(usePermissionStore.getState().toolCallAlways).toEqual([
+        expect.objectContaining({ toolName: 'run_in_terminal', connectionId: 'conn-copilot-lsp', projectRoot: PROJECT_A }),
+      ]);
     });
   });
 

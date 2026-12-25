@@ -35,6 +35,7 @@ import { runAgentTask, type TaskCallbacks, type TaskMeta } from './run-task';
 import { getHomeDir } from './home-dir';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { resolveMcpTool, mcpPermissionKey } from '@/lib/mcp/chat-tools';
+import { approvalScope, checkSkillScriptApproval } from '@/lib/ai/approval-scope';
 
 /** What every `$/progress`-derived event carries (see copilot-correlation.ts). */
 interface CopilotProgressKey {
@@ -63,28 +64,59 @@ export async function cancelCopilotLspTask(taskId: string): Promise<boolean> {
   return true;
 }
 
+/** The answer of {@link isToolPreApproved}. */
+interface PreApproval {
+  approved: boolean;
+  /**
+   * For a skill script: the hash of the body the approval was matched
+   * against. Passed to the executor so the backend refuses a body that
+   * changed between this check and the run.
+   */
+  skillScriptHash?: string;
+}
+
 /**
  * May a background task run this tool without asking? Same tiers as chat
- * (`useDirectApiChat`), scoped to the task's connection and project. `false`
- * is what chat would turn into a permission card.
+ * (`useDirectApiChat`), scoped to the task's connection and project.
+ * `approved: false` is what chat would turn into a permission card.
  */
-function isToolPreApproved(name: string, connectionId: string, projectRoot: string | null): boolean {
+async function isToolPreApproved(
+  name: string,
+  args: Record<string, unknown>,
+  connectionId: string,
+  projectRoot: string | null,
+): Promise<PreApproval> {
   // "Confirm every tool call" means a person decides each time; a background
   // task has no one to ask.
-  if (useSettingsStore.getState().requireAllToolConfirmations) return false;
+  if (useSettingsStore.getState().requireAllToolConfirmations) return { approved: false };
   // An MCP tool is approved per server + tool, under its own key (the same
   // one chat stores), and is never on the built-in auto-allow list: a task
   // runs it only if the user said "always" or "for this session" in chat.
   if (isMcpToolName(name)) {
     const target = resolveMcpTool(name, projectRoot ? [projectRoot] : []);
-    if (!target) return false;
-    return usePermissionStore.getState()
-      .isToolAllowed(mcpPermissionKey(target), connectionId, target.projectRoot) !== 'none';
+    if (!target) return { approved: false };
+    return {
+      approved: usePermissionStore.getState()
+        .isToolAllowed(mcpPermissionKey(target), connectionId, target.projectRoot) !== 'none',
+    };
   }
   // Searching Knowledge is approved per connection, exactly: a yes said to
   // another provider's chat is not a yes for this task's.
-  if (isKnowledgeAskTool(name)) return knowledgeAskTier(connectionId) !== 'none';
-  return usePermissionStore.getState().isToolAllowed(name, connectionId, projectRoot) !== 'none';
+  if (isKnowledgeAskTool(name)) return { approved: knowledgeAskTier(connectionId) !== 'none' };
+  // The scope chat stores a built-in tool's or a skill script's "Allow
+  // always" under. A task with no project has a scope of its own: looked up
+  // with a `null` project it used to be covered by a grant made in any
+  // project.
+  const scope = approvalScope(connectionId, projectRoot ? [projectRoot] : []);
+  // A skill script is approved by the content of the script, never by the
+  // name of the tool that runs it: an approval stored under
+  // `execute_skill_script` would cover every script, including ones written
+  // or changed after it was given.
+  const script = await checkSkillScriptApproval(name, args, scope);
+  if (script) return { approved: script.tier !== 'none', skillScriptHash: script.hash };
+  return {
+    approved: usePermissionStore.getState().isToolAllowed(name, scope.connectionId, scope.projectRoot) !== 'none',
+  };
 }
 
 export async function startCopilotLspTask(
@@ -208,7 +240,11 @@ export async function startCopilotLspTask(
         const { requestId, name, arguments: args } = event.payload;
 
         // Never run a tool the user has not already allowed (see file header).
-        if (!isToolPreApproved(name, connection.id, projectRoot)) {
+        const preApproval = await isToolPreApproved(name, args ?? {}, connection.id, projectRoot)
+          .catch((): PreApproval => ({ approved: false }));
+        const stillRunning = agentTaskRegistry.getTask(taskId);
+        if (!stillRunning || stillRunning.status !== 'running') return;
+        if (!preApproval.approved) {
           onActivity?.({ kind: 'tool_call', label: `Denied: ${name}`, detail: 'Not pre-approved for background tasks', event: 'tool_denied' });
           await tauriApi.copilotLspToolResult(requestId, {
             status: 'error',
@@ -223,10 +259,16 @@ export async function startCopilotLspTask(
           const { executeToolCall } = await import('@/lib/tool-executor');
           const scopeRoot = taskMeta?.projectRoot;
           const scopeHomeDir = await getHomeDir();
-          const result = await executeToolCall(event.payload.id, name, args, {
+          const scope = {
             projectRoots: scopeRoot ? [scopeRoot] : [],
             homeDir: scopeHomeDir,
-          });
+          };
+          // A skill script runs only as the body that was just checked.
+          const result = preApproval.skillScriptHash
+            ? await executeToolCall(event.payload.id, name, args, scope, {
+                expectedSkillScriptHash: preApproval.skillScriptHash,
+              })
+            : await executeToolCall(event.payload.id, name, args, scope);
           await tauriApi.copilotLspToolResult(requestId, {
             status: 'success',
             content: [{ value: typeof result === 'string' ? result : JSON.stringify(result) }],
@@ -244,12 +286,13 @@ export async function startCopilotLspTask(
       // is confirmed; everything else is dismissed. (This used to approve
       // every request "same as the ACP path", but an ACP agent is sandboxed
       // and this is not.)
-      const unlistenConfirm = await listen<{ requestId: string; name: string; conversationId?: string }>('copilot-tool-confirmation', async (event) => {
+      const unlistenConfirm = await listen<{ requestId: string; name: string; arguments?: Record<string, unknown>; conversationId?: string }>('copilot-tool-confirmation', async (event) => {
         if (!isOurRequest(event.payload)) return;
         const current = agentTaskRegistry.getTask(taskId);
         if (!current || current.status !== 'running') return;
         const { requestId, name } = event.payload;
-        const accepted = isToolPreApproved(name, connection.id, projectRoot);
+        const { approved: accepted } = await isToolPreApproved(name, event.payload.arguments ?? {}, connection.id, projectRoot)
+          .catch((): PreApproval => ({ approved: false }));
         await tauriApi.copilotLspToolConfirmationResponse(requestId, accepted).catch(() => {});
         if (accepted) {
           onActivity?.({ kind: 'tool_call', label: `Approved: ${name}`, event: 'permission_auto_approved' });

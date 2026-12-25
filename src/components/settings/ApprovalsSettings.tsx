@@ -4,7 +4,7 @@ import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { usePermissionStore, type ScopedApproval } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE, type ScopedApproval } from '@/stores/permission-store';
 import { useConnectionsStore } from '@/stores/connections-store';
 import type { Connection } from '@/lib/ai/connections';
 import { t } from '@/lib/i18n';
@@ -24,7 +24,15 @@ interface DomainApprovalRow {
 
 function basenameFromPath(path: string | null): string {
   if (!path) return '';
+  // An approval given in a chat with no project is stored under a scope of
+  // its own, which is not a path.
+  if (path === NO_PROJECT_SCOPE) return t("appr.noProject");
   return path.split('/').filter(Boolean).pop() || path;
+}
+
+/** What a project scope is, in full: its path, or what "No project" covers. */
+function projectScopeTitle(path: string): string {
+  return path === NO_PROJECT_SCOPE ? t("appr.noProjectHint") : path;
 }
 
 function ConnectionCell({
@@ -263,7 +271,7 @@ export function ApprovalsSettings() {
                   variant="outline"
                   size="xs"
                   onClick={() => handleRevokeAllForProject(projectRoot)}
-                  aria-label={t("appr.revokeAllFor", { name: projectRoot })}
+                  aria-label={t("appr.revokeAllFor", { name: projectScopeTitle(projectRoot) })}
                 >
                   {t("appr.revokeAllFor", { name: basenameFromPath(projectRoot) })}
                 </Button>
@@ -316,7 +324,7 @@ export function ApprovalsSettings() {
                                     {basenameFromPath(approval.projectRoot)}
                                   </span>
                                 </TooltipTrigger>
-                                <TooltipContent>{approval.projectRoot}</TooltipContent>
+                                <TooltipContent>{projectScopeTitle(approval.projectRoot)}</TooltipContent>
                               </Tooltip>
                             ) : (
                               <span className="italic text-muted-foreground">any</span>
@@ -393,7 +401,7 @@ export function ApprovalsSettings() {
                                     {basenameFromPath(row.projectRoot)}
                                   </span>
                                 </TooltipTrigger>
-                                <TooltipContent>{row.projectRoot}</TooltipContent>
+                                <TooltipContent>{projectScopeTitle(row.projectRoot)}</TooltipContent>
                               </Tooltip>
                             ) : (
                               <span className="italic text-muted-foreground">any</span>

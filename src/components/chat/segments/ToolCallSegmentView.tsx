@@ -97,11 +97,10 @@ export const ToolCallSegmentView = memo(function ToolCallSegmentView({ segment }
                 onClick={async (e) => {
                   e.stopPropagation();
                   try {
-                    const { invoke } = await import('@tauri-apps/api/core');
-                    const { useEditorStore } = await import('@/stores/editor-store');
-                    const content = await invoke<string>('read_file', { path: loc.path });
+                    // `openDocument` saves the open document first.
+                    const { openDocument } = await import('@/lib/open-document');
                     const name = loc.path.split('/').pop() || loc.path;
-                    useEditorStore.getState().openTab(loc.path, name, content);
+                    await openDocument(loc.path, name);
                   } catch (err) {
                     console.warn('Failed to open file:', loc.path, err);
                   }

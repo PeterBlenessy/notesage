@@ -343,7 +343,7 @@ export function startDocumentIndexQueue(): void {
  *
  * The action scan waits on this: it reads `doc-index.json`, and an entry that
  * still points at a path the document has since left makes the Rust scan
- * treat the comment sidecar as orphaned.
+ * leave that document's comments out of the list.
  */
 export function whenDocumentIndexIdle(timeoutMs: number): Promise<void> {
   if (pendingJobs.size === 0 && !queueRunning) return Promise.resolve();

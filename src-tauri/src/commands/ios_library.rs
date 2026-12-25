@@ -2406,6 +2406,80 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_the_user_paused_is_not_resumed_when_an_interruption_ends() {
+        // The bug: pause a recording on purpose, take a call, and when the
+        // call ends the microphone is live again — the `.ended` handler
+        // resumed ANY paused recording, never asking whether the interruption
+        // was what paused it. The speech and audio players already guard this
+        // with `interruptedWhilePlaying`; the recorder gets the same shape.
+        let src =
+            include_str!("../../crates/tauri-plugin-notesage-ios/ios/Sources/Recorder.swift");
+        let at = src
+            .find("AVAudioSession.interruptionNotification")
+            .expect("the recorder no longer observes interruptions");
+        let observer = &src[at..];
+        let began_at = observer.find("case .began:").expect("no `.began` branch");
+        let ended_at = observer.find("case .ended:").expect("no `.ended` branch");
+        let unknown_at = observer.find("@unknown default").expect("no default branch");
+        let began = &observer[began_at..ended_at];
+        let ended = &observer[ended_at..unknown_at];
+
+        // `.began` records whether THIS interruption is what paused it…
+        let remembered = began
+            .find("self.interruptedWhileRecording = ")
+            .expect("`.began` no longer remembers whether it paused a running recording");
+        // …after its own `pause()`, which clears the flag like any other pause.
+        let paused = began.find("self.pause()").expect("`.began` no longer pauses the recording");
+        assert!(
+            remembered > paused,
+            "`.began` sets the flag before `pause()`, which then clears it: nothing would ever resume"
+        );
+
+        // …and `.ended` resumes on that answer alone, never on `.paused` by
+        // itself, and spends the answer so a LATER interruption cannot use it.
+        let asked = ended.find("self.interruptedWhileRecording").expect(
+            "the end of an interruption resumes a recording without asking whether the interruption paused it",
+        );
+        let resumed = ended.find("self.resume()").expect("`.ended` no longer resumes at all");
+        assert!(asked < resumed, "`.ended` resumes before consulting the flag");
+        let spent = ended
+            .find("self.interruptedWhileRecording = false")
+            .expect("`.ended` leaves the flag set; the next interruption would resume on it");
+        assert!(spent < resumed, "the flag must be spent before `resume()` runs");
+        assert!(
+            !ended.contains(", self.state == .paused {"),
+            "`.ended` still acts on any paused recording, including one the user paused"
+        );
+
+        // Every path that makes the answer stale clears it: the user pausing
+        // (even while the interruption already has), resuming or stopping by
+        // hand, and a new recording starting.
+        for function in ["func pause(", "func resume(", "func stop(", "private func adopt("] {
+            assert!(
+                swift_body(src, function).contains("interruptedWhileRecording = false"),
+                "{function} leaves a stale interruption flag behind"
+            );
+        }
+        // A pause the user asks for counts even when the recording is already
+        // paused by the interruption — so it is cleared ahead of the guard
+        // that returns early in exactly that state.
+        let pause = swift_body(src, "func pause(");
+        assert!(
+            pause.find("interruptedWhileRecording = false").unwrap()
+                < pause.find("guard state == .recording").expect("pause() lost its guard"),
+            "pause() clears the flag only when it was recording, which is when it is already clear"
+        );
+        // A resume that did not start leaves the recording paused by the
+        // interruption, so it must not disarm the resume at its end.
+        let resume = swift_body(src, "func resume(");
+        assert!(
+            resume.find("interruptedWhileRecording = false").unwrap()
+                > resume.find("guard recorder.record() else").expect("resume() lost its guard"),
+            "resume() clears the flag before knowing the recorder started"
+        );
+    }
+
+    #[test]
     fn playback_takes_the_session_through_the_arbiter_and_honours_a_refusal() {
         // The same two rules as speech (see the two tests above), for the
         // third owner of the session.

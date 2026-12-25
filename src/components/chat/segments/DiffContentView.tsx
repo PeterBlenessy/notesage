@@ -15,10 +15,9 @@ function basename(p: string): string {
 
 async function openPath(path: string): Promise<void> {
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const { useEditorStore } = await import('@/stores/editor-store');
-    const content = await invoke<string>('read_file', { path });
-    useEditorStore.getState().openTab(path, basename(path), content);
+    // `openDocument` saves the open document first; `openTab` alone evicts it.
+    const { openDocument } = await import('@/lib/open-document');
+    await openDocument(path, basename(path));
   } catch (err) {
     console.warn('Failed to open file:', path, err);
   }

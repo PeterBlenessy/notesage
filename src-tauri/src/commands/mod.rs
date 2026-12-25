@@ -1,4 +1,5 @@
 pub mod file;
+pub mod unsaved;
 pub mod ios_library;
 pub mod dialog;
 pub mod ai;
@@ -93,6 +94,7 @@ pub mod process_guard;
 pub mod theme;
 
 pub use file::*;
+pub use unsaved::*;
 pub use ios_library::*;
 pub use dialog::*;
 pub use ai::*;

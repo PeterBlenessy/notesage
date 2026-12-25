@@ -1,5 +1,6 @@
 import { Node, mergeAttributes, InputRule } from "@tiptap/core";
 import { TextSelection } from "@tiptap/pm/state";
+import { calloutContentElement } from "@/lib/markdown-html-converters";
 
 export type CalloutType = "note" | "tip" | "warning" | "important";
 
@@ -69,6 +70,9 @@ export const Callout = Node.create({
     return [
       {
         tag: "div.callout",
+        // The loader may hand a body over still inside its blockquote (see
+        // `convertCalloutsToHtml`): the callout's content is then the quote's.
+        contentElement: (dom) => calloutContentElement(dom as HTMLElement),
       },
     ];
   },

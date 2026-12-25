@@ -5,28 +5,322 @@ use comrak::{parse_document, Arena, Options};
 
 use super::table_utils::*;
 
+/// Decides what a Markdown image becomes in the Typst source. Given the
+/// image's destination it returns the path Typst should load it from, or
+/// `None` when the image cannot be embedded; a short text stands in for it
+/// then, because a path Typst cannot load aborts the whole compile.
+pub type ImageResolver<'r> = dyn FnMut(&str) -> Option<String> + 'r;
+
 /// Convert a markdown string to Typst markup.
 ///
 /// `embedded_svgs` contains pre-rendered SVG strings for inline chart/excalidraw
 /// code blocks, matched by position (the Nth chart/excalidraw block in the AST
 /// corresponds to the Nth entry in the vec).
+///
+/// Images are written as `#image("<destination>");` with the destination as it
+/// stands in the Markdown. Use [`markdown_to_typst_with_images`] for a source
+/// that is going to be compiled; this form is what the markup tests compare.
+#[allow(dead_code)]
 pub fn markdown_to_typst(markdown: &str, embedded_svgs: Option<&[String]>) -> String {
+    convert_markdown(markdown, embedded_svgs, None)
+}
+
+/// Like [`markdown_to_typst`], but asks `resolve_image` where each Markdown
+/// image is to be loaded from, and writes a text placeholder for the ones it
+/// cannot provide.
+pub fn markdown_to_typst_with_images<'r>(
+    markdown: &str,
+    embedded_svgs: Option<&[String]>,
+    resolve_image: &'r mut ImageResolver<'r>,
+) -> String {
+    convert_markdown(markdown, embedded_svgs, Some(resolve_image))
+}
+
+fn convert_markdown<'r>(
+    markdown: &str,
+    embedded_svgs: Option<&[String]>,
+    resolve_image: Option<&'r mut ImageResolver<'r>>,
+) -> String {
+    let options = parse_options();
+    let markdown = encode_image_path_spaces(markdown);
+    let arena = Arena::new();
+    let root = parse_document(&arena, &markdown, &options);
+
+    let mut converter = Converter::new(embedded_svgs, resolve_image);
+    converter.convert_node(root, 0);
+    converter.finish()
+}
+
+fn parse_options() -> Options<'static> {
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.tasklist = true;
     options.extension.strikethrough = true;
     options.extension.autolink = true;
     options.extension.front_matter_delimiter = Some("---".to_string());
-
-    let arena = Arena::new();
-    let root = parse_document(&arena, markdown, &options);
-
-    let mut converter = Converter::new(embedded_svgs);
-    converter.convert_node(root, 0);
-    converter.finish()
+    options
 }
 
-struct Converter<'s> {
+/// Percent-encode the spaces in local image paths that are written raw.
+///
+/// CommonMark does not allow a space in a bare link destination, so
+/// `![a](my photos/a.png)` is not an image to the parser. The editor writes
+/// such paths to disk with their spaces and encodes them only while parsing
+/// (`encodeImagePathSpaces` in `src/lib/markdown-html-converters.ts`); this
+/// does the same for export.
+///
+/// Only text the parser reads as inline Markdown is looked at: code blocks
+/// (fenced and indented), HTML blocks and front matter are found by parsing
+/// the document once, and code spans and backslash escapes are skipped while
+/// scanning the rest. An image that is already valid is left exactly as
+/// written; see [`encode_spaced_destination`] for what counts as one.
+fn encode_image_path_spaces(markdown: &str) -> std::borrow::Cow<'_, str> {
+    // A document without image syntax needs no second parse.
+    let has_image_syntax = markdown
+        .find("![")
+        .is_some_and(|at| markdown[at..].contains("]("));
+    if !has_image_syntax {
+        return std::borrow::Cow::Borrowed(markdown);
+    }
+
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+
+    // Lines whose text is not inline Markdown, and lines where a block
+    // starts (a code span cannot reach from one block into the next).
+    let mut literal = vec![false; lines.len()];
+    let mut starts_block = vec![false; lines.len()];
+    let arena = Arena::new();
+    let root = parse_document(&arena, markdown, &parse_options());
+    for node in root.descendants() {
+        let data = node.data.borrow();
+        let first = data.sourcepos.start.line.saturating_sub(1);
+        if data.value.block() {
+            if let Some(flag) = starts_block.get_mut(first) {
+                *flag = true;
+            }
+        }
+        if matches!(
+            data.value,
+            NodeValue::CodeBlock(_) | NodeValue::HtmlBlock(_) | NodeValue::FrontMatter(_)
+        ) {
+            let last = data.sourcepos.end.line.min(lines.len());
+            for flag in literal.iter_mut().take(last).skip(first) {
+                *flag = true;
+            }
+        }
+    }
+
+    // Scan each run of inline lines as one text: a code span may continue on
+    // the next line, but never across a blank line or into another block.
+    let mut out = String::with_capacity(markdown.len() + 16);
+    let mut run = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if literal[index] || line.trim().is_empty() {
+            encode_images_in_inline_text(&run, &mut out);
+            run.clear();
+            out.push_str(line);
+        } else {
+            if starts_block[index] {
+                encode_images_in_inline_text(&run, &mut out);
+                run.clear();
+            }
+            run.push_str(line);
+        }
+    }
+    encode_images_in_inline_text(&run, &mut out);
+
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether the byte after a backslash makes the pair a backslash escape.
+fn is_escapable(byte: Option<&u8>) -> bool {
+    byte.is_some_and(|b| b.is_ascii_punctuation())
+}
+
+/// Copy `text` to `out`, encoding the spaced image paths found outside code
+/// spans. Everything matched is ASCII, so byte offsets are char boundaries.
+fn encode_images_in_inline_text(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut copied = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if is_escapable(bytes.get(i + 1)) => i += 2,
+            b'`' => {
+                let run = bytes[i..].iter().take_while(|b| **b == b'`').count();
+                i = closing_backticks(bytes, i + run, run).unwrap_or(i + run);
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'[') => match image_destination(bytes, i) {
+                Some((start, end)) => {
+                    if let Some(encoded) = encode_spaced_destination(&text[start..end]) {
+                        out.push_str(&text[copied..start]);
+                        out.push_str(&encoded);
+                        copied = end;
+                    }
+                    i = end + 1;
+                }
+                None => i += 2,
+            },
+            _ => i += 1,
+        }
+    }
+    out.push_str(&text[copied..]);
+}
+
+/// The index after the backtick run that closes a code span opened by a run
+/// of `run` backticks: the next run of exactly that length.
+fn closing_backticks(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let len = bytes[i..].iter().take_while(|b| **b == b'`').count();
+            if len == run {
+                return Some(i + len);
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// For the `![` at `at`, the byte range of what stands between the
+/// parentheses of `![alt](…)`, when the closing parenthesis is on the same
+/// line. Brackets in the alt text and parentheses in the destination may nest;
+/// a quoted title may contain a parenthesis.
+fn image_destination(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let mut i = at + 2;
+    let mut depth = 1;
+    loop {
+        match bytes.get(i)? {
+            b'\\' if is_escapable(bytes.get(i + 1)) => i += 1,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if bytes.get(i + 1) != Some(&b'(') {
+        return None;
+    }
+
+    let start = i + 2;
+    let mut i = start;
+    let mut depth = 0;
+    loop {
+        match bytes.get(i)? {
+            b'\n' => return None,
+            b'\\' if is_escapable(bytes.get(i + 1)) => i += 1,
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some((start, i)),
+            b')' => depth -= 1,
+            quote @ (b'"' | b'\'') if i > start && bytes[i - 1].is_ascii_whitespace() => {
+                // A title: skip to its closing quote, if it has one here.
+                let mut j = i + 1;
+                while let Some(b) = bytes.get(j).filter(|b| **b != b'\n') {
+                    if *b == b'\\' {
+                        j += 1;
+                    } else if b == quote {
+                        i = j;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Whether `text` is a complete CommonMark link title: `"…"`, `'…'` or `(…)`
+/// with no unescaped delimiter inside.
+fn is_link_title(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (Some(open), Some(close)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    let delimiters: &[u8] = match (open, close) {
+        (b'"', b'"') => b"\"",
+        (b'\'', b'\'') => b"'",
+        (b'(', b')') => b"()",
+        _ => return false,
+    };
+    if bytes.len() < 2 {
+        return false;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' {
+            i += 1;
+        } else if delimiters.contains(&inner[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The encoded form of what stands between the parentheses of an image, or
+/// `None` to leave it exactly as written.
+///
+/// It is left alone when it is not a local path (`<…>`, `http(s):`, `data:`)
+/// and when it is already valid CommonMark: a destination without whitespace,
+/// alone or followed by a title (`"…"`, `'…'`, `(…)`). Otherwise the
+/// destination itself contains whitespace, which is how the editor writes a
+/// local path, and the whole text is taken as that path (`photo (1) copy.png`,
+/// `my file.png (draft)`), except for a quoted title at the end, which is how
+/// the editor writes a title. Whitespace around it is kept unencoded.
+///
+/// One reading is a guess either way: `photo (1)` and `photo "x"` (one word,
+/// then a group) are valid CommonMark for the destination `photo` with a
+/// title, and are left to mean that, although a file can be named so.
+fn encode_spaced_destination(inner: &str) -> Option<String> {
+    let is_space = |c: char| c == ' ' || c == '\t';
+    let body = inner.trim_matches(is_space);
+    let (path_end, _) = body.char_indices().find(|(_, c)| is_space(*c))?;
+
+    let lower = body.to_ascii_lowercase();
+    if body.starts_with('<')
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || is_link_title(body[path_end..].trim_start_matches(is_space))
+    {
+        return None;
+    }
+
+    // A quoted title at the end, after whitespace.
+    let title_start = body
+        .char_indices()
+        .find(|(at, c)| {
+            matches!(c, '"' | '\'') && body[..*at].ends_with(is_space) && is_link_title(&body[*at..])
+        })
+        .map(|(at, _)| at);
+    let (path_and_gap, title) = body.split_at(title_start.unwrap_or(body.len()));
+    let path = path_and_gap.trim_end_matches(is_space);
+
+    let lead = &inner[..inner.len() - inner.trim_start_matches(is_space).len()];
+    let trail = &inner[inner.trim_end_matches(is_space).len()..];
+    Some(format!(
+        "{}{}{}{}{}",
+        lead,
+        path.replace(' ', "%20").replace('\t', "%09"),
+        &path_and_gap[path.len()..],
+        title,
+        trail
+    ))
+}
+
+struct Converter<'s, 'r> {
     output: String,
     /// Track list nesting depth for indentation.
     list_depth: usize,
@@ -44,10 +338,16 @@ struct Converter<'s> {
     embedded_svgs: Option<&'s [String]>,
     /// Index into embedded_svgs, incremented for each chart/excalidraw code block.
     embedded_svg_index: usize,
+    /// Where each Markdown image is loaded from; `None` writes the
+    /// destination through unchanged.
+    resolve_image: Option<&'r mut ImageResolver<'r>>,
 }
 
-impl<'s> Converter<'s> {
-    fn new(embedded_svgs: Option<&'s [String]>) -> Self {
+impl<'s, 'r> Converter<'s, 'r> {
+    fn new(
+        embedded_svgs: Option<&'s [String]>,
+        resolve_image: Option<&'r mut ImageResolver<'r>>,
+    ) -> Self {
         Self {
             output: String::new(),
             list_depth: 0,
@@ -58,6 +358,7 @@ impl<'s> Converter<'s> {
             cell_buffer: None,
             embedded_svgs,
             embedded_svg_index: 0,
+            resolve_image,
         }
     }
 
@@ -206,14 +507,39 @@ impl<'s> Converter<'s> {
                     url.to_string()
                 };
 
+                let image_path = match self.resolve_image.as_mut() {
+                    Some(resolve) => resolve(&resolved_url),
+                    None => Some(resolved_url),
+                };
+                let Some(resolved_url) = image_path else {
+                    // Not embeddable (remote, missing, outside the document's
+                    // folders, or a format Typst cannot decode). Typst aborts
+                    // the compile on an image it cannot load, so say what was
+                    // there instead.
+                    let label: String = if alt.is_empty() {
+                        url.chars().take(80).collect()
+                    } else {
+                        alt
+                    };
+                    // The `;` ends the expression: without it Typst reads a
+                    // following `[note]`, `(note)` or `.word` as part of the
+                    // call and the compile fails.
+                    self.write(&format!(
+                        "#text(fill: rgb(\"#888888\"), style: \"italic\", \"[Image: {}]\");",
+                        escape_typst_string(&label)
+                    ));
+                    return;
+                };
+
+                // Terminated with `;` for the same reason as the placeholder.
                 if alt.is_empty() {
                     self.write(&format!(
-                        "#image(\"{}\")",
+                        "#image(\"{}\");",
                         escape_typst_string(&resolved_url)
                     ));
                 } else {
                     self.write(&format!(
-                        "#image(\"{}\", alt: \"{}\")",
+                        "#image(\"{}\", alt: \"{}\");",
                         escape_typst_string(&resolved_url),
                         escape_typst_string(&alt)
                     ));
@@ -801,7 +1127,7 @@ mod tests {
     fn test_image() {
         assert_eq!(
             markdown_to_typst("![Alt text](image.png)", None),
-            "#image(\"image.png\", alt: \"Alt text\")\n"
+            "#image(\"image.png\", alt: \"Alt text\");\n"
         );
     }
 
@@ -809,7 +1135,7 @@ mod tests {
     fn test_image_no_alt() {
         assert_eq!(
             markdown_to_typst("![](image.png)", None),
-            "#image(\"image.png\")\n"
+            "#image(\"image.png\");\n"
         );
     }
 
@@ -1434,6 +1760,254 @@ fn main() {}
                 br,
                 output
             );
+        }
+    }
+
+    // --- Images resolved for compilation ---
+
+    #[test]
+    fn test_image_resolver_supplies_the_path_typst_loads() {
+        let mut asked = Vec::new();
+        let result = markdown_to_typst_with_images(
+            "![A photo](images/photo.png)\n\n![](other.jpg)",
+            None,
+            &mut |url| {
+                asked.push(url.to_string());
+                Some(format!("/loaded-{}", asked.len()))
+            },
+        );
+        assert!(result.contains(r#"#image("/loaded-1", alt: "A photo")"#), "got: {result}");
+        assert!(result.contains(r#"#image("/loaded-2")"#), "got: {result}");
+        assert_eq!(asked, vec!["images/photo.png", "other.jpg"]);
+    }
+
+    #[test]
+    fn test_unresolved_image_becomes_a_text_placeholder() {
+        let result = markdown_to_typst_with_images(
+            "![Team \"photo\"](https://example.com/team.png)\n\n![](missing.png)",
+            None,
+            &mut |_| None,
+        );
+        assert!(!result.contains("#image("), "got: {result}");
+        assert!(result.contains(r#""[Image: Team \"photo\"]""#), "got: {result}");
+        // Without alt text the destination says what is missing.
+        assert!(result.contains(r#""[Image: missing.png]""#), "got: {result}");
+    }
+
+    #[test]
+    fn test_unresolved_image_placeholder_compiles() {
+        use crate::export::typst_world::NotesageWorld;
+        let typst = markdown_to_typst_with_images(
+            "Before ![a \\ b](x.png) after.\n\n| A |\n| --- |\n| ![](y.png) |\n\n- ![c](z.png)",
+            None,
+            &mut |_| None,
+        );
+        let result = NotesageWorld::new(typst.clone()).export_pdf();
+        assert!(result.is_ok(), "{:?}\n{typst}", result.err());
+    }
+
+    #[test]
+    fn test_drawing_and_chart_images_are_resolved_as_their_svg_sidecar() {
+        let mut asked = Vec::new();
+        markdown_to_typst_with_images(
+            "![](/.notesage/drawings/a.excalidraw)\n\n![](/.notesage/charts/b.json)",
+            None,
+            &mut |url| {
+                asked.push(url.to_string());
+                None
+            },
+        );
+        assert_eq!(asked, vec!["/.notesage/drawings/a.svg", "/.notesage/charts/b.svg"]);
+    }
+
+    #[test]
+    fn test_image_path_with_spaces_is_parsed_as_an_image() {
+        // The editor writes local image paths with their spaces.
+        let mut asked = Vec::new();
+        let result = markdown_to_typst_with_images(
+            "![a](my photos/day 1.png)\n\nText ![b](x y.png \"A title\") more ![c](plain.png).",
+            None,
+            &mut |url| {
+                asked.push(url.to_string());
+                Some("/img".to_string())
+            },
+        );
+        assert_eq!(asked, vec!["my%20photos/day%201.png", "x%20y.png", "plain.png"]);
+        assert!(!result.contains("!["), "got: {result}");
+    }
+
+    #[test]
+    fn test_encode_image_path_spaces_leaves_other_text_alone() {
+        // Nothing to do: no copy.
+        assert!(matches!(
+            encode_image_path_spaces("No image, just a [link](a b)."),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let unchanged = [
+            "![a](<my photos/a.png>)",
+            "![a](https://example.com/a b.png)",
+            "![a] (not an image)",
+            "![unclosed](a b.png",
+            "```\n![a](in code/a b.png)\n```\n",
+            "~~~~md\n![a](in code/a b.png)\n```\nstill code ![a](c d.png)\n~~~~\n",
+        ];
+        for markdown in unchanged {
+            assert_eq!(encode_image_path_spaces(&format!("{markdown}\n![x](y.png)")), format!("{markdown}\n![x](y.png)"));
+        }
+        assert_eq!(
+            encode_image_path_spaces("```\ncode\n```\n![a](after code/a b.png)"),
+            "```\ncode\n```\n![a](after%20code/a%20b.png)"
+        );
+        assert_eq!(
+            encode_image_path_spaces("![a](x y.png 'T t') ![b](p q.png)"),
+            "![a](x%20y.png 'T t') ![b](p%20q.png)"
+        );
+    }
+
+    /// `(markdown, what the space-encoding pass must return)`.
+    const IMAGE_SPACE_ROWS: &[(&str, &str)] = &[
+        // --- Not an image destination: never changed ---
+        ("Use `![alt](my file.png)` to embed.", "Use `![alt](my file.png)` to embed."),
+        ("Use ``a ` ![alt](my file.png)`` to embed.", "Use ``a ` ![alt](my file.png)`` to embed."),
+        ("A span `over\n![alt](two lines.png)` here.", "A span `over\n![alt](two lines.png)` here."),
+        ("Text.\n\n    ![a](indented code/a b.png)\n", "Text.\n\n    ![a](indented code/a b.png)\n"),
+        ("<pre>![a](in html/a b.png)</pre>", "<pre>![a](in html/a b.png)</pre>"),
+        ("<div>\n![a](in html/a b.png)\n</div>\n", "<div>\n![a](in html/a b.png)\n</div>\n"),
+        ("```\n![a](in code/a b.png)\n```\n", "```\n![a](in code/a b.png)\n```\n"),
+        (
+            "~~~~md\n![a](in code/a b.png)\n```\nstill code ![a](c d.png)\n~~~~\n",
+            "~~~~md\n![a](in code/a b.png)\n```\nstill code ![a](c d.png)\n~~~~\n",
+        ),
+        ("---\ntitle: ![a](b c.png)\n---\n\nBody.", "---\ntitle: ![a](b c.png)\n---\n\nBody."),
+        (r"\![a](b c)", r"\![a](b c)"),
+        (r"!\[a](b c)", r"!\[a](b c)"),
+        ("![a] (not an image)", "![a] (not an image)"),
+        ("![unclosed](a b.png", "![unclosed](a b.png"),
+        ("![a](a b.png\nnext line)", "![a](a b.png\nnext line)"),
+        ("No image, just a [link](a b).", "No image, just a [link](a b)."),
+        // --- Already a valid image: left exactly as written ---
+        ("![a](x.png)", "![a](x.png)"),
+        ("![a]( x.png )", "![a]( x.png )"),
+        ("![a](x.png (a title))", "![a](x.png (a title))"),
+        ("![a](x.png \"a title\")", "![a](x.png \"a title\")"),
+        ("![a](x.png 'a title')", "![a](x.png 'a title')"),
+        ("![a](<my photos/a.png>)", "![a](<my photos/a.png>)"),
+        ("![a](<my photos/a.png> \"t\")", "![a](<my photos/a.png> \"t\")"),
+        ("![a](photo(1).png)", "![a](photo(1).png)"),
+        // --- Remote: the editor leaves these alone too ---
+        ("![a](https://example.com/a b.png)", "![a](https://example.com/a b.png)"),
+        ("![a](data:image/png;base64,AA AA)", "![a](data:image/png;base64,AA AA)"),
+        // --- A local path with spaces, as the editor writes it ---
+        ("![a](my photos/day 1.png)", "![a](my%20photos/day%201.png)"),
+        ("![](my photos/day 1.png)", "![](my%20photos/day%201.png)"),
+        ("![a](photo (1) copy.png)", "![a](photo%20(1)%20copy.png)"),
+        ("![a](Screenshot (2).png)", "![a](Screenshot%20(2).png)"),
+        ("![a]( my file.png )", "![a]( my%20file.png )"),
+        ("![a](x y.png \"A title\")", "![a](x%20y.png \"A title\")"),
+        ("![a](x y.png 'T t') ![b](p q.png)", "![a](x%20y.png 'T t') ![b](p%20q.png)"),
+        (r"![a \] b](x y.png)", r"![a \] b](x%20y.png)"),
+        ("![a [nested] b](x y.png)", "![a [nested] b](x%20y.png)"),
+        ("`code` then ![a](b c.png)", "`code` then ![a](b%20c.png)"),
+        ("A lone ` backtick and ![a](b c.png)", "A lone ` backtick and ![a](b%20c.png)"),
+        (r"\\![a](b c.png)", r"\\![a](b%20c.png)"),
+        ("| A |\n| --- |\n| ![a](b c.png) |\n", "| A |\n| --- |\n| ![a](b%20c.png) |\n"),
+        ("> ![a](b c.png)", "> ![a](b%20c.png)"),
+        // Four spaces inside a list item is a paragraph, not code.
+        ("- item\n\n    ![a](b c.png)\n", "- item\n\n    ![a](b%20c.png)\n"),
+        ("```\ncode\n```\n![a](after code/a b.png)", "```\ncode\n```\n![a](after%20code/a%20b.png)"),
+        (
+            "---\ntitle: T\n---\n\n```\n![a](in code/a b.png)\n```\n\n![a](b c.png)\n",
+            "---\ntitle: T\n---\n\n```\n![a](in code/a b.png)\n```\n\n![a](b%20c.png)\n",
+        ),
+        ("Línea ñ ![a](día 1.png) fin", "Línea ñ ![a](día%201.png) fin"),
+        ("[![a](b c.png)](https://example.com)", "[![a](b%20c.png)](https://example.com)"),
+        ("![alt over\ntwo lines](b c.png)", "![alt over\ntwo lines](b%20c.png)"),
+        (r#"![a](x y.png "A \"quoted\" title")"#, r#"![a](x%20y.png "A \"quoted\" title")"#),
+        ("![a](it's a 'draft' copy.png)", "![a](it's%20a%20'draft'%20copy.png)"),
+        // A backtick in one block does not open a span that reaches the next.
+        ("# Title ` tick\n![a](b c.png) and ` tick", "# Title ` tick\n![a](b%20c.png) and ` tick"),
+        ("- one ` tick\n- ![a](b c.png) ` tick", "- one ` tick\n- ![a](b%20c.png) ` tick"),
+        // Read as CommonMark reads them: destination `photo`, with a title.
+        ("![a](photo (1))", "![a](photo (1))"),
+        ("![a](photo \"x\")", "![a](photo \"x\")"),
+        // With spaces in the path a trailing (…) belongs to the file name.
+        ("![a](my file.png (draft))", "![a](my%20file.png%20(draft))"),
+    ];
+
+    #[test]
+    fn test_encode_image_path_spaces_rows() {
+        let failures: Vec<String> = IMAGE_SPACE_ROWS
+            .iter()
+            .filter_map(|(markdown, expected)| {
+                let actual = encode_image_path_spaces(markdown);
+                (actual != *expected).then(|| format!("{markdown:?}\n  expected {expected:?}\n  got      {actual:?}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{} rows differ:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn test_image_forms_reach_the_resolver_as_images() {
+        // (markdown, destinations the resolver is asked for)
+        let rows: &[(&str, &[&str])] = &[
+            ("![a]( x.png )", &["x.png"]),
+            ("![a](x.png (a title))", &["x.png"]),
+            ("![a](x.png \"a title\")", &["x.png"]),
+            ("![a](x.png 'a title')", &["x.png"]),
+            ("![a](photo (1) copy.png)", &["photo%20(1)%20copy.png"]),
+            ("![a](my photos/day 1.png \"T\")", &["my%20photos/day%201.png"]),
+            ("- item\n\n    ![a](b c.png)\n", &["b%20c.png"]),
+            // The two unambiguous ways to name a file `photo (1)`.
+            ("![a](<photo (1)>)", &["photo (1)"]),
+            ("![a](photo%20(1))", &["photo%20(1)"]),
+            // Not images.
+            ("Use `![alt](my file.png)` to embed.", &[]),
+            ("Text.\n\n    ![a](indented code/a b.png)\n", &[]),
+            ("<pre>![a](in html/a b.png)</pre>", &[]),
+            (r"\![a](b c)", &[]),
+        ];
+        for (markdown, expected) in rows {
+            let mut asked: Vec<String> = Vec::new();
+            let typst = markdown_to_typst_with_images(markdown, None, &mut |url| {
+                asked.push(url.to_string());
+                Some("/img".to_string())
+            });
+            assert_eq!(&asked, expected, "{markdown:?} gave: {typst}");
+            if expected.is_empty() {
+                assert!(!typst.contains("%20"), "{markdown:?} was rewritten: {typst}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_image_terminator_is_not_printed() {
+        // Typst takes the `;` as the end of the expression, not as text.
+        for markdown in ["![a](x.png)", "![](x.png)"] {
+            let found = markdown_to_typst_with_images(markdown, None, &mut |_| Some("/img".to_string()));
+            let missing = markdown_to_typst_with_images(markdown, None, &mut |_| None);
+            for typst in [found, missing] {
+                let root = typst_syntax::parse(typst.trim_end());
+                assert!(root.errors().is_empty(), "{typst}");
+                let kinds: Vec<_> = root.children().map(|child| child.kind()).collect();
+                assert_eq!(
+                    kinds,
+                    vec![typst_syntax::SyntaxKind::Hash, typst_syntax::SyntaxKind::FuncCall, typst_syntax::SyntaxKind::Semicolon],
+                    "{typst}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_text_right_after_an_image_stays_text() {
+        use crate::export::typst_world::NotesageWorld;
+        // A placeholder (no file needed) followed by text Typst would
+        // otherwise read as more of the call.
+        for tail in ["[note]", "(Figure 1)", ".method", ";", "", " plain", "[a](b)", "::after"] {
+            let markdown = format!("Before ![a](missing.png){tail}\n\nNext paragraph.");
+            let typst = markdown_to_typst_with_images(&markdown, None, &mut |_| None);
+            let result = NotesageWorld::new(typst.clone()).export_pdf();
+            assert!(result.is_ok(), "{markdown:?} -> {typst:?}: {:?}", result.err());
         }
     }
 }
