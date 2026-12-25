@@ -24,16 +24,18 @@ sektion som är tom. Ungefär 600 tecken ryms på en skärm; skriptet varnar
 Skriv om den för varje släpp. Gammal text är sämre än ingen alls: den skickar
 folk att testa sådant som redan är ute.
 -->
-Kunskap: läs i telefonen vad din Mac har noterat från dina dokument.
+Två rättningar: en anteckning du redigerar, och en inspelning du pausat, förblir som du lämnade dem.
 
-NYTT
-• Kunskap, i Hems …-meny: ämnena dina dokument handlar om. Öppna ett för att
-se vad de säger, varje påstående med sitt citat och sitt dokument.
-• Sök bland ämnena, och gå från ett ämne till närliggande.
+RÄTTAT
+• Lämnar du en anteckning med Tillbaka eller ett svep sparas det du skrev.
+Förut försvann det, och en ny anteckning skapades aldrig.
+• En inspelning du pausat förblir pausad efter ett samtal, Siri eller ett
+alarm. Förut började den spela in igen av sig själv.
 
 PROVA
-• På Macen: Inställningar → Labb → Kunskap, och låt den läsa Inbox. Sedan i
-telefonen: Hem → … → Kunskap.
-• Öppna ett ämne och sedan ett dokument därifrån. Tillbaka ska gå dokument →
-ämne → lista → Hem.
-• Finns inte Kunskap i menyn har biblioteket inga poster ännu.
+• Tryck på + i en mapp, skriv några ord och tryck Tillbaka i stället för
+bocken. Anteckningen ska finnas i listan.
+• Öppna en anteckning, tryck Redigera, ändra den och svep tillbaka från
+vänsterkanten. Öppna den igen: ändringen ska finnas kvar.
+• Starta en inspelning, pausa den och ring sedan telefonen eller ställ en
+timer. När det är över ska inspelningen fortfarande vara pausad.

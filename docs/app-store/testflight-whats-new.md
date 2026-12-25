@@ -25,16 +25,18 @@ screen; the sender warns past that.
 Rewrite it for each release. Stale notes are worse than none — they send
 people testing something that already shipped.
 -->
-Knowledge: read on the phone what your Mac has noted from your documents.
+Two fixes: a note you are editing, and a recording you paused, stay as you left them.
 
-NEW
-• Knowledge, in Home's … menu: the topics your documents are about. Open one
-to see what they say, each claim with its quoted passage and its document.
-• Search the topics by name, and go from a topic to related ones.
+FIXED
+• Leaving a note with Back or a swipe keeps what you wrote. It used to be
+thrown away, and a new note was never created.
+• A recording you paused stays paused after a phone call, Siri or an alarm.
+It used to start recording again by itself.
 
 TRY
-• On the Mac: Settings → Labs → Knowledge, and let it read the Inbox. Then
-on the phone: Home → … → Knowledge.
-• Open a topic, then a document from it. Back should go document → topic →
-list → Home.
-• No Knowledge in the menu means the library has no records yet.
+• In a folder tap +, write a few words, then tap Back instead of the
+checkmark. The note should be in the list.
+• Open a note, tap Edit, change it, and swipe back from the left edge. Open
+it again: the change should be there.
+• Start a recording, pause it, then call the phone or set a timer. When that
+ends, the recording should still be paused.

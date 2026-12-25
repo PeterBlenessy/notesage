@@ -7,6 +7,11 @@ Paste the relevant section into TestFlight "What to Test" or App Store
 "What's New". Bullets come from merged PR titles with the commit scope
 stripped; tighten the wording before shipping a public release.
 
+## 0.68.2 — 2026-12-25
+
+- **Leaving a note with Back keeps what you wrote.** Tapping the Back button or swiping back while editing used to throw the text away, and a new note was never created.
+- **A recording you paused stays paused.** After a phone call, Siri or an alarm it used to start recording again by itself.
+
 ## 0.68.0 — 2026-12-21
 
 - **Read Knowledge on the phone.** Once a Mac has read documents into Knowledge, Home's … menu gets a Knowledge row: the topics, and for each topic its claims with their quotes and documents. Search topics by name and go from a topic to related ones. The phone only reads; it sends nothing to an AI connection.
