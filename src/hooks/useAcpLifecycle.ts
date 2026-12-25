@@ -247,6 +247,23 @@ interface SendToken {
   assistantMessageId: number;
 }
 
+/**
+ * Primary project of the conversation that owns a send: the project its tool
+ * approvals are looked up, and stored, under. `sandboxPaths` wins when the
+ * send is pinned to a project (a comment-sourced chat). `null` when the
+ * conversation has no project.
+ */
+function approvalProjectRootFor(
+  conversationId: string | null | undefined,
+  sandboxPaths: string[] | undefined,
+): string | null {
+  const paths = sandboxPaths ?? selectProjectPaths({
+    conversations: useChatStore.getState().conversations,
+    activeConversationId: conversationId ?? useChatStore.getState().activeConversationId,
+  });
+  return paths[0] ?? null;
+}
+
 /** Context of a conversation's last prompt, kept for `retryWithRestore`. */
 interface PromptContext {
   content: string;
@@ -620,10 +637,14 @@ export function useAcpLifecycle({ effectiveConnection, acpSystemMessage, buildAc
       const pathFilterRoots = sandboxScope;
       const homeDir = await getHomeDir();
       if (stopped()) return;
-      // Active project for scoped auto-allow lookup (#6b). Use the first selected
-      // project — multi-select edge cases (where the tool acts on a file in one of
-      // several roots) are an open question; first-selected is a reasonable default.
-      const activeProjectRoot = selectedProjectPaths[0] ?? null;
+      // Project for the scoped auto-allow lookup (#6b), and for an "Allow
+      // always" given on a card of this turn. Use the first selected project —
+      // multi-select edge cases (where the tool acts on a file in one of
+      // several roots) are an open question; first-selected is a reasonable
+      // default. Read from the conversation that OWNS the send, not from the
+      // foreground one: a cap-deferred send would otherwise look up, and
+      // store, approvals under the project of whatever chat is on screen.
+      const activeProjectRoot = approvalProjectRootFor(conversationId, opts?.sandboxPaths);
 
       const listenerDeps = {
         assistantMessageId,
@@ -1015,7 +1036,7 @@ export function useAcpLifecycle({ effectiveConnection, acpSystemMessage, buildAc
         pathFilterRoots,
         homeDir: prompt.homeDir,
         connectionId: effectiveConnection.id,
-        activeProjectRoot: selectedProjectPaths[0] ?? null,
+        activeProjectRoot: approvalProjectRootFor(conversationId, prompt.sandboxPaths),
         updateMessage,
         addMessage,
         setActiveTool,

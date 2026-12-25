@@ -20,12 +20,15 @@
  *
  * Worker-safety note: the pure string→string transforms here are consumed by
  * the markdown-parse Web Worker via the curated `markdown-preprocess-pure.ts`
- * re-export. This module's only import is the type-only `Editor` — no DOM,
- * no Tauri IPC, no editor-storage — so it stays worker-bundle-safe. The
+ * re-export. This module's only imports are the type-only `Editor` and
+ * markdown-it (pure JS; the callout converter asks it where code blocks and
+ * raw HTML are)
+ * — no DOM, no Tauri IPC, no editor-storage — so it stays worker-bundle-safe. The
  * `apply*ToEditor` / `inject*` helpers take an `Editor` at runtime and are
  * main-thread-only by construction (they are not re-exported to the worker).
  */
 import type { Editor } from "@tiptap/core";
+import markdownit from "markdown-it";
 // ---------------------------------------------------------------------------
 // Annotation serialization helpers (Task #12)
 // ---------------------------------------------------------------------------
@@ -285,17 +288,559 @@ export function stripGhostTaskItems(markdown: string): string {
  */
 const VALID_CALLOUT_TYPES = new Set(["note", "tip", "warning", "important"]);
 
+/** A run of backticks or tildes long enough to open or close a code fence. */
+const FENCE_MARK_RE = /`{3}|~{3}/;
+
+type MarkdownParser = ReturnType<typeof markdownit>;
+type MarkdownToken = ReturnType<MarkdownParser["parse"]>[number];
+
+/**
+ * The block parser the documents are loaded with, less its inline pass:
+ * block structure is all that is asked of it. Made on first use.
+ */
+let blockParser: MarkdownParser | null = null;
+
+function parseBlocks(markdown: string): MarkdownToken[] {
+  if (!blockParser) {
+    blockParser = markdownit({ html: true });
+    blockParser.core.ruler.disable(["inline", "linkify", "replacements", "smartquotes", "text_join"]);
+  }
+  return blockParser.parse(markdown, {});
+}
+
+/** The lines (0-based) that are code or raw HTML, where `> [!note]` is text. */
+function linesOfCodeAndHtml(markdown: string): Set<number> {
+  const lines = new Set<number>();
+  for (const token of parseBlocks(markdown)) {
+    if (!token.map) continue;
+    if (token.type !== "fence" && token.type !== "code_block" && token.type !== "html_block") continue;
+    for (let line = token.map[0]; line < token.map[1]; line++) lines.add(line);
+  }
+  return lines;
+}
+
+// --- Raw HTML in a callout body ---------------------------------------------
+//
+// A callout's body is handed on as Markdown between `<div class="callout">`
+// and `</div>`, so raw HTML in it is live. In the file the body is a
+// blockquote and its HTML cannot reach past the quote; between the two tags
+// it can: `</div>` closes the callout early, an unclosed `<div>` or `<b>`
+// takes in everything after the callout, `<script>` turns the rest of the
+// document into script text. The body is therefore checked, and a body whose
+// HTML does not add up has its tags made literal text (`<` → `&lt;`), which
+// is how the whole body was shown before it was read as Markdown.
+
+/** Where raw HTML starts, as markdown-it sees it: `<` and a letter, `/`, `!` or `?`. */
+const HTML_START_RE = /<[A-Za-z/!?]/;
+
+/** The `<` of everything that can be a tag, and of everything that can be HTML at all. */
+const TAG_START_RE = /<(?=[A-Za-z/])/g;
+const ANY_HTML_START_RE = /<(?=[A-Za-z/!?])/g;
+
+/** What an escaped line of an HTML block must not turn into: a code fence. */
+const LEADING_FENCE_RE = /^((?:\s|>)*)(`{3,}|~{3,})/;
+
+/** Elements without content: they are never open. `</br>` and the like close nothing. */
+const VOID_ELEMENTS = new Set(
+  "area base basefont bgsound br col embed frame hr image img input keygen link meta param source track wbr".split(" "),
+);
+
+/**
+ * Elements a body cannot hold however they are closed. Most make the HTML
+ * parser read what follows as text; `frameset` can replace the document's
+ * body; in `svg` and `math` the parser follows other rules (`<x/>` closes
+ * there and nowhere else), and the editor has no node for either.
+ */
+const UNSAFE_ELEMENTS = new Set(
+  "script style textarea title iframe xmp noembed noframes noscript plaintext frameset svg math".split(" "),
+);
+
+const HTML_SPACE_RE = /[\t\n\f\r ]/;
+const TAG_NAME_END_RE = /[\t\n\f\r />]/;
+const ATTRIBUTE_NAME_END_RE = /[\t\n\f\r />=]/;
+const UNQUOTED_VALUE_END_RE = /[\t\n\f\r >]/;
+const COMMENT_END_RE = /--!?>/g;
+
+interface HtmlTag {
+  name: string;
+  /** `<x/>` is an opening tag too: HTML takes no notice of the slash. */
+  closing: boolean;
+}
+
+/**
+ * The tags in a piece of raw HTML, read the way the HTML parser reads them
+ * (not the way markdown-it decided the piece was HTML). `null` if something
+ * in it does not end within it: a comment, a tag cut off in an attribute —
+ * the HTML parser would go on looking for the end in what follows.
+ */
+function scanHtmlTags(html: string): HtmlTag[] | null {
+  const tags: HtmlTag[] = [];
+  let at = 0;
+  while ((at = html.indexOf("<", at)) !== -1) {
+    const rest = at + 1;
+    const first = html[rest] ?? "";
+
+    if (html.startsWith("!--", rest)) {
+      const text = rest + 3;
+      // `<!-->` and `<!--->` are whole comments.
+      if (html.startsWith(">", text)) { at = text + 1; continue; }
+      if (html.startsWith("->", text)) { at = text + 2; continue; }
+      COMMENT_END_RE.lastIndex = text;
+      if (!COMMENT_END_RE.exec(html)) return null;
+      at = COMMENT_END_RE.lastIndex;
+      continue;
+    }
+    // Not HTML: a comment that ends at the first `>`, whatever was meant.
+    if (html.startsWith("![CDATA[", rest)) return null;
+
+    const closing = first === "/";
+    let i = closing ? rest + 1 : rest;
+    if (first === "!" || first === "?" || (closing && !/[A-Za-z>]/.test(html[i] ?? ""))) {
+      // A declaration, a processing instruction, `</3`: all end at the next `>`.
+      const end = html.indexOf(">", rest);
+      if (end === -1) return null;
+      at = end + 1;
+      continue;
+    }
+    if (!/[A-Za-z]/.test(html[i] ?? "")) { at = rest; continue; } // `<` as text, `</>`
+
+    const nameStart = i;
+    while (i < html.length && !TAG_NAME_END_RE.test(html[i])) i++;
+    const name = html.slice(nameStart, i).toLowerCase();
+
+    for (;;) {
+      while (i < html.length && HTML_SPACE_RE.test(html[i])) i++;
+      if (i >= html.length) return null;
+      if (html[i] === ">") { i++; break; }
+      if (html[i] === "/") { i++; continue; }
+      // An attribute: its name, then perhaps `=` and a value.
+      i++;
+      while (i < html.length && !ATTRIBUTE_NAME_END_RE.test(html[i])) i++;
+      while (i < html.length && HTML_SPACE_RE.test(html[i])) i++;
+      if (html[i] !== "=") continue;
+      i++;
+      while (i < html.length && HTML_SPACE_RE.test(html[i])) i++;
+      const quote = html[i];
+      if (quote === '"' || quote === "'") {
+        const end = html.indexOf(quote, i + 1);
+        if (end === -1) return null;
+        i = end + 1;
+      } else {
+        while (i < html.length && !UNQUOTED_VALUE_END_RE.test(html[i])) i++;
+      }
+    }
+    tags.push({ name, closing });
+    at = i;
+  }
+  return tags;
+}
+
+interface HtmlProbeEnv {
+  /** The inline token being parsed. */
+  current: MarkdownToken | null;
+  /** Per inline token, every offset of its content at which a tag was looked for. */
+  positions: Map<MarkdownToken, number[]>;
+}
+
+interface ParsedBody {
+  tokens: MarkdownToken[];
+  positions: Map<MarkdownToken, number[]>;
+}
+
+/**
+ * markdown-it, set up to also say WHERE in a paragraph its inline HTML is.
+ * An `html_inline` token carries the tag's text but not its place, and
+ * searching the paragraph for that text can land in a code span that holds
+ * the same tag. So a rule that never matches is put just before the
+ * `html_inline` rule and notes each position it is tried at; every inline
+ * tag starts at one of them.
+ */
+let htmlParser: MarkdownParser | null = null;
+
+function parseBody(markdown: string): ParsedBody {
+  if (!htmlParser) {
+    const md = markdownit({ html: true });
+    md.inline.ruler.before("html_inline", "html_position", (state, silent) => {
+      const env = state.env as HtmlProbeEnv;
+      // Not while a link label is only being measured, and not in an image's
+      // alt text, which is parsed as a text of its own.
+      if (!silent && env.current && state.src === env.current.content) {
+        const found = env.positions.get(env.current);
+        if (found) found.push(state.pos);
+        else env.positions.set(env.current, [state.pos]);
+      }
+      return false;
+    });
+    // markdown-it's own `inline` core rule, which also says which token is parsed.
+    md.core.ruler.at("inline", (state) => {
+      const env = state.env as HtmlProbeEnv;
+      for (const token of state.tokens) {
+        if (token.type !== "inline") continue;
+        env.current = token;
+        state.md.inline.parse(token.content, state.md, state.env, token.children ?? []);
+      }
+      env.current = null;
+    });
+    htmlParser = md;
+  }
+  const env: HtmlProbeEnv = { current: null, positions: new Map() };
+  return { tokens: htmlParser.parse(markdown, env), positions: env.positions };
+}
+
+const CALLOUT_CLOSE = "</div>";
+
+/** A body as it is parsed: followed by the tag that has to end its callout. */
+function withCalloutClose(body: string[]): string {
+  return `${body.join("\n")}\n\n${CALLOUT_CLOSE}\n`;
+}
+
+/** Whether the body ends by itself, so that the closing tag after it is seen as one. */
+function endsBeforeCalloutClose(tokens: MarkdownToken[], bodyLength: number): boolean {
+  const last = tokens[tokens.length - 1];
+  return (
+    last?.type === "html_block" &&
+    last.level === 0 &&
+    last.map !== null &&
+    last.map[0] >= bodyLength &&
+    last.content.trim() === CALLOUT_CLOSE
+  );
+}
+
+/**
+ * The HTML blocks that do not end at a blank line, as markdown-it's
+ * `html_block` rule lists them: what opens one and what closes it.
+ */
+const OPEN_ENDED_HTML_BLOCKS: [open: RegExp, close: RegExp][] = [
+  [/^<(script|pre|style|textarea)(?=(\s|>|$))/i, /<\/(script|pre|style|textarea)>/i],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+];
+
+/** An HTML block the parser found that never reaches its closing sequence. */
+function isUnclosedHtmlBlock(token: MarkdownToken): boolean {
+  if (token.type !== "html_block") return false;
+  const content = token.content.trimStart();
+  const kind = OPEN_ENDED_HTML_BLOCKS.find(([open]) => open.test(content));
+  return kind !== undefined && !kind[1].test(content);
+}
+
+/**
+ * Whether the raw HTML of a body adds up: every element it opens is closed
+ * again, in order, and inside the same block or mark of the Markdown around
+ * it. The last part matters as much as the first. Markdown closes its own
+ * elements (`</li>`, `</td>`, `</blockquote>`) and the HTML parser closes
+ * with them whatever the body left open inside; the body's own closing tag,
+ * found later, then closes the nearest element of that name — for `</div>`,
+ * the callout.
+ *
+ * `own` says which lines are the body's own: the lines of a callout nested
+ * in it were made by this converter, hold a body that has passed this check
+ * already, and are not looked at.
+ */
+function isHtmlBalanced(tokens: MarkdownToken[], own: boolean[]): boolean {
+  // An element name, or null for a block or mark Markdown opened.
+  const open: (string | null)[] = [];
+
+  const read = (html: string): boolean => {
+    const tags = scanHtmlTags(html);
+    if (!tags) return false;
+    for (const tag of tags) {
+      if (UNSAFE_ELEMENTS.has(tag.name)) return false;
+      if (VOID_ELEMENTS.has(tag.name)) continue;
+      if (!tag.closing) open.push(tag.name);
+      else if (open.pop() !== tag.name) return false;
+    }
+    return true;
+  };
+  const structure = (nesting: number): boolean => {
+    if (nesting === 1) open.push(null);
+    return nesting !== -1 || open.pop() === null;
+  };
+
+  let lastMap: [number, number] | null = null;
+  for (const token of tokens) {
+    if (token.map) lastMap = token.map;
+    const start = (token.map ?? lastMap)?.[0] ?? 0;
+    if (start >= own.length) break;
+    if (token.type === "html_block") {
+      const mine = token.content.split("\n").filter((_, k) => own[start + k]);
+      if (!read(mine.join("\n"))) return false;
+    } else if (token.type === "inline") {
+      if (!own[start]) continue;
+      for (const child of token.children ?? []) {
+        if (!(child.type === "html_inline" ? read(child.content) : structure(child.nesting))) return false;
+      }
+    } else if (!structure(token.nesting)) {
+      return false;
+    }
+  }
+  return open.length === 0;
+}
+
+/**
+ * The places of an inline token's tags in the body: for each `<` of each
+ * `html_inline` child, its line and column. `null` where they cannot be
+ * told for certain (a table cell that holds `\|`, an indent with a tab in
+ * it, the same text twice on a line); the caller then takes the whole lines.
+ *
+ * A paragraph's content is its lines less their container prefix (`> `, a
+ * list indent), so each line of it is found whole in its line of the body.
+ */
+function locateInlineTags(
+  token: MarkdownToken,
+  tried: number[],
+  firstLine: number,
+  body: string[],
+): [line: number, column: number][] | null {
+  const contentLines = token.content.split("\n");
+  // Per content line: where it starts in the content, and in its body line.
+  const starts: number[] = [];
+  const columns: number[] = [];
+  let offset = 0;
+  for (let k = 0; k < contentLines.length; k++) {
+    const source = body[firstLine + k];
+    if (source === undefined) return null;
+    const column = contentLines[k] === "" ? -1 : source.indexOf(contentLines[k]);
+    if (column === -1 || source.indexOf(contentLines[k], column + 1) !== -1) return null;
+    starts.push(offset);
+    columns.push(column);
+    offset += contentLines[k].length + 1;
+  }
+
+  const found: [number, number][] = [];
+  let next = 0;
+  let from = 0;
+  for (const child of token.children ?? []) {
+    if (child.type !== "html_inline") continue;
+    while (next < tried.length && !(tried[next] >= from && token.content.startsWith(child.content, tried[next]))) next++;
+    if (next >= tried.length) return null;
+    const at = tried[next];
+    from = at + child.content.length;
+    // A whole comment or declaration is no tag and stays what it is.
+    if (/^<[!?]/.test(child.content) && scanHtmlTags(child.content)) continue;
+    for (let i = child.content.indexOf("<"); i !== -1; i = child.content.indexOf("<", i + 1)) {
+      let k = starts.length - 1;
+      while (starts[k] > at + i) k--;
+      const column = columns[k] + (at + i - starts[k]);
+      if (body[firstLine + k][column] !== "<") return null;
+      found.push([firstLine + k, column]);
+    }
+  }
+  return found;
+}
+
+/**
+ * A body with every tag of its own raw HTML made literal text. Code spans
+ * and code blocks are not HTML and are not touched.
+ */
+function makeHtmlLiteral(parsed: ParsedBody, body: string[], own: boolean[]): string[] {
+  // Lines to take whole: of a paragraph whose tags could not be placed, of an
+  // HTML block, and of an HTML block in which something does not end.
+  const whole = new Set<number>();
+  const blockLines = new Set<number>();
+  const brokenLines = new Set<number>();
+  const columns = new Map<number, number[]>();
+
+  let lastMap: [number, number] | null = null;
+  for (const token of parsed.tokens) {
+    if (token.map) lastMap = token.map;
+    const map = token.map ?? lastMap;
+    if (!map || map[0] >= body.length) continue;
+    if (token.type === "html_block") {
+      const start = map[0];
+      const tags = scanHtmlTags(token.content.split("\n").filter((_, k) => own[start + k]).join("\n"));
+      // A whole comment and nothing else: no tag, and it stays what it is.
+      if (tags?.length === 0) continue;
+      for (let line = start; line < map[1]; line++) (tags ? blockLines : brokenLines).add(line);
+    } else if (token.type === "inline" && own[map[0]] && token.children?.some((child) => child.type === "html_inline")) {
+      const found = locateInlineTags(token, parsed.positions.get(token) ?? [], map[0], body);
+      if (!found) {
+        for (let line = map[0]; line < map[1]; line++) whole.add(line);
+        continue;
+      }
+      for (const [line, column] of found) {
+        const onLine = columns.get(line);
+        if (onLine) onLine.push(column);
+        else columns.set(line, [column]);
+      }
+    }
+  }
+
+  return body.map((line, n) => {
+    if (!own[n]) return line;
+    // An HTML block's lines become Markdown; a fence line among them must
+    // not start a code block that runs on over what follows.
+    if (brokenLines.has(n)) return line.replace(ANY_HTML_START_RE, "&lt;").replace(LEADING_FENCE_RE, "$1\\$2");
+    if (blockLines.has(n)) return line.replace(TAG_START_RE, "&lt;").replace(LEADING_FENCE_RE, "$1\\$2");
+    if (whole.has(n)) return line.replace(TAG_START_RE, "&lt;");
+    const at = columns.get(n);
+    if (!at) return line;
+    let escaped = line;
+    for (const column of [...at].sort((a, b) => b - a)) {
+      escaped = `${escaped.slice(0, column)}&lt;${escaped.slice(column + 1)}`;
+    }
+    return escaped;
+  });
+}
+
+/**
+ * How many times the openers of unclosed HTML blocks are escaped one parse at
+ * a time before the rest are taken in one step, and how many passes a body
+ * gets in all before every `<` in it is escaped.
+ */
+const EXACT_OPENER_PASSES = 3;
+const MAX_HTML_PASSES = 8;
+
+/**
+ * One step towards a body whose raw HTML cannot reach outside its callout.
+ * Returns the changed body, or `null` when there is nothing left to change.
+ *
+ *   1. An HTML block that never reaches its closing sequence (`<!--` without
+ *      `-->`, `<pre>` without `</pre>`) hides the rest of the body — to the
+ *      HTML parser, the rest of the document. Only its opener is escaped:
+ *      what it hid is Markdown again and is looked at in the next step.
+ *   2. Otherwise, HTML that does not add up (`isHtmlBalanced`) is made
+ *      literal, every tag of it.
+ */
+function settleHtmlStep(parsed: ParsedBody, body: string[], own: boolean[], pass: number): string[] | null {
+  const openers = new Set<number>();
+  for (const token of parsed.tokens) {
+    if (token.map && token.map[0] < body.length && own[token.map[0]] && isUnclosedHtmlBlock(token)) {
+      openers.add(token.map[0]);
+    }
+  }
+  if (openers.size > 0) {
+    if (pass >= EXACT_OPENER_PASSES) {
+      // Each escaped opener can uncover the next, one parse apiece. After a
+      // few of those, take every line that starts like an opener and has no
+      // closing sequence anywhere after it: none of them can be closed.
+      const lastClose = OPEN_ENDED_HTML_BLOCKS.map(([, close]) => {
+        let n = body.length - 1;
+        while (n >= 0 && !close.test(body[n])) n--;
+        return n;
+      });
+      body.forEach((line, n) => {
+        const start = line.replace(/^[\s>]+/, "");
+        const kind = OPEN_ENDED_HTML_BLOCKS.findIndex(([open]) => open.test(start));
+        if (own[n] && kind !== -1 && lastClose[kind] < n) openers.add(n);
+      });
+    }
+    return body.map((line, n) => (openers.has(n) ? line.replace("<", "&lt;") : line));
+  }
+  return isHtmlBalanced(parsed.tokens, own) ? null : makeHtmlLiteral(parsed, body, own);
+}
+
+/** A span of lines, `end` not included. */
+interface LineRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Make a callout's body, with its `> ` prefixes gone, end where the callout
+ * does.
+ *
+ * In the file the body is a blockquote, and the end of the quote ends
+ * whatever was left open in it. Between `<div>` and `</div>` nothing does:
+ * raw HTML reaches the HTML parser as it is, and an unclosed code fence runs
+ * on through the closing tag and takes the rest of the document into a code
+ * block. Only raw HTML and fences can do that, so a body with neither is
+ * returned untouched and unparsed. Otherwise:
+ *
+ *   - raw HTML that could reach outside the callout is made literal text
+ *     (`settleHtmlStep`, repeated until a parse finds nothing more);
+ *   - a code fence still open at the end of the body is closed;
+ *   - if the body still does not end by itself, `quote` is true and the
+ *     caller leaves the body in its blockquote.
+ *
+ * `nested` are the lines of the callouts nested in the body, already
+ * converted: each is a closed block of its own.
+ */
+function settleCalloutBody(body: string[], nested: LineRange[]): { lines: string[]; quote: boolean } {
+  const own = body.map(() => true);
+  for (const range of nested) own.fill(false, range.start, range.end);
+  const ownText = nested.length === 0 ? body.join("\n") : body.filter((_, n) => own[n]).join("\n");
+  const hasHtml = HTML_START_RE.test(ownText);
+  if (!hasHtml && !FENCE_MARK_RE.test(ownText)) return { lines: body, quote: false };
+
+  let lines = body;
+  // Without raw HTML only the blocks matter (is a fence left open?).
+  let parsed: ParsedBody = hasHtml
+    ? parseBody(withCalloutClose(lines))
+    : { tokens: parseBlocks(withCalloutClose(lines)), positions: new Map() };
+  for (let pass = 0; hasHtml; pass++) {
+    const settled = settleHtmlStep(parsed, lines, own, pass);
+    if (!settled) break;
+    // Out of passes, or a step that changed nothing: leave no `<` at all.
+    const giveUp = pass >= MAX_HTML_PASSES || settled.every((line, n) => line === lines[n]);
+    lines = giveUp ? lines.map((line, n) => (own[n] ? line.replace(/</g, "&lt;") : line)) : settled;
+    parsed = parseBody(withCalloutClose(lines));
+    if (giveUp) break;
+  }
+  if (endsBeforeCalloutClose(parsed.tokens, lines.length)) return { lines, quote: false };
+
+  // What is left is a code fence that was never closed. Close it, with the
+  // marker it was opened with: the body can then stand unquoted, where the
+  // converters that run after this one (diagrams, page breaks) can read it.
+  const last = parsed.tokens[parsed.tokens.length - 1];
+  if (last?.type === "fence" && last.level === 0) {
+    const closed = [...lines, last.markup];
+    if (endsBeforeCalloutClose(parseBlocks(withCalloutClose(closed)), closed.length)) {
+      return { lines: closed, quote: false };
+    }
+  }
+  return { lines, quote: true };
+}
+
+/**
+ * The element whose children are a callout's content: the callout's `<div>`,
+ * or — for a body `convertCalloutsToHtml` left quoted — the blockquote in it.
+ * Shared by the Callout node and its worker shim (`parseHTML`'s
+ * `contentElement`), so both read what the converter writes.
+ */
+export function calloutContentElement(dom: HTMLElement): HTMLElement {
+  if (dom.getAttribute("data-callout-body") !== "quote") return dom;
+  const quote = Array.from(dom.children).find((child) => child.tagName === "BLOCKQUOTE");
+  return (quote as HTMLElement | undefined) ?? dom;
+}
+
 /**
  * Convert Obsidian-style callout syntax (`> [!type]`) to HTML `<div>` elements
  * before tiptap-markdown parses the content. This ensures callout blocks are
  * recognized as `Callout` nodes instead of plain blockquotes.
  *
+ * This is the inverse of the Callout node's serializer, which writes the body
+ * as Markdown with `> ` before each line. So the body is handed on AS
+ * MARKDOWN: the prefixes are removed and the lines are set between the `<div>`
+ * and `</div>` with a blank line on each side, which is what makes markdown-it
+ * end the HTML block there and parse the body (bold, links, lists, code, a
+ * nested quote or callout). It used to be HTML-escaped into one `<p>`, where
+ * no Markdown is parsed, so formatting came back as literal characters and
+ * each later save escaped them once more.
+ *
+ * Unquoted, the body has lost the quote that kept it together; see
+ * `settleCalloutBody` for what is done about raw HTML and unclosed code
+ * fences in it. A body that would still not end with its callout keeps its
+ * `> ` prefixes and is marked `data-callout-body="quote"`;
+ * `calloutContentElement` then reads the content out of that blockquote.
+ *
+ * Callout syntax inside a code block is code and is left alone.
+ *
  * Regular blockquotes starting with `[!` but with an invalid type are left
  * as plain blockquotes.
  */
 export function convertCalloutsToHtml(markdown: string): string {
-  const lines = markdown.split("\n");
+  return convertCalloutLines(markdown.split("\n")).lines.join("\n");
+}
+
+/** `convertCalloutsToHtml` on lines; also says which lines of the result it made. */
+function convertCalloutLines(lines: string[]): { lines: string[]; converted: LineRange[] } {
   const result: string[] = [];
+  const converted: LineRange[] = [];
+  let sawFenceMark = false;
+  let codeLines: Set<number> | null = null;
   let i = 0;
 
   while (i < lines.length) {
@@ -307,8 +852,12 @@ export function convertCalloutsToHtml(markdown: string): string {
     if (headerMatch) {
       const type = headerMatch[1].toLowerCase();
       const title = headerMatch[2]?.trim() || null;
+      // Only after a line that could open a code fence can this one be code,
+      // and whether it is depends on lists and quotes a line scan cannot
+      // follow: the block parser says (once per document).
+      const isCode = sawFenceMark && (codeLines ??= linesOfCodeAndHtml(lines.join("\n"))).has(i);
 
-      if (VALID_CALLOUT_TYPES.has(type)) {
+      if (VALID_CALLOUT_TYPES.has(type) && !isCode) {
         // Collect all continuation lines (lines starting with `>`)
         const bodyLines: string[] = [];
         i++;
@@ -318,34 +867,43 @@ export function convertCalloutsToHtml(markdown: string): string {
           bodyLines.push(content);
           i++;
         }
+        while (bodyLines.length > 0 && bodyLines[0].trim() === "") bodyLines.shift();
+        while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === "") bodyLines.pop();
 
         // Build HTML div for tiptap-markdown to parse
-        const titleAttr = title ? ` data-title="${title.replace(/"/g, "&quot;")}"` : "";
-        const bodyHtml = bodyLines.length > 0
-          ? bodyLines
-              .map((line) => (line.trim() === "" ? "</p><p>" : escapeHtml(line)))
-              .join("\n")
-          : "";
+        const titleAttr = title ? ` data-title="${escapeHtml(title).replace(/"/g, "&quot;")}"` : "";
+        const attrs = `class="callout callout-${type}" data-callout-type="${type}"${titleAttr}`;
+        const start = result.length;
 
-        result.push(
-          `<div class="callout callout-${type}" data-callout-type="${type}"${titleAttr}>`,
-          `<p>${bodyHtml}</p>`,
-          `</div>`,
-          ""
-        );
+        if (bodyLines.length === 0) {
+          result.push(`<div ${attrs}>`, "<p></p>", CALLOUT_CLOSE, "");
+        } else {
+          // A callout inside this one is converted the same way, and first:
+          // its body is settled by itself, and this one's around it.
+          const inner = convertCalloutLines(bodyLines);
+          const body = settleCalloutBody(inner.lines, inner.converted);
+          if (body.quote) {
+            const quoted = body.lines.map((line) => (line === "" ? ">" : `> ${line}`));
+            result.push(`<div ${attrs} data-callout-body="quote">`, "", ...quoted, "", CALLOUT_CLOSE, "");
+          } else {
+            result.push(`<div ${attrs}>`, "", ...body.lines, "", CALLOUT_CLOSE, "");
+          }
+        }
+        converted.push({ start, end: result.length });
         continue;
       }
     }
 
+    sawFenceMark ||= FENCE_MARK_RE.test(lines[i]);
     result.push(lines[i]);
     i++;
   }
 
-  return result.join("\n");
+  return { lines: result, converted };
 }
 
 /**
- * Minimal HTML entity escaping for callout body text.
+ * Minimal HTML entity escaping for text set inside an attribute value.
  */
 function escapeHtml(text: string): string {
   return text
@@ -754,6 +1312,9 @@ function parseMetadataString(raw: string): ColumnMetadata {
   return meta;
 }
 
+/** The `>` markers of a line inside one or more blockquotes. */
+const QUOTE_MARKERS_RE = /^(?:[ \t]*>[ \t]?)+/;
+
 /**
  * Extract column metadata comments from GFM table header rows and strip
  * them from the markdown text.
@@ -771,8 +1332,12 @@ export function extractTableColumnMetadata(markdown: string): {
   let tableIdx = 0;
 
   for (let i = 0; i < lines.length - 1; i++) {
-    const line = lines[i];
-    const nextLine = lines[i + 1];
+    // A table in a quote or a callout is a table node like any other, and
+    // `applyTableColumnMetadata` counts it: so must this. Its rows carry the
+    // quote's `>` markers, which are set aside here and put back below.
+    const quote = lines[i].match(QUOTE_MARKERS_RE)?.[0] ?? "";
+    const line = lines[i].slice(quote.length);
+    const nextLine = lines[i + 1].replace(QUOTE_MARKERS_RE, "");
 
     // Check if this looks like a table header row: starts and ends with |
     // and the next line is a separator row (| --- | --- |)
@@ -822,7 +1387,7 @@ export function extractTableColumnMetadata(markdown: string): {
     if (hasMetadata) {
       metadata.set(tableIdx, columnMetadata);
       // Reconstruct the header line without metadata comments
-      lines[i] = `|${cleanedCells.join("|")}|`;
+      lines[i] = `${quote}|${cleanedCells.join("|")}|`;
     }
 
     tableIdx++;

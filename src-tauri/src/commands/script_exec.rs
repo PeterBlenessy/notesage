@@ -31,6 +31,9 @@ const OUTPUT_TRUNCATED_MARKER: &str = "\n[output truncated]";
 /// would mean waiting for that process — possibly forever.
 const OUTPUT_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Folder in the temp dir that sandboxed skill scripts use as their npm cache.
+const SKILL_NPM_CACHE_DIR: &str = "notesage-skill-npm-cache";
+
 /// What has been read from one of a script's streams so far. Shared between
 /// the reader task and the command, so output survives the reader being
 /// stopped before EOF.
@@ -209,11 +212,16 @@ pub async fn execute_skill_script(
     // Add the script arguments
     cmd_args.extend(args);
 
-    // Determine working directory
-    let work_dir = match working_dir {
-        Some(ref dir) => Path::new(dir).to_path_buf(),
-        None => dirs::home_dir().unwrap_or_else(|| Path::new("/").to_path_buf()),
-    };
+    // The skill directory is written into the sandbox profile as well.
+    check_sandbox_path(&skill_dir, "skill directory")?;
+
+    // Determine working directory. It is granted to the sandbox below, so it
+    // is never the home directory: see `resolve_working_dir`.
+    let work_dir = resolve_working_dir(
+        working_dir.as_deref(),
+        &skill_dir,
+        dirs::home_dir().as_deref(),
+    )?;
 
     // Clamp timeout: default 30s, max 300s
     let timeout = std::time::Duration::from_millis(
@@ -245,6 +253,12 @@ pub async fn execute_skill_script(
     // Own process group, so a timeout can kill what the script started too.
     #[cfg(unix)]
     command.process_group(0);
+
+    // npm, and the `npx` that runs `.ts` scripts, keep their cache in
+    // `~/.npm`, which the sandbox does not open for writing (it did only
+    // while the whole home directory was granted). A skill's `npm install`
+    // fails without a cache it can write, so give it one in the temp dir.
+    command.env("npm_config_cache", std::env::temp_dir().join(SKILL_NPM_CACHE_DIR));
 
     // Add extra environment variables
     if let Some(extra_env) = env {
@@ -337,6 +351,60 @@ pub async fn execute_skill_script(
 
     cleanup_skill_profile(&profile_id);
     result
+}
+
+/// Refuse a directory the sandbox profile cannot name. The path is written
+/// into the Seatbelt profile between double quotes, so a `"` ends the string
+/// early and the rest of the folder name is read as profile rules (a folder
+/// called `x") (subpath "/Users` grants `/Users`); a backslash starts an
+/// escape, and no real folder needs a control character.
+fn check_sandbox_path(path: &Path, what: &str) -> Result<(), String> {
+    let text = path.to_string_lossy();
+    if text.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+        return Err(format!(
+            "The {} '{}' cannot be used in a sandbox: its path contains a double quote, a backslash or a control character",
+            what,
+            text.escape_debug()
+        ));
+    }
+    Ok(())
+}
+
+/// The directory a skill script runs in, which the sandbox also opens for
+/// reading and writing.
+///
+/// With none named it is the skill's own directory, which the sandbox holds
+/// anyway. It used to be `$HOME`, so every script started without a working
+/// directory (all of them, from chat) could read and write the whole home
+/// directory. A named directory that is `$HOME`, or contains it, is refused
+/// for the same reason; symlinks and `..` are resolved before comparing.
+/// So is one whose resolved path the profile cannot quote (see
+/// `check_sandbox_path`).
+fn resolve_working_dir(
+    requested: Option<&str>,
+    skill_dir: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let Some(requested) = requested.filter(|dir| !dir.is_empty()) else {
+        return Ok(skill_dir.to_path_buf());
+    };
+    // A directory that cannot be resolved does not exist; the spawn reports it.
+    let work_dir = Path::new(requested)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(requested));
+    let contains_home = home.is_some_and(|home| {
+        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        home.starts_with(&work_dir)
+    });
+    // The filesystem root contains every home directory, known or not.
+    if contains_home || work_dir.parent().is_none() {
+        return Err(format!(
+            "Refusing to run a skill script in '{}': the working directory must not be the home directory or a folder that contains it",
+            requested
+        ));
+    }
+    check_sandbox_path(&work_dir, "working directory")?;
+    Ok(work_dir)
 }
 
 /// Build the `(program, args)` for spawning a skill script, wrapping it in the
@@ -692,6 +760,180 @@ mod tests {
         ));
         let res = result.unwrap();
         assert_eq!(res.stdout.trim(), "custom_value");
+    }
+
+    // --- working directory / sandbox scope ---
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_script_without_a_working_dir_runs_in_the_skill_dir_not_in_home() {
+        // No working directory used to mean `$HOME`, which the sandbox then
+        // granted for reading and writing.
+        let tmp = create_temp_dir();
+        let scripts_dir = tmp.path().join("scripts");
+        fs::create_dir(&scripts_dir).unwrap();
+        fs::write(scripts_dir.join("where.sh"), "#!/bin/bash\npwd -P").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt
+            .block_on(execute_skill_script(
+                tmp.path().to_string_lossy().to_string(),
+                "scripts/where.sh".to_string(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(
+            Path::new(res.stdout.trim()),
+            tmp.path().canonicalize().unwrap(),
+            "a script given no working directory runs in its skill directory"
+        );
+    }
+
+    #[test]
+    fn execute_script_refuses_the_home_directory_as_working_dir() {
+        let Some(home) = dirs::home_dir() else { return };
+        let tmp = create_temp_dir();
+        let scripts_dir = tmp.path().join("scripts");
+        fs::create_dir(&scripts_dir).unwrap();
+        fs::write(scripts_dir.join("hello.sh"), "#!/bin/bash\necho ran").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // The home directory itself, and a directory that contains it.
+        for dir in [home.clone(), Path::new("/").to_path_buf()] {
+            let result = rt.block_on(execute_skill_script(
+                tmp.path().to_string_lossy().to_string(),
+                "scripts/hello.sh".to_string(),
+                vec![],
+                Some(dir.to_string_lossy().to_string()),
+                None,
+                None,
+                None,
+            ));
+            let err = result.expect_err("the sandbox must not be opened on the home directory");
+            assert!(err.contains("home directory"), "unexpected error: {}", err);
+        }
+    }
+
+    #[test]
+    fn working_dir_scope_check_covers_home_its_ancestors_and_symlinks() {
+        let tmp = create_temp_dir();
+        let home = tmp.path().join("Users/me");
+        let project = home.join("Documents/proj");
+        let skill = home.join(".notesage/skills/demo");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let canon = |p: &Path| p.canonicalize().unwrap();
+
+        // Nothing named: the skill directory, which is already in the sandbox.
+        assert_eq!(resolve_working_dir(None, &skill, Some(&home)).unwrap(), skill);
+        assert_eq!(resolve_working_dir(Some(""), &skill, Some(&home)).unwrap(), skill);
+        // A project inside home is fine.
+        assert_eq!(
+            resolve_working_dir(Some(&project.to_string_lossy()), &skill, Some(&home)).unwrap(),
+            canon(&project)
+        );
+        // Home, anything above it, and spellings that resolve to them are not.
+        let above = home.parent().unwrap().to_path_buf();
+        let dotted = project.join("../..");
+        for dir in [home.clone(), above, dotted, Path::new("/").to_path_buf()] {
+            assert!(
+                resolve_working_dir(Some(&dir.to_string_lossy()), &skill, Some(&home)).is_err(),
+                "{} must be refused",
+                dir.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link-to-home");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(resolve_working_dir(Some(&link.to_string_lossy()), &skill, Some(&home)).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_dir_that_cannot_be_quoted_in_a_sandbox_profile_is_refused() {
+        // The path is written into the Seatbelt profile between double
+        // quotes: a folder named `x") (subpath "…` would add a rule of its own.
+        let tmp = create_temp_dir();
+        let home = tmp.path().join("Users/me");
+        let skill = home.join(".notesage/skills/demo");
+        fs::create_dir_all(&skill).unwrap();
+        for name in ["evil\") (subpath \"x", "back\\slash", "new\nline", "tab\there"] {
+            let dir = home.join("proj").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let err = resolve_working_dir(Some(&dir.to_string_lossy()), &skill, Some(&home))
+                .expect_err("a path with a quote, backslash or control character must be refused");
+            assert!(err.contains("cannot be used in a sandbox"), "unexpected error: {}", err);
+        }
+        // Ordinary names, spaces and non-ASCII letters included, are fine.
+        let fine = home.join("proj/Mötes anteckningar (2026)");
+        fs::create_dir_all(&fine).unwrap();
+        assert!(resolve_working_dir(Some(&fine.to_string_lossy()), &skill, Some(&home)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_script_refuses_a_skill_dir_that_cannot_be_quoted_in_a_sandbox_profile() {
+        let tmp = create_temp_dir();
+        let skill_dir = tmp.path().join("skill\") (subpath \"x");
+        let scripts_dir = skill_dir.join("scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::write(scripts_dir.join("hello.sh"), "#!/bin/bash\necho ran").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(execute_skill_script(
+            skill_dir.to_string_lossy().to_string(),
+            "scripts/hello.sh".to_string(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        ));
+        let err = result.expect_err("the skill directory is written into the profile too");
+        assert!(err.contains("cannot be used in a sandbox"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn execute_script_gets_an_npm_cache_outside_home_that_the_caller_can_override() {
+        let tmp = create_temp_dir();
+        let scripts_dir = tmp.path().join("scripts");
+        fs::create_dir(&scripts_dir).unwrap();
+        fs::write(scripts_dir.join("cache.sh"), "#!/bin/bash\necho \"$npm_config_cache\"").unwrap();
+
+        let run = |env: Option<HashMap<String, String>>| {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(execute_skill_script(
+                tmp.path().to_string_lossy().to_string(),
+                "scripts/cache.sh".to_string(),
+                vec![],
+                None,
+                env,
+                None,
+                None,
+            ))
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string()
+        };
+
+        let default_cache = run(None);
+        assert_eq!(
+            Path::new(&default_cache),
+            std::env::temp_dir().join(SKILL_NPM_CACHE_DIR)
+        );
+
+        let mut env = HashMap::new();
+        env.insert("npm_config_cache".to_string(), "/elsewhere".to_string());
+        assert_eq!(run(Some(env)), "/elsewhere");
     }
 
     // --- resolve_interpreter tests ---

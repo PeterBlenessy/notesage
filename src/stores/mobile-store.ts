@@ -30,6 +30,7 @@ import {
   type IosRecordingStatus,
 } from "@/lib/ios-api";
 import { t } from "@/lib/i18n";
+import { flushOpenDraft } from "@/lib/mobile-draft-flush";
 import {
   PINS_FILE_REL_PATH,
   parsePinsFileContent,
@@ -816,6 +817,9 @@ export const useMobileStore = create<MobileStore>()(
 
       jumpToFolder: (ref) => {
         navigationGate?.();
+        // A notification tap lands here from anywhere — including the middle
+        // of an edit, which it must not throw away (`mobile-draft-flush`).
+        flushOpenDraft();
         set({ folderStack: [ref], openDoc: null, knowledgeOpen: false, knowledgeTopic: null });
       },
 
@@ -853,6 +857,9 @@ export const useMobileStore = create<MobileStore>()(
 
       closeDocument: () => {
         navigationGate?.();
+        // The system's pop arrives here with the Reader's own save-then-leave
+        // out of reach, so the draft is saved from this side.
+        flushOpenDraft();
         set({ openDoc: null, docStack: [] });
       },
 

@@ -5,6 +5,7 @@ import { tauriApi } from '@/lib/tauri';
 import { getFileType, isBinaryFileType } from '@/lib/file-utils';
 import { parseFrontmatter } from '@/lib/frontmatter';
 import { setBinaryData } from '@/lib/binary-cache';
+import { saveBeforeOpening } from '@/lib/open-document';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { toast } from 'sonner';
 import type { Frontmatter } from '@/lib/frontmatter';
@@ -145,7 +146,16 @@ export function searchWorkspaceFiles(
   return results.slice(0, 20);
 }
 
-/** Try to open a file path as an editor tab. Returns true on success. */
+/**
+ * Try to open a file path in the editor. Resolves `true` when the path was
+ * handled, `false` when it could not be read (the caller may try another
+ * candidate).
+ *
+ * The open document is saved first (`saveBeforeOpening`): `openTab` evicts it
+ * without saving. If that save fails the document stays open, a toast has
+ * said why, and this still resolves `true` — the link was handled, and
+ * falling through to another root or to the system opener would be wrong.
+ */
 export async function tryOpenFile(
   filePath: string,
   openTab: OpenTabFn,
@@ -156,13 +166,16 @@ export async function tryOpenFile(
     if (isBinaryFileType(fileType)) {
       const bytes = await tauriApi.readBinaryFile(filePath);
       setBinaryData(filePath, new Uint8Array(bytes));
+      if (!(await saveBeforeOpening(filePath))) return true;
       openTab(filePath, fileName, '', null, fileType);
     } else {
       const raw = await tauriApi.readFile(filePath);
       if (fileType === 'markdown') {
         const { frontmatter, content: body } = parseFrontmatter(raw);
+        if (!(await saveBeforeOpening(filePath))) return true;
         openTab(filePath, fileName, body, frontmatter, fileType);
       } else {
+        if (!(await saveBeforeOpening(filePath))) return true;
         openTab(filePath, fileName, raw, null, fileType);
       }
     }

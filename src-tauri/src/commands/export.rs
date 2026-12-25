@@ -2,7 +2,7 @@ use crate::export::html_styles::{html_css, wrap_html_document};
 use crate::export::markdown_to_docx::{markdown_to_docx, DocxOptions};
 use crate::export::markdown_to_html::markdown_to_html;
 use crate::export::markdown_to_pptx::markdown_to_pptx;
-use crate::export::markdown_to_typst::markdown_to_typst;
+use crate::export::markdown_to_typst::markdown_to_typst_with_images;
 use crate::export::page_settings::DocumentPageSettings;
 use crate::export::templates::{generate_typst_styles, PageSize, Template, TemplateOptions};
 use crate::export::typography::TypographyPresets;
@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Convert markdown to PDF bytes using the Typst engine.
+///
+/// `document_path` is the Markdown file being exported. Images are looked up
+/// relative to its folder first and `project_root` second, and only files
+/// inside one of those two folders are read (see [`PdfImageLoader`]).
 #[tauri::command]
 pub async fn export_pdf(
     markdown: String,
@@ -23,11 +27,21 @@ pub async fn export_pdf(
     typography: Option<TypographyPresets>,
     page_settings: Option<DocumentPageSettings>,
     embedded_svgs: Option<Vec<String>>,
+    document_path: Option<String>,
 ) -> Result<Vec<u8>, String> {
     let page_size = PageSize::from_str(&page_size)?;
 
+    // Typst only sees the files registered in this in-memory world. The main
+    // source is set once the document's images have been loaded into it.
+    let world = NotesageWorld::new(String::new());
+    let mut images = PdfImageLoader::new(&world, project_root.as_deref(), document_path.as_deref());
+
     // Convert markdown to Typst markup
-    let typst_content = markdown_to_typst(&markdown, embedded_svgs.as_deref());
+    let typst_content = markdown_to_typst_with_images(
+        &markdown,
+        embedded_svgs.as_deref(),
+        &mut |url| images.resolve(url),
+    );
 
     // Generate source: use typography presets if provided, else fall back to template
     let presets = typography.unwrap_or_default();
@@ -53,12 +67,7 @@ pub async fn export_pdf(
     }
 
     // Compile to PDF
-    let world = NotesageWorld::new(source);
-
-    // Resolve drawing SVG files from the project root
-    if let Some(ref root) = project_root {
-        resolve_drawing_svgs(&markdown, root, &world);
-    }
+    world.set_main_source(source);
 
     // Register embedded SVGs (from inline charts/drawings) as virtual files.
     // Pre-process with usvg to convert <text> elements to <path> — Typst's
@@ -485,30 +494,180 @@ pub(crate) fn svg_to_png(svg_str: &str) -> Option<(Vec<u8>, u32, u32)> {
     Some((pixmap.encode_png().ok()?, orig_w, orig_h))
 }
 
-/// Scan markdown for `.excalidraw` image references and add corresponding SVG files
-/// to the Typst world so they can be included in the PDF.
-fn resolve_drawing_svgs(markdown: &str, project_root: &str, world: &NotesageWorld) {
-    // Simple pattern: ![...](path.excalidraw)
-    for line in markdown.lines() {
-        if let Some(start) = line.find("](") {
-            if let Some(end) = line[start..].find(')') {
-                let url = &line[start + 2..start + end];
-                if url.ends_with(".excalidraw") {
-                    let svg_relative = format!("{}.svg", url.trim_end_matches(".excalidraw"));
-                    // Resolve the SVG path on disk relative to project root
-                    let svg_disk_path = if svg_relative.starts_with('/') {
-                        // Path like /.notesage/drawings/abc.svg — relative to project root
-                        format!("{}{}", project_root, svg_relative)
-                    } else {
-                        format!("{}/{}", project_root, svg_relative)
-                    };
-                    if let Ok(data) = std::fs::read(&svg_disk_path) {
-                        // Add as virtual file with the same path used in the Typst source
-                        world.add_file(&svg_relative, data);
-                    }
-                }
+/// Largest image file the PDF export reads into memory.
+const MAX_PDF_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether an image destination points somewhere other than a local file.
+/// Mirrors what the editor passes through untouched (`resolveImageSrc`).
+fn is_remote_image_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "data:", "blob:", "asset:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+        || lower.contains("://")
+}
+
+/// Whether images may be read from anywhere under `dir`. A root that is the
+/// filesystem root, the home folder or an ancestor of it would let a document
+/// the user did not write pull any image on the machine, or in the home
+/// folder, into its PDF. `dir` and `home` are canonical paths.
+fn is_usable_image_root(dir: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    dir.parent().is_some() && !home.is_some_and(|home| home.starts_with(dir))
+}
+
+/// Loads the local images a document references into the Typst world.
+///
+/// Typst compiles against an in-memory world and aborts the whole compile on
+/// an image it cannot load, so every Markdown image goes through
+/// [`PdfImageLoader::resolve`]: an image that loads is registered under a
+/// generated name, and for anything else the converter writes a placeholder.
+///
+/// A destination is resolved the way the editor shows it, relative to the
+/// document's folder, with the project root as a second base (drawing and
+/// chart sidecars are written relative to it). Whatever the destination says
+/// (`..`, an absolute path, a symlink), only a file that really lies inside
+/// one of those two folders is read. Either folder is ignored when it is too
+/// wide to be a root (see [`is_usable_image_root`]).
+struct PdfImageLoader<'w> {
+    world: &'w NotesageWorld,
+    /// Canonical folder of the exported document.
+    document_dir: Option<PathBuf>,
+    /// Canonical project root.
+    project_root: Option<PathBuf>,
+    /// Canonical file → generated Typst path (`None`: Typst cannot use it).
+    loaded: std::collections::HashMap<PathBuf, Option<String>>,
+}
+
+impl<'w> PdfImageLoader<'w> {
+    fn new(world: &'w NotesageWorld, project_root: Option<&str>, document_path: Option<&str>) -> Self {
+        Self::with_home(world, project_root, document_path, dirs::home_dir().as_deref())
+    }
+
+    /// `home` is the user's home folder, a parameter so tests need not touch `$HOME`.
+    fn with_home(
+        world: &'w NotesageWorld,
+        project_root: Option<&str>,
+        document_path: Option<&str>,
+        home: Option<&std::path::Path>,
+    ) -> Self {
+        let home = home.map(|home| home.canonicalize().unwrap_or_else(|_| home.to_path_buf()));
+        let usable_root = |dir: &std::path::Path| {
+            let dir = dir.is_absolute().then(|| dir.canonicalize().ok()).flatten()?;
+            is_usable_image_root(&dir, home.as_deref()).then_some(dir)
+        };
+        Self {
+            world,
+            document_dir: document_path
+                .and_then(|path| std::path::Path::new(path).parent())
+                .and_then(&usable_root),
+            project_root: project_root
+                .map(std::path::Path::new)
+                .and_then(&usable_root),
+            loaded: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The Typst path of the image at `url`, loading the file on first use.
+    /// The file is remembered by its canonical path, so one image written in
+    /// several ways (`a.png`, `./a.png`) is read and registered once.
+    fn resolve(&mut self, url: &str) -> Option<String> {
+        let file = self.locate(url)?;
+        if let Some(known) = self.loaded.get(&file) {
+            return known.clone();
+        }
+        let name = self.load(&file);
+        self.loaded.insert(file, name.clone());
+        name
+    }
+
+    fn load(&self, file: &std::path::Path) -> Option<String> {
+        let metadata = std::fs::metadata(file).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_PDF_IMAGE_BYTES {
+            return None;
+        }
+        let data = std::fs::read(file).ok()?;
+
+        // Typst picks the decoder from the file extension before it looks at
+        // the bytes. A generated name without one makes it go by content, so a
+        // JPEG saved as `.png` still loads. SVG is the exception: it is only
+        // recognised from content when its namespace is near the start.
+        let base = format!("/document-image-{}", self.loaded.len());
+        let extension = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        let mut names = Vec::new();
+        if let Some(ext) = extension.filter(|ext| ext == "svg" || ext == "svgz") {
+            names.push(format!("{}.{}", base, ext));
+        }
+        names.push(base);
+
+        names.into_iter().find(|name| self.typst_can_render(name, &data))
+    }
+
+    /// The file `url` refers to, if it exists inside the document's folder or
+    /// the project root.
+    fn locate(&self, url: &str) -> Option<PathBuf> {
+        if is_remote_image_url(url) {
+            return None;
+        }
+        // The editor percent-encodes spaces in image paths; a file may also
+        // really be named with a `%`, so the spelling as written is tried too.
+        let decoded = urlencoding::decode(url).ok().map(|path| path.into_owned());
+        let spellings = [decoded.as_deref().filter(|path| *path != url), Some(url)];
+
+        let found = spellings
+            .into_iter()
+            .flatten()
+            .flat_map(|path| self.candidates(path))
+            .filter_map(|candidate| candidate.canonicalize().ok())
+            .find(|file| self.is_inside_roots(file));
+        found
+    }
+
+    fn candidates(&self, path: &str) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(from_root) = path.strip_prefix('/') {
+            // A leading slash is either relative to the project root (drawing
+            // sidecars: `/.notesage/drawings/a.svg`) or a filesystem path
+            // (pasted images are referenced by their absolute path).
+            if let Some(root) = &self.project_root {
+                candidates.push(root.join(from_root));
+            }
+            candidates.push(PathBuf::from(path));
+        } else {
+            if let Some(dir) = &self.document_dir {
+                candidates.push(dir.join(path));
+            }
+            if let Some(root) = &self.project_root {
+                candidates.push(root.join(path));
             }
         }
+        candidates
+    }
+
+    /// `file` must be canonical: `..` and symlinks are resolved before the
+    /// containment check, so neither can lead out of the two folders.
+    fn is_inside_roots(&self, file: &std::path::Path) -> bool {
+        [&self.document_dir, &self.project_root]
+            .into_iter()
+            .flatten()
+            .any(|root| file.starts_with(root))
+    }
+
+    /// Register `data` under `name` if Typst can lay it out as an image. Typst
+    /// itself is asked, by compiling a one-image document in the same world:
+    /// that covers every way an image can fail to compile (unknown format,
+    /// corrupt data, an SVG linking to a file the world does not hold). The
+    /// decode is memoized by Typst, so the real compile does not repeat it.
+    fn typst_can_render(&self, name: &str, data: &[u8]) -> bool {
+        self.world.add_file(name, data.to_vec());
+        self.world.set_main_source(format!("#image(\"{}\")", name));
+        if self.world.compile().is_ok() {
+            return true;
+        }
+        self.world.remove_file(name);
+        false
     }
 }
 
@@ -1268,5 +1427,384 @@ mod tests {
             "import must NOT save to .notesage/, got: {}",
             result.path
         );
+    }
+
+    // --- PDF export: images referenced from the document ---
+
+    /// A small valid PNG.
+    fn sample_png() -> Vec<u8> {
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(48, 48).unwrap();
+        for (i, px) in pixmap.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = (i as u32).wrapping_mul(2654435761).to_le_bytes();
+            px.copy_from_slice(&[v[0], v[1], v[2], 255]);
+        }
+        pixmap.encode_png().unwrap()
+    }
+
+    /// Export `markdown` as the document at `document` inside `project_root`.
+    async fn pdf_for(
+        markdown: &str,
+        project_root: Option<&std::path::Path>,
+        document: Option<&std::path::Path>,
+    ) -> Result<Vec<u8>, String> {
+        export_pdf(
+            markdown.to_string(),
+            "Test".to_string(),
+            "clean".to_string(),
+            false,
+            false,
+            "a4".to_string(),
+            project_root.map(|p| p.to_string_lossy().to_string()),
+            None,
+            None,
+            None,
+            document.map(|p| p.to_string_lossy().to_string()),
+        )
+        .await
+    }
+
+    /// Whether the PDF carries an embedded raster image (an image XObject;
+    /// a stream's dictionary is never compressed, so the marker is findable).
+    fn has_embedded_image(pdf: &[u8]) -> bool {
+        const MARKER: &[u8] = b"/Subtype /Image";
+        pdf.windows(MARKER.len()).any(|w| w == MARKER)
+    }
+
+    /// A project folder with a note in `notes/` and the files given, each
+    /// created with the sample PNG as its content.
+    fn project_with_images(images: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("notes")).unwrap();
+        for image in images {
+            let path = project.path().join(image);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, sample_png()).unwrap();
+        }
+        let document = project.path().join("notes/trip.md");
+        std::fs::write(&document, "").unwrap();
+        (project, document)
+    }
+
+    #[tokio::test]
+    async fn pdf_export_embeds_a_local_image() {
+        // Relative to the project root, the only base the export knew before
+        // it was told where the document is.
+        let (project, _) = project_with_images(&["images/photo.png"]);
+
+        let pdf = pdf_for("# Trip\n\n![photo](images/photo.png)\n\nAfter.", Some(project.path()), None)
+            .await
+            .expect("a note with an ordinary image must export");
+
+        assert_eq!(&pdf[0..5], b"%PDF-");
+        assert!(has_embedded_image(&pdf), "the image is missing from the PDF");
+    }
+
+    #[tokio::test]
+    async fn pdf_export_resolves_images_relative_to_the_document() {
+        // What the editor writes: a path relative to the note's own folder.
+        let (project, document) = project_with_images(&["images/photo.png", "notes/assets/local.png"]);
+
+        for markdown in ["![photo](../images/photo.png)", "![](./assets/local.png)", "![](assets/local.png)"] {
+            let pdf = pdf_for(markdown, Some(project.path()), Some(&document))
+                .await
+                .unwrap_or_else(|e| panic!("{markdown} failed: {e}"));
+            assert!(has_embedded_image(&pdf), "{markdown} was not embedded");
+        }
+
+        // A note that is not part of any project.
+        let pdf = pdf_for("![](assets/local.png)", None, Some(&document)).await.unwrap();
+        assert!(has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_embeds_a_pasted_image_referenced_by_absolute_path() {
+        let (project, document) = project_with_images(&["notes/.notesage/images/abc.png"]);
+        let absolute = project.path().join("notes/.notesage/images/abc.png");
+
+        let pdf = pdf_for(
+            &format!("![pasted-image.png]({})", absolute.display()),
+            Some(project.path()),
+            Some(&document),
+        )
+        .await
+        .unwrap();
+
+        assert!(has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_resolves_paths_with_spaces_and_percent_encoding() {
+        let (project, document) = project_with_images(&["notes/my photos/día 1.png", "notes/100%25.png"]);
+
+        for markdown in [
+            // As the editor writes it to the exported Markdown.
+            "![a](my photos/día 1.png)",
+            "![a](my photos/día 1.png \"A title\")",
+            // As other tools write it.
+            "![a](my%20photos/d%C3%ADa%201.png)",
+            "![a](<my photos/día 1.png>)",
+            // A file whose real name contains an escape sequence.
+            "![a](100%25.png)",
+        ] {
+            let pdf = pdf_for(markdown, Some(project.path()), Some(&document))
+                .await
+                .unwrap_or_else(|e| panic!("{markdown} failed: {e}"));
+            assert!(has_embedded_image(&pdf), "{markdown} was not embedded");
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_export_survives_a_missing_image() {
+        let (project, document) = project_with_images(&[]);
+
+        let pdf = pdf_for("Before.\n\n![gone](images/gone.png)\n\nAfter.", Some(project.path()), Some(&document))
+            .await
+            .expect("a missing image must not fail the export");
+
+        assert_eq!(&pdf[0..5], b"%PDF-");
+        assert!(!has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_survives_a_remote_image() {
+        let (project, document) = project_with_images(&[]);
+
+        let pdf = pdf_for(
+            "![logo](https://example.com/logo.png)\n\n![](http://example.com/a.jpg)\n\n![](data:image/png;base64,AAAA)",
+            Some(project.path()),
+            Some(&document),
+        )
+        .await
+        .expect("a remote image must not fail the export");
+
+        assert_eq!(&pdf[0..5], b"%PDF-");
+        assert!(!has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_survives_an_image_typst_cannot_decode() {
+        let (project, document) = project_with_images(&[]);
+        std::fs::write(project.path().join("notes/broken.png"), b"this is not a picture").unwrap();
+        std::fs::write(project.path().join("notes/cut.png"), &sample_png()[..40]).unwrap();
+        std::fs::write(project.path().join("notes/broken.svg"), b"<svg xmlns=\"http://www.w3.org/2000/svg\"><g>").unwrap();
+        std::fs::create_dir_all(project.path().join("notes/folder.png")).unwrap();
+
+        let pdf = pdf_for(
+            "![a](broken.png)\n\n![b](cut.png)\n\n![c](broken.svg)\n\n![d](folder.png)",
+            Some(project.path()),
+            Some(&document),
+        )
+        .await
+        .expect("an undecodable image must not fail the export");
+
+        assert_eq!(&pdf[0..5], b"%PDF-");
+        assert!(!has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_goes_by_content_when_the_extension_is_wrong() {
+        // A PNG saved under a JPEG name: the editor shows it, so the PDF should too.
+        let (project, document) = project_with_images(&["notes/really-a-png.jpg"]);
+
+        let pdf = pdf_for("![](really-a-png.jpg)", Some(project.path()), Some(&document)).await.unwrap();
+
+        assert!(has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_does_not_read_images_outside_the_document_folders() {
+        // outside/        <- neither the project nor the note's folder
+        //   secret.png
+        //   project/
+        //     notes/trip.md
+        //     notes/link.png -> ../../secret.png
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.png");
+        std::fs::write(&secret, sample_png()).unwrap();
+        let project = outside.path().join("project");
+        std::fs::create_dir_all(project.join("notes")).unwrap();
+        let document = project.join("notes/trip.md");
+        std::fs::write(&document, "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, project.join("notes/link.png")).unwrap();
+
+        let markdown = format!(
+            "![]({abs})\n\n![](../../secret.png)\n\n![](..%2F..%2Fsecret.png)\n\n![](/../secret.png)\n\n![](link.png)\n\n![](file://{abs})",
+            abs = secret.display()
+        );
+        let pdf = pdf_for(&markdown, Some(&project), Some(&document))
+            .await
+            .expect("an image outside the document folders must not fail the export");
+
+        assert_eq!(&pdf[0..5], b"%PDF-");
+        assert!(!has_embedded_image(&pdf), "a file outside the project was read into the PDF");
+
+        // With nothing to resolve against, nothing is read at all.
+        let pdf = pdf_for(&format!("![]({})", secret.display()), None, None).await.unwrap();
+        assert!(!has_embedded_image(&pdf));
+    }
+
+    #[tokio::test]
+    async fn pdf_export_embeds_a_drawing_sidecar_and_survives_a_missing_one() {
+        let (project, document) = project_with_images(&[]);
+        std::fs::create_dir_all(project.path().join(".notesage/drawings")).unwrap();
+        std::fs::write(
+            project.path().join(".notesage/drawings/sketch.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+
+        // Drawing references are rooted at the project, with or without the slash.
+        let with_sidecar = pdf_for(
+            "![Sketch](/.notesage/drawings/sketch.excalidraw)\n\n![Sketch](.notesage/drawings/sketch.excalidraw)",
+            Some(project.path()),
+            Some(&document),
+        )
+        .await
+        .expect("a drawing with its SVG sidecar must export");
+        let without_sidecar = pdf_for(
+            "![Sketch](/.notesage/drawings/gone.excalidraw)\n\n![Chart](/.notesage/charts/gone.json)",
+            Some(project.path()),
+            Some(&document),
+        )
+        .await
+        .expect("a drawing whose SVG sidecar is missing must not fail the export");
+
+        assert_eq!(&with_sidecar[0..5], b"%PDF-");
+        assert_eq!(&without_sidecar[0..5], b"%PDF-");
+
+        // A vector image leaves no marker to look for in the PDF, so ask the
+        // loader what the converter is told for each of those references.
+        let world = NotesageWorld::new(String::new());
+        let mut images = PdfImageLoader::new(&world, project.path().to_str(), document.to_str());
+        assert!(images.resolve("/.notesage/drawings/sketch.svg").is_some());
+        assert!(images.resolve(".notesage/drawings/sketch.svg").is_some());
+        assert_eq!(images.resolve("/.notesage/drawings/gone.svg"), None);
+        assert_eq!(images.resolve("/.notesage/charts/gone.svg"), None);
+    }
+
+    #[test]
+    fn pdf_image_loader_registers_each_image_once() {
+        let (project, document) = project_with_images(&["notes/a.png"]);
+        let world = NotesageWorld::new(String::new());
+        let mut images = PdfImageLoader::new(
+            &world,
+            project.path().to_str(),
+            document.to_str(),
+        );
+
+        let first = images.resolve("a.png").expect("the image loads");
+        assert_eq!(images.resolve("a.png"), Some(first.clone()));
+        assert_eq!(images.resolve("missing.png"), None);
+        assert_eq!(images.resolve("https://example.com/a.png"), None);
+
+        // The generated name is what the Typst source refers to.
+        world.set_main_source(format!("#image(\"{}\")", first));
+        assert!(world.compile().is_ok());
+    }
+
+    #[tokio::test]
+    async fn pdf_export_keeps_text_right_after_an_image_as_text() {
+        let (project, document) = project_with_images(&["notes/photo.png"]);
+
+        for tail in ["[note]", "(Figure 1)", ".method", ";", "", " plain", "[a](b)"] {
+            let markdown = format!("Before ![a](photo.png){tail}\n\n![](photo.png){tail}\n\nAfter.");
+            let pdf = pdf_for(&markdown, Some(project.path()), Some(&document))
+                .await
+                .unwrap_or_else(|e| panic!("{markdown:?} failed: {e}"));
+            assert!(has_embedded_image(&pdf), "{markdown:?} lost its image");
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_export_embeds_an_image_whose_name_has_parentheses_and_spaces() {
+        let (project, document) = project_with_images(&["notes/photo (1) copy.png", "notes/x.png"]);
+
+        for markdown in [
+            "![a](photo (1) copy.png)",
+            "![a]( x.png )",
+            "![a](x.png (a title))",
+            "![a](x.png \"a title\")",
+        ] {
+            let pdf = pdf_for(markdown, Some(project.path()), Some(&document))
+                .await
+                .unwrap_or_else(|e| panic!("{markdown} failed: {e}"));
+            assert!(has_embedded_image(&pdf), "{markdown} was not embedded");
+        }
+    }
+
+    #[test]
+    fn pdf_image_loader_reads_a_file_once_however_it_is_spelled() {
+        let (project, document) = project_with_images(&["notes/a.png"]);
+        let world = NotesageWorld::new(String::new());
+        let mut images = PdfImageLoader::new(&world, project.path().to_str(), document.to_str());
+
+        let first = images.resolve("a.png").expect("the image loads");
+        for spelling in ["./a.png", ".//a.png", "../notes/a.png", "notes/a.png", "/notes/a.png"] {
+            assert_eq!(images.resolve(spelling).as_ref(), Some(&first), "{spelling} was loaded again");
+        }
+    }
+
+    #[test]
+    fn pdf_image_loader_ignores_a_root_that_would_expose_the_home_folder() {
+        // home/                 <- stands in for the user's home folder
+        //   private.png
+        //   loose.md            <- a document saved directly in it
+        //   project/notes/trip.md
+        //   project/in-project.png
+        let home = tempfile::tempdir().unwrap();
+        let home_dir = home.path().canonicalize().unwrap();
+        std::fs::write(home_dir.join("private.png"), sample_png()).unwrap();
+        std::fs::write(home_dir.join("loose.md"), "").unwrap();
+        std::fs::create_dir_all(home_dir.join("project/notes")).unwrap();
+        std::fs::write(home_dir.join("project/in-project.png"), sample_png()).unwrap();
+        let private = home_dir.join("private.png");
+        let world = NotesageWorld::new(String::new());
+        let loader = |project_root: Option<&std::path::Path>, document: &std::path::Path| {
+            PdfImageLoader::with_home(
+                &world,
+                project_root.and_then(|p| p.to_str()),
+                document.to_str(),
+                Some(&home_dir),
+            )
+        };
+
+        // A document directly in the home folder: its folder is not a root.
+        let mut images = loader(None, &home_dir.join("loose.md"));
+        assert_eq!(images.resolve("private.png"), None);
+        assert_eq!(images.resolve(private.to_str().unwrap()), None);
+        // ...unless a project root covers the image.
+        let mut images = loader(Some(&home_dir.join("project")), &home_dir.join("loose.md"));
+        assert!(images.resolve("project/in-project.png").is_none(), "only the project root resolves");
+        assert!(images.resolve("in-project.png").is_some());
+        assert_eq!(images.resolve("private.png"), None);
+
+        // The home folder, an ancestor of it, or `/` as the project root.
+        let document = home_dir.join("project/notes/trip.md");
+        for root in [home_dir.as_path(), home_dir.parent().unwrap(), std::path::Path::new("/")] {
+            let mut images = loader(Some(root), &document);
+            assert_eq!(images.resolve(private.to_str().unwrap()), None, "root {root:?} was accepted");
+            assert_eq!(images.resolve("../../private.png"), None, "root {root:?} was accepted");
+        }
+
+        // A folder inside the home folder is an ordinary root.
+        let mut images = loader(Some(&home_dir.join("project")), &document);
+        assert!(images.resolve("../in-project.png").is_some());
+        assert!(images.resolve("/in-project.png").is_some());
+    }
+
+    #[test]
+    fn image_root_must_not_be_the_filesystem_root_or_contain_home() {
+        use std::path::Path;
+        let home = Some(Path::new("/Users/me"));
+        assert!(!is_usable_image_root(Path::new("/"), home));
+        assert!(!is_usable_image_root(Path::new("/Users"), home));
+        assert!(!is_usable_image_root(Path::new("/Users/me"), home));
+        assert!(is_usable_image_root(Path::new("/Users/me/Documents"), home));
+        assert!(is_usable_image_root(Path::new("/Users/meadow"), home));
+        assert!(is_usable_image_root(Path::new("/Volumes/USB/notes"), home));
+        // Without a known home folder only `/` can be ruled out.
+        assert!(!is_usable_image_root(Path::new("/"), None));
+        assert!(is_usable_image_root(Path::new("/srv/notes"), None));
     }
 }

@@ -8,7 +8,7 @@ import { useDirectApiChat } from '@/hooks/useDirectApiChat';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useSkillStore } from '@/stores/skill-store';
 import { useChatStore } from '@/stores/chat-store';
-import { usePermissionStore } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE } from '@/stores/permission-store';
 import { knowledgeAskTier, rememberKnowledgeAsk } from '@/lib/knowledge/ask-permission';
 import { useToolPermissionStore } from '@/stores/tool-permission-store';
 import { invoke } from '@tauri-apps/api/core';
@@ -1413,6 +1413,275 @@ describe('useDirectApiChat — skill-script approvals are pinned to content (aud
   });
 });
 
+// "Allow always" on a tool card used to be stored, and looked up, with no
+// connection and no project, which the store reads as "any": one click in a
+// scratch project with a local model approved the tool in every project under
+// every connection.
+describe('useDirectApiChat — "Allow always" is scoped to the connection and the chat\'s project', () => {
+  const PROJECT_A = '/projects/a';
+  const PROJECT_B = '/projects/b';
+  let emitToolCall = true;
+  let toolCall: { id: string; name: string; arguments: Record<string, unknown> };
+
+  const pendingRequest = () => Object.values(useToolPermissionStore.getState().pending)[0] ?? null;
+  const writeCalls = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'write_file');
+
+  function makeConv(id: string, projectPaths: string[]) {
+    const now = Date.now();
+    return {
+      id,
+      title: id,
+      messages: [],
+      createdAt: now,
+      updatedAt: now,
+      projectPaths,
+      segments: [{ projectPaths, sessionId: null, startMessageIndex: 0, historyIncluded: false }],
+      activeSegmentIndex: 0,
+      pendingProjectSwitch: null,
+      activeLeafId: null,
+    };
+  }
+
+  beforeEach(() => {
+    emitToolCall = true;
+    toolCall = { id: 'call-w', name: 'write_file', arguments: { path: `${PROJECT_A}/out.md`, content: 'x' } };
+    useSettingsStore.setState({ toolCallingEnabled: true, chatHistoryLimit: 0, requireAllToolConfirmations: false, homeDir: '/home/u' });
+    useSkillStore.setState({
+      skills: [{ name: 'demo', description: 'Demo', source: 'notesage-global', path: '/skills/demo', has_scripts: true, has_references: false }],
+      skillTools: [],
+      enabledOverrides: {},
+      agents: [],
+      activeAgentName: 'general-assistant',
+      agentEnabledOverrides: {},
+    });
+    useChatStore.setState({
+      conversations: [makeConv('conv-a', [PROJECT_A]), makeConv('conv-b', [PROJECT_B]), makeConv('conv-loose', [])],
+      activeConversationId: 'conv-a',
+    });
+    useSessionRunStore.setState({ runs: {}, foregroundConversationId: null });
+    resetPermissionStores();
+    setMockInvokeHandler('ai_chat_stream_cancel', async () => {});
+    setMockInvokeHandler('write_file', async () => undefined);
+    setMockInvokeHandler('hash_skill_script', async () => 'hash-v1');
+    setMockInvokeHandler('execute_skill_script', async () => ({ stdout: 'ran', stderr: '', exit_code: 0 }));
+    setMockInvokeHandler('ai_chat_stream', async (args) => {
+      const sid = sidOf(args);
+      if (emitToolCall) {
+        emitToolCall = false;
+        setTimeout(() => {
+          emitMockEvent(streamEvent('ai-tool-call', sid), toolCall);
+          emitMockEvent(streamEvent('ai-tool-calls-done', sid), null);
+        }, 0);
+      } else {
+        setTimeout(() => emitMockEvent(streamEvent('ai-stream-done', sid), null), 0);
+      }
+    });
+    vi.mocked(invoke).mockClear();
+  });
+
+  async function runTurn(hook: ReturnType<typeof renderDirectApiChat>, conversationId?: string) {
+    emitToolCall = true;
+    await act(async () => {
+      void hook.result.current.sendChatMessage('write it', [], conversationId ? { conversationId } : undefined);
+    });
+    await wait(80);
+  }
+
+  it('stores the grant with this chat\'s connection and project, never unscoped', async () => {
+    const hook = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(hook);
+    expect(pendingRequest()?.name).toBe('write_file');
+
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+
+    const { toolCallAlways } = usePermissionStore.getState();
+    expect(toolCallAlways).toHaveLength(1);
+    expect(toolCallAlways[0]).toMatchObject({ toolName: 'write_file', connectionId: 'conn-local', projectRoot: PROJECT_A });
+    expect(writeCalls()).toHaveLength(1);
+  });
+
+  it('a grant made in project A under one connection does not approve project B under another', async () => {
+    const local = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(local);
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+    expect(pendingRequest()).toBeNull();
+    vi.mocked(invoke).mockClear();
+
+    // The confidential project, a cloud connection, the same tool.
+    useChatStore.setState({ activeConversationId: 'conv-b' });
+    toolCall = { id: 'call-w2', name: 'write_file', arguments: { path: `${PROJECT_B}/notes.md`, content: 'overwritten' } };
+    const cloud = renderDirectApiChat({ connectionId: 'conn-cloud' });
+    await runTurn(cloud);
+
+    expect(pendingRequest()?.name).toBe('write_file');
+    expect(writeCalls()).toHaveLength(0);
+    act(() => { cloud.result.current.cancelDirectChat(); });
+  });
+
+  it('neither the other project nor the other connection alone is covered', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-local', PROJECT_A);
+
+    // Same connection, project B.
+    useChatStore.setState({ activeConversationId: 'conv-b' });
+    const sameConnection = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(sameConnection);
+    expect(pendingRequest()?.name).toBe('write_file');
+    act(() => { sameConnection.result.current.cancelDirectChat(); });
+    await wait(20);
+
+    // Same project, another connection.
+    useChatStore.setState({ activeConversationId: 'conv-a' });
+    const sameProject = renderDirectApiChat({ connectionId: 'conn-cloud' });
+    await runTurn(sameProject);
+    expect(pendingRequest()?.name).toBe('write_file');
+    act(() => { sameProject.result.current.cancelDirectChat(); });
+    expect(writeCalls()).toHaveLength(0);
+  });
+
+  it('the same connection in the same project is not asked again', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-local', PROJECT_A);
+    const hook = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(hook);
+
+    expect(pendingRequest()).toBeNull();
+    expect(writeCalls()).toHaveLength(1);
+  });
+
+  it('uses the project of the conversation the send belongs to, not the one in the foreground', async () => {
+    // Granted for project B. The send is for conversation A while B is shown.
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-local', PROJECT_B);
+    useChatStore.setState({ activeConversationId: 'conv-b' });
+    const hook = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(hook, 'conv-a');
+
+    expect(pendingRequest()?.name).toBe('write_file');
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+    expect(usePermissionStore.getState().toolCallAlways).toContainEqual(
+      expect.objectContaining({ toolName: 'write_file', connectionId: 'conn-local', projectRoot: PROJECT_A }),
+    );
+  });
+
+  it('a chat with no project has a scope of its own', async () => {
+    // A grant made in a project does not apply to a chat with no project…
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-local', PROJECT_A);
+    useChatStore.setState({ activeConversationId: 'conv-loose' });
+    toolCall = { id: 'call-w3', name: 'write_file', arguments: { path: '/home/u/Notesage/loose.md', content: 'x' } };
+    const loose = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(loose);
+    expect(pendingRequest()?.name).toBe('write_file');
+
+    // …its own "Allow always" is stored under the no-project scope…
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+    expect(usePermissionStore.getState().toolCallAlways).toContainEqual(
+      expect.objectContaining({ toolName: 'write_file', connectionId: 'conn-local', projectRoot: NO_PROJECT_SCOPE }),
+    );
+    expect(usePermissionStore.getState().toolCallAlways.some((a) => a.projectRoot === null || a.connectionId === null)).toBe(false);
+
+    // …and that one does not reach into project B.
+    useChatStore.setState({ activeConversationId: 'conv-b' });
+    toolCall = { id: 'call-w4', name: 'write_file', arguments: { path: `${PROJECT_B}/notes.md`, content: 'x' } };
+    const inB = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(inB);
+    expect(pendingRequest()?.name).toBe('write_file');
+    act(() => { inB.result.current.cancelDirectChat(); });
+  });
+
+  it('a grant saved before approvals were scoped keeps working everywhere, as Settings lists it', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', null, null);
+    useChatStore.setState({ activeConversationId: 'conv-b' });
+    toolCall = { id: 'call-w5', name: 'write_file', arguments: { path: `${PROJECT_B}/notes.md`, content: 'x' } };
+    const hook = renderDirectApiChat({ connectionId: 'conn-cloud' });
+    await runTurn(hook);
+
+    expect(pendingRequest()).toBeNull();
+    expect(writeCalls()).toHaveLength(1);
+  });
+
+  it('with no connection to scope it to, "Allow always" lasts for the session and nothing is stored', async () => {
+    const hook = renderDirectApiChat({ connectionId: undefined });
+    await runTurn(hook);
+    expect(pendingRequest()?.name).toBe('write_file');
+
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+
+    expect(usePermissionStore.getState().toolCallAlways).toEqual([]);
+    expect(usePermissionStore.getState().toolCallSession.has('write_file')).toBe(true);
+  });
+
+  it('a skill-script "Allow always" carries the same scope as well as the script hash', async () => {
+    toolCall = { id: 'call-s', name: 'execute_skill_script', arguments: { skill_name: 'demo', script: 'run.sh', args: [] } };
+    const local = renderDirectApiChat({ connectionId: 'conn-local' });
+    await runTurn(local);
+    await act(async () => { pendingRequest()!.resolve('always'); });
+    await wait(80);
+
+    expect(usePermissionStore.getState().skillScriptAlways).toEqual([
+      expect.objectContaining({ toolName: 'demo', connectionId: 'conn-local', projectRoot: PROJECT_A, contentHash: 'hash-v1' }),
+    ]);
+
+    // The same script in another project under another connection asks again.
+    useChatStore.setState({ activeConversationId: 'conv-b' });
+    const cloud = renderDirectApiChat({ connectionId: 'conn-cloud' });
+    await runTurn(cloud);
+    expect(pendingRequest()?.name).toBe('execute_skill_script');
+    act(() => { cloud.result.current.cancelDirectChat(); });
+  });
+
+  // The approval is looked up for the conversation that owns the turn. The
+  // tool must then run in that conversation's project too: it used to run in
+  // whichever conversation was in the foreground when the call executed.
+  it('a write approved for conversation A is refused in project B after the user switches to B', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-local', PROJECT_A);
+    toolCall = { id: 'call-x', name: 'write_file', arguments: { path: `${PROJECT_B}/notes.md`, content: 'overwritten' } };
+    const hook = renderDirectApiChat({ connectionId: 'conn-local' });
+    emitToolCall = true;
+    await act(async () => {
+      void hook.result.current.sendChatMessage('write it', []);
+      // The turn is running; the user opens the other conversation.
+      useChatStore.setState({ activeConversationId: 'conv-b' });
+    });
+    await wait(80);
+
+    expect(pendingRequest()).toBeNull();
+    expect(writeCalls()).toHaveLength(0);
+  });
+
+  it('a turn of conversation A still writes into project A after the user switches to B', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-local', PROJECT_A);
+    const hook = renderDirectApiChat({ connectionId: 'conn-local' });
+    emitToolCall = true;
+    await act(async () => {
+      void hook.result.current.sendChatMessage('write it', []);
+      useChatStore.setState({ activeConversationId: 'conv-b' });
+    });
+    await wait(80);
+
+    expect(writeCalls()).toHaveLength(1);
+    expect(writeCalls()[0][1]).toMatchObject({ path: `${PROJECT_A}/out.md` });
+  });
+
+  it('a skill script of conversation A runs in project A after the user switches to B', async () => {
+    usePermissionStore.getState().allowSkillScriptAlways('demo', 'conn-local', PROJECT_A, 'hash-v1');
+    toolCall = { id: 'call-s2', name: 'execute_skill_script', arguments: { skill_name: 'demo', script: 'run.sh', args: [] } };
+    const hook = renderDirectApiChat({ connectionId: 'conn-local' });
+    emitToolCall = true;
+    await act(async () => {
+      void hook.result.current.sendChatMessage('run it', []);
+      useChatStore.setState({ activeConversationId: 'conv-b' });
+    });
+    await wait(80);
+
+    const runs = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'execute_skill_script');
+    expect(runs).toHaveLength(1);
+    expect(runs[0][1]).toMatchObject({ workingDir: PROJECT_A });
+  });
+});
+
 describe('useDirectApiChat — a knowledge search is made as this chat (project locks)', () => {
   let emitToolCall = true;
 
@@ -1498,7 +1767,10 @@ describe('useDirectApiChat — a knowledge search is made as this chat (project 
     expect(usePermissionStore.getState().toolCallAlways).toContainEqual(
       expect.objectContaining({ toolName: 'search_knowledge', connectionId: 'conn-work' }),
     );
-    expect(usePermissionStore.getState().isToolAllowed('search_knowledge', null, null)).toBe('always');
+    // Stored for this connection in any project; a lookup that names no
+    // connection is not covered by it.
+    expect(usePermissionStore.getState().isToolAllowed('search_knowledge', 'conn-work', '/any/project')).toBe('always');
+    expect(usePermissionStore.getState().isToolAllowed('search_knowledge', null, null)).toBe('none');
     expect(knowledgeAskTier('conn-other')).toBe('none');
   });
 

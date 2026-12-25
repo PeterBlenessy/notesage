@@ -15,9 +15,15 @@ import {
   selectPendingForConversation,
   type ToolCallDecision,
 } from '@/stores/tool-permission-store';
-import { executeToolCall, isKnowledgeSkillCall } from '@/lib/tool-executor';
+import { executeToolCall, isKnowledgeSkillCall, isSkillScriptTool } from '@/lib/tool-executor';
 import { isMcpToolName } from '@/lib/mcp/tool-naming';
 import { resolveMcpTool, mcpPermissionKey } from '@/lib/mcp/chat-tools';
+import {
+  approvalScope,
+  checkSkillScriptApproval,
+  rememberSkillScriptDecision,
+  rememberToolAlways,
+} from '@/lib/ai/approval-scope';
 import { formatToolLabel } from '@/lib/ai/acp-utils';
 import {
   mapCopilotProgressStatus,
@@ -293,15 +299,36 @@ export function useCopilotChat({
       const isMcpTool = isMcpToolName(name);
       const mcpTarget = isMcpTool ? resolveMcpTool(name, mcp.scopePaths) : null;
       const mcpKey = mcpTarget ? mcpPermissionKey(mcpTarget) : null;
+      // Where an "Allow always" for a built-in tool or a skill script applies:
+      // this turn's connection and the project of the conversation that owns
+      // it. Looked up and stored with the same pair; both used to be `null`,
+      // which the store reads as "any project, any connection".
+      const grantScope = approvalScope(mcp.connectionId, mcp.scopePaths);
+      // A skill script is approved per SCRIPT CONTENT, never per tool name: a
+      // name-only "Always" on `execute_skill_script` (or a `skill__…` tool)
+      // covered every skill and script from then on, including ones written
+      // or changed later. Hash the exact script about to run and let a stored
+      // approval match only that hash, as the direct-API path does. `null`
+      // for any other tool.
+      const isSkillScript = !isMcpTool && isSkillScriptTool(name);
+      const scriptApproval = isSkillScript ? await checkSkillScriptApproval(name, args, grantScope) : null;
+      // Stop pressed while hashing: the message is finalized.
+      if (isSkillScript && isCancelled()) {
+        answerCancelled();
+        return;
+      }
       const tier = mcpTarget && mcpKey
         ? (useSettingsStore.getState().requireAllToolConfirmations
             ? 'none'
             : usePermissionStore.getState().isToolAllowed(mcpKey, mcp.connectionId, mcpTarget.projectRoot))
-        // A yes to searching Knowledge is remembered per connection: it is a
-        // yes to that provider seeing the answers.
-        : isKnowledgeAskTool(name)
-          ? (useSettingsStore.getState().requireAllToolConfirmations ? 'none' : knowledgeAskTier(mcp.connectionId))
-          : usePermissionStore.getState().isToolAllowed(name, null, null);
+        : isSkillScript
+          // No script or no hash means no stored approval can apply.
+          ? (useSettingsStore.getState().requireAllToolConfirmations ? 'none' : (scriptApproval?.tier ?? 'none'))
+          // A yes to searching Knowledge is remembered per connection: it is a
+          // yes to that provider seeing the answers.
+          : isKnowledgeAskTool(name)
+            ? (useSettingsStore.getState().requireAllToolConfirmations ? 'none' : knowledgeAskTier(mcp.connectionId))
+            : usePermissionStore.getState().isToolAllowed(name, grantScope.connectionId, grantScope.projectRoot);
       // An `mcp__…` name that resolves to no server has nothing to approve:
       // no card, and execution reports the error to the model.
       const mcpUnresolved = isMcpTool && !mcpTarget;
@@ -353,14 +380,25 @@ export function useCopilotChat({
           if (decision === 'session') {
             usePermissionStore.getState().allowToolSession(mcpKey);
           } else if (decision === 'always') {
-            usePermissionStore.getState().allowToolAlways(mcpKey, mcp.connectionId, mcpTarget.projectRoot);
+            // Never stored without a connection: for a global server the
+            // project is null too, and a grant with neither matches every
+            // connection and project. Kept for the session instead.
+            if (mcp.connectionId) {
+              usePermissionStore.getState().allowToolAlways(mcpKey, mcp.connectionId, mcpTarget.projectRoot);
+            } else {
+              usePermissionStore.getState().allowToolSession(mcpKey);
+            }
           }
+        } else if (isSkillScript) {
+          // Per skill for the session; pinned to the approved script body,
+          // in this scope, for "always". Never stored under the tool name.
+          if (scriptApproval) rememberSkillScriptDecision(decision, scriptApproval, grantScope);
         } else if (isKnowledgeAskTool(name)) {
           if (decision === 'session' || decision === 'always') rememberKnowledgeAsk(decision, mcp.connectionId);
         } else if (decision === 'session') {
           usePermissionStore.getState().allowToolSession(name);
         } else if (decision === 'always') {
-          usePermissionStore.getState().allowToolAlways(name, null, null);
+          rememberToolAlways(name, grantScope);
         }
       }
 
@@ -402,6 +440,9 @@ export function useCopilotChat({
       // existing gate); the MCP scope travels in the options. Stop aborts the
       // signal so a slow MCP call is not waited for.
       const result = await executeToolCall(toolCallId, name, args, undefined, {
+        // The backend re-verifies that the script body is the one that was
+        // just hashed and approved, closing the check → run window.
+        ...(scriptApproval ? { expectedSkillScriptHash: scriptApproval.hash ?? null } : {}),
         mcpProjectPaths: mcp.scopePaths,
         signal: mcp.signal,
       });
@@ -726,6 +767,15 @@ export function useCopilotChat({
               // tool (see `handleToolCall`).
               const mcpTarget = isMcpToolName(name) ? resolveMcpTool(name, mcpScopePaths) : null;
               const mcpKey = mcpTarget ? mcpPermissionKey(mcpTarget) : null;
+              // Scope of an "Allow always" given here, and, for a skill
+              // script, the body it is pinned to (see `handleToolCall`). The
+              // script is hashed as the request arrives, so what is stored is
+              // what existed when the card went up.
+              const grantScope = approvalScope(mcpContext.connectionId, mcpScopePaths);
+              const isSkillScript = !isMcpToolName(name) && isSkillScriptTool(name);
+              const scriptApproval$ = isSkillScript
+                ? checkSkillScriptApproval(name, args ?? {}, grantScope).catch(() => null)
+                : Promise.resolve(null);
 
               // Show permission card and wait for user decision
               const decision$ = new Promise<ToolCallDecision>((resolve) => {
@@ -741,7 +791,7 @@ export function useCopilotChat({
                 });
               });
 
-              decision$.then((decision) => {
+              Promise.all([decision$, scriptApproval$]).then(([decision, scriptApproval]) => {
                 // Stop pressed while the card was up: `cleanup` cleared the
                 // pending entry and resolved this as 'deny'. Tell the LSP so
                 // (best effort, the conversation may be gone) and record
@@ -757,8 +807,16 @@ export function useCopilotChat({
                   if (decision === 'session') {
                     usePermissionStore.getState().allowToolSession(mcpKey);
                   } else if (decision === 'always') {
-                    usePermissionStore.getState().allowToolAlways(mcpKey, mcpContext.connectionId, mcpTarget.projectRoot);
+                    // Same rule as above: no connection, no stored grant.
+                    if (mcpContext.connectionId) {
+                      usePermissionStore.getState().allowToolAlways(mcpKey, mcpContext.connectionId, mcpTarget.projectRoot);
+                    } else {
+                      usePermissionStore.getState().allowToolSession(mcpKey);
+                    }
                   }
+                } else if (isSkillScript) {
+                  // Pinned to the script body, never stored under the tool name.
+                  if (scriptApproval) rememberSkillScriptDecision(decision, scriptApproval, grantScope);
                 } else if (isKnowledgeAskTool(name)) {
                   if (decision === 'session' || decision === 'always') {
                     rememberKnowledgeAsk(decision, mcpContext.connectionId);
@@ -766,7 +824,7 @@ export function useCopilotChat({
                 } else if (decision === 'session') {
                   usePermissionStore.getState().allowToolSession(name);
                 } else if (decision === 'always') {
-                  usePermissionStore.getState().allowToolAlways(name, null, null);
+                  rememberToolAlways(name, grantScope);
                 }
 
                 tauriApi.copilotLspToolConfirmationResponse(requestId, accepted).catch((err) =>

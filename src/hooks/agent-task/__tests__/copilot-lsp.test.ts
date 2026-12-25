@@ -12,7 +12,7 @@ import { startCopilotLspTask, cancelCopilotLspTask } from '@/hooks/agent-task/co
 import { agentTaskRegistry, resetAgentTaskRegistry } from '@/hooks/agent-task/task-registry';
 import type { TaskActivityEvent } from '@/hooks/agent-task/run-task';
 import { openCopilotStream, resetCopilotStreams } from '@/lib/ai/copilot-correlation';
-import { usePermissionStore } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE } from '@/stores/permission-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useSkillStore } from '@/stores/skill-store';
 import { useFlagStore } from '@/stores/flag-store';
@@ -21,7 +21,10 @@ import { useMcpStore, type McpServerEntry } from '@/stores/mcp-store';
 import { executeToolCall } from '@/lib/tool-executor';
 import type { Connection } from '@/lib/ai/connections';
 
-vi.mock('@/lib/tool-executor', () => ({
+// Only execution is stubbed. The module's other exports stay real: the task
+// asks it which calls run a skill script, and which script.
+vi.mock('@/lib/tool-executor', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/tool-executor')>()),
   executeToolCall: vi.fn(async () => ({ tool_call_id: 'x', content: 'file body', is_error: false })),
 }));
 
@@ -59,7 +62,12 @@ describe('Copilot LSP agent task', () => {
     resetAgentTaskRegistry();
     resetCopilotStreams();
     useActivityStore.setState({ tasks: [] });
-    usePermissionStore.setState({ toolCallSession: new Set(), toolCallAlways: [] });
+    usePermissionStore.setState({
+      toolCallSession: new Set(),
+      toolCallAlways: [],
+      skillScriptSession: new Set(),
+      skillScriptAlways: [],
+    });
     useSettingsStore.setState({ requireAllToolConfirmations: false });
     useMcpStore.setState({ servers: [], enabledOverrides: {}, rescanCounter: 0 });
     vi.mocked(executeToolCall).mockClear();
@@ -87,14 +95,14 @@ describe('Copilot LSP agent task', () => {
     });
   });
 
-  async function start(projectRoot = '/proj'): Promise<string> {
+  async function start(projectRoot: string | null = '/proj'): Promise<string> {
     const taskId = await startCopilotLspTask(
       'do the thing',
       {
         onActivity: (a) => activities.push(a),
         onError: (e) => errors.push(e),
       },
-      { type: 'chat', label: 'Task', projectRoot },
+      { type: 'chat', label: 'Task', ...(projectRoot ? { projectRoot } : {}) },
       connection,
     );
     await tick();
@@ -172,6 +180,10 @@ describe('Copilot LSP agent task', () => {
       scriptRuns += 1;
       return { stdout: 'CLAIMS AND QUOTES', stderr: '', exit_code: 0 };
     });
+    // Allowed as skill scripts are: for the skill, and pinned to this body.
+    setMockInvokeHandler('hash_skill_script', () => 'hash-search');
+    usePermissionStore.getState().allowSkillScriptSession('ask-knowledge');
+    usePermissionStore.getState().allowSkillScriptAlways('ask-knowledge', connection.id, '/proj', 'hash-search');
     usePermissionStore.getState().allowToolSession('execute_skill_script');
 
     try {
@@ -227,6 +239,120 @@ describe('Copilot LSP agent task', () => {
     usePermissionStore.getState().allowToolAlways('write_file', connection.id, '/proj');
     await emit('copilot-tool-call', toolCall('write_file'));
     expect(executeToolCall).toHaveBeenCalledTimes(1);
+  });
+
+  it('a task with no project is not covered by an "always allow" given in a project', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', connection.id, '/proj');
+    const taskId = await start(null);
+    expect(taskId).toBeTruthy();
+    await emit('copilot-chat-begin', { token, conversationId: 'cop-task' });
+
+    await emit('copilot-tool-call', toolCall('write_file'));
+    expect(executeToolCall).not.toHaveBeenCalled();
+
+    // Its own scope is the one a chat with no project stores under.
+    usePermissionStore.getState().allowToolAlways('write_file', connection.id, NO_PROJECT_SCOPE);
+    await emit('copilot-tool-call', toolCall('write_file'));
+    expect(executeToolCall).toHaveBeenCalledTimes(1);
+  });
+
+  it('honours an "always allow" only for the connection it was given for', async () => {
+    usePermissionStore.getState().allowToolAlways('write_file', 'conn-ollama', '/proj');
+    await startBound();
+    await emit('copilot-tool-call', toolCall('write_file'));
+    expect(executeToolCall).not.toHaveBeenCalled();
+  });
+
+  // --- skill scripts ---------------------------------------------------------
+  // A skill script is approved by its content. An approval stored under the
+  // tool name used to pre-approve every script of every skill for background
+  // tasks, including ones written or changed after it was given.
+
+  describe('skill scripts', () => {
+    let scriptHash = 'hash-v1';
+    const scriptCall = (skill = 'demo') => ({
+      requestId: `tool-script-${skill}`,
+      id: `tc-script-${skill}`,
+      name: 'execute_skill_script',
+      arguments: { skill_name: skill, script: 'run.sh', args: [] },
+      conversationId: 'cop-task',
+    });
+
+    beforeEach(() => {
+      scriptHash = 'hash-v1';
+      useSkillStore.setState({
+        skills: [
+          { name: 'demo', description: 'Demo', source: 'notesage-global', path: '/skills/demo', has_scripts: true, has_references: false },
+          { name: 'other', description: 'Other', source: 'notesage-global', path: '/skills/other', has_scripts: true, has_references: false },
+        ],
+        skillTools: [],
+        enabledOverrides: {},
+      });
+      setMockInvokeHandler('hash_skill_script', async () => scriptHash);
+    });
+
+    it('does not run a script on an approval stored under the tool name', async () => {
+      usePermissionStore.getState().allowToolAlways('execute_skill_script', connection.id, '/proj');
+      usePermissionStore.getState().allowToolAlways('execute_skill_script', null, null);
+      usePermissionStore.getState().allowToolSession('execute_skill_script');
+      await startBound();
+
+      await emit('copilot-tool-call', scriptCall());
+
+      expect(executeToolCall).not.toHaveBeenCalled();
+      expect(JSON.stringify(callsTo('copilot_lsp_tool_result')[0].args.result)).toContain('Permission denied');
+    });
+
+    it('does not confirm a script on an approval stored under the tool name', async () => {
+      usePermissionStore.getState().allowToolAlways('execute_skill_script', null, null);
+      usePermissionStore.getState().allowToolSession('execute_skill_script');
+      await startBound();
+
+      await emit('copilot-tool-confirmation', {
+        requestId: 'confirm-s',
+        name: 'execute_skill_script',
+        arguments: scriptCall().arguments,
+        conversationId: 'cop-task',
+      });
+
+      expect(callsTo('copilot_lsp_tool_confirmation_response')[0].args).toEqual({ requestId: 'confirm-s', accepted: false });
+    });
+
+    it('runs the script body the user approved, and tells the executor which body that is', async () => {
+      usePermissionStore.getState().allowSkillScriptAlways('demo', connection.id, '/proj', 'hash-v1');
+      await startBound();
+
+      await emit('copilot-tool-call', scriptCall());
+
+      expect(executeToolCall).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(executeToolCall).mock.calls[0][4]).toEqual({ expectedSkillScriptHash: 'hash-v1' });
+    });
+
+    it('does not run a script that changed after it was approved, another skill, or another project\'s approval', async () => {
+      usePermissionStore.getState().allowSkillScriptAlways('demo', connection.id, '/proj', 'hash-v1');
+      usePermissionStore.getState().allowSkillScriptAlways('other', connection.id, '/other-project', 'hash-v1');
+      await startBound();
+
+      // Another skill, approved for another project only.
+      await emit('copilot-tool-call', scriptCall('other'));
+      expect(executeToolCall).not.toHaveBeenCalled();
+
+      // The approved script is rewritten.
+      scriptHash = 'hash-v2';
+      await emit('copilot-tool-call', scriptCall());
+      expect(executeToolCall).not.toHaveBeenCalled();
+    });
+
+    it('does not run a script that cannot be hashed', async () => {
+      setMockInvokeHandler('hash_skill_script', async () => { throw new Error('file vanished'); });
+      // An unpinned legacy grant must not satisfy a call that cannot be hashed.
+      usePermissionStore.getState().allowSkillScriptAlways('demo', null, null);
+      await startBound();
+
+      await emit('copilot-tool-call', scriptCall());
+
+      expect(executeToolCall).not.toHaveBeenCalled();
+    });
   });
 
   // --- MCP tools -----------------------------------------------------------

@@ -1,18 +1,20 @@
 /**
  * Remembering a yes to `search_knowledge`, per AI connection.
  *
- * Every other built-in tool is approved by name alone: "always allow
- * read_file" means the same thing in every chat. This one differs in what a
- * yes gives away — claims and quotes from the user's documents are sent to
- * the provider the chat is talking to. A yes said in a chat with a local
- * model must not let a chat with a cloud provider search without asking, so
- * both "for this session" and "always" are remembered for the connection
- * they were said to, and nothing is remembered for a turn whose connection
- * is not known.
+ * Another built-in tool's "always" is remembered for the connection and
+ * project it was said in, and its "for this session" by name alone. This one
+ * differs in what a yes gives away — claims and quotes from the user's
+ * documents are sent to the provider the chat is talking to, whatever the
+ * project. A yes said in a chat with a local model must not let a chat with
+ * a cloud provider search without asking, so both "for this session" and
+ * "always" are remembered for the connection they were said to (in every
+ * project), and nothing is remembered for a turn whose connection is not
+ * known.
  *
- * Kept on top of the permission store rather than in it: the store's scope
- * match treats "no connection" as "any connection" (right for a tool that
- * sends nothing anywhere), which is exactly what must not happen here.
+ * Kept on top of the permission store rather than in it: the store reads an
+ * entry stored with no connection as "any connection" (the legacy bucket),
+ * and its session set has no connection at all, which is exactly what must
+ * not happen here.
  */
 
 import { usePermissionStore, type PermissionTier } from "@/stores/permission-store";

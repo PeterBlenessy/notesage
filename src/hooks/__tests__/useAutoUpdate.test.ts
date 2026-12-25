@@ -18,6 +18,7 @@ const {
   mockCheck,
   mockGetVersion,
   mockRelaunch,
+  mockSaveBeforeExit,
   mockSetLastUpdateCheck,
   mockSetDismissedVersion,
   mockInvoke,
@@ -28,6 +29,7 @@ const {
   const mockCheck = vi.fn();
   const mockGetVersion = vi.fn().mockResolvedValue('0.42.0');
   const mockRelaunch = vi.fn();
+  const mockSaveBeforeExit = vi.fn<() => Promise<'saved' | 'failed' | 'timeout'>>(async () => 'saved');
   const mockSetLastUpdateCheck = vi.fn();
   const mockSetDismissedVersion = vi.fn();
   // `invoke` from `@tauri-apps/api/core` — the alpha-channel check now
@@ -70,6 +72,7 @@ const {
     mockCheck,
     mockGetVersion,
     mockRelaunch,
+    mockSaveBeforeExit,
     mockSetLastUpdateCheck,
     mockSetDismissedVersion,
     mockInvoke,
@@ -98,6 +101,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 vi.mock('@tauri-apps/plugin-process', () => ({
   relaunch: mockRelaunch,
+}));
+
+vi.mock('@/lib/save-before-exit', () => ({
+  saveBeforeExit: mockSaveBeforeExit,
 }));
 
 vi.mock('@/lib/logger', () => ({
@@ -380,3 +387,51 @@ describe('leave-alpha flow (stable channel + current is prerelease)', () => {
   });
 });
 
+// ===========================================================================
+// Restart now — the open document is saved first
+// ===========================================================================
+
+describe('restartNow', () => {
+  it('saves the open document, then relaunches', async () => {
+    const order: string[] = [];
+    mockSaveBeforeExit.mockImplementation(async () => {
+      order.push('save');
+      return 'saved';
+    });
+    mockRelaunch.mockImplementation(async () => {
+      order.push('relaunch');
+    });
+    const { result } = renderHook(() => useAutoUpdate());
+
+    await act(async () => {
+      await result.current.restartNow();
+    });
+
+    expect(order).toEqual(['save', 'relaunch']);
+  });
+
+  it('does not relaunch when the document could not be saved', async () => {
+    mockSaveBeforeExit.mockResolvedValue('failed');
+    const { result } = renderHook(() => useAutoUpdate());
+
+    await act(async () => {
+      await result.current.restartNow();
+    });
+
+    // The document is still open with a toast saying why; restarting now
+    // would discard it.
+    expect(mockRelaunch).not.toHaveBeenCalled();
+  });
+
+  it('still relaunches when the backend did not answer the save in time', async () => {
+    mockSaveBeforeExit.mockResolvedValue('timeout');
+    mockRelaunch.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useAutoUpdate());
+
+    await act(async () => {
+      await result.current.restartNow();
+    });
+
+    expect(mockRelaunch).toHaveBeenCalledTimes(1);
+  });
+});

@@ -53,11 +53,42 @@ async fn write_file(path: String, content: String) -> Result<(), String>
 - `Ok(())`: Success
 - `Err(String)`: Error message if file cannot be written
 
+A successful write of the open document's path also drops the unsaved text the backend was holding for it from before the write (see `stash_unsaved_document` below), so a quit right after a save cannot put older text back.
+
 **Frontend usage:**
 
 ```typescript
 await invoke('write_file', { path: '/path/to/file.md', content: '# Hello' });
 ```
+
+### stash_unsaved_document / clear_unsaved_document / recover_unsaved_document
+
+Hold the open document's unsaved text in the backend so it can be written when the app exits. Quitting (⌘Q, the Dock, logging out) terminates the app without giving the WebView a turn to save, and auto-save runs a second after the last keystroke; `RunEvent::Exit` writes whatever is still held. Desktop only.
+
+```rust
+#[tauri::command]
+async fn stash_unsaved_document(path: String, content: String, seq: u64) -> Result<(), String>
+
+#[tauri::command]
+async fn clear_unsaved_document(seq: u64) -> Result<(), String>
+
+#[tauri::command]
+async fn recover_unsaved_document() -> Result<Option<String>, String>
+```
+
+**Parameters:**
+
+- `path`: Absolute path of the document with unsaved changes
+- `content`: The whole file as a save would write it (frontmatter included)
+- `seq`: A number that grows with every call to either command. Commands may be handled out of order; a message with a lower number than one already applied is ignored, so a late "stash" cannot bring back text that a later "clear" (the document was saved or deleted) took back.
+
+There is one slot: a stash replaces the previous one. The exit write goes into the file itself, as `write_file` does: it follows a symlink, keeps the file's attributes, fails on a read-only note, and does not re-create a folder that no longer exists.
+
+The held text is never allowed to be older than the file. `write_file` runs through the same state: when a write of the held path succeeds, text held since before that write started is dropped (text stashed while it was in flight is kept), and the exit write waits up to 750 ms for a write of the same path that is still in flight.
+
+`recover_unsaved_document` is for a WebView that starts over without the process exiting (the reload after sleep). It writes whatever is held, returns the path written (`None` on a fresh launch) and lets the sequence numbers start over. It must be awaited before any document is read from disk.
+
+**Frontend usage:** only through `src/lib/unsaved-stash.ts`: `startUnsavedStash()`, which `useAppLifecycle` starts once, and `recoverUnsavedFromBeforeReload()`, which the start-up document restore awaits.
 
 ### list_directory
 
@@ -85,6 +116,14 @@ const entries = await invoke<FileEntry[]>('list_directory', { path: '/path/to/pr
 ```
 
 `max_depth: 0` lists only the directory itself: each subfolder comes back with `truncated: true` and empty `children`, without being walked. The library's top-level project scan uses this; the default is the full depth-limited walk. Runs on a blocking thread.
+
+### trash_path
+
+```rust
+async fn trash_path(path: String) -> Result<(), String>
+```
+
+Moves one file or folder to the system Trash, where it can be put back. The sidebar's "Move to trash" (`useFileOperations().deletePath`), the Inbox and Recordings use it; none of them call the permanent `delete_path`. Desktop only.
 
 ### trash_paths
 
@@ -144,7 +183,7 @@ Opens one scope's index database and brings it up to date with the files on disk
 
 ### create_file
 
-Creates a new empty file.
+Creates a new empty file. Fails with `File already exists: <path>` when the path exists; it never truncates an existing file.
 
 ```rust
 #[tauri::command]
@@ -240,7 +279,7 @@ async fn delete_path(path: String) -> Result<(), String>
 - `Ok(())`: Success
 - `Err(String)`: Error message if path cannot be deleted
 
-**Warning:** This is a permanent deletion. Frontend should show confirmation dialog.
+**Warning:** This is a permanent deletion (`fs::remove_file` / `fs::remove_dir_all`), for the app's own files (sidecars, drawings, skills, migration steps). Anything the UI says is "moved to the trash" must call `trash_path` instead.
 
 ### path_exists
 
@@ -1066,6 +1105,7 @@ pub async fn export_pdf(
     typography: Option<TypographyPresets>,
     page_settings: Option<DocumentPageSettings>,
     embedded_svgs: Option<Vec<String>>,
+    document_path: Option<String>,
 ) -> Result<Vec<u8>, String>
 ```
 
@@ -1077,17 +1117,24 @@ pub async fn export_pdf(
 - `include_toc`: Whether to generate a table of contents
 - `include_page_numbers`: Whether to show page numbers
 - `page_size`: Page dimensions — `"a4"`, `"letter"`, or `"a5"`
-- `project_root`: Optional project root path for resolving drawing SVG files
+- `project_root`: Optional project root path. The second folder images are looked up in, and the one drawing and chart SVG sidecars are relative to
 - `typography`: Optional `TypographyPresets` (camelCase JSON from the editor's typography settings). `None` uses the defaults
 - `page_settings`: Optional `DocumentPageSettings` (custom header/footer)
 - `embedded_svgs`: Optional pre-rendered SVG strings for inline chart / Excalidraw blocks, in document order
+- `document_path`: Optional absolute path of the Markdown file being exported. Images are looked up relative to its folder first, as the editor does
 
 **Returns:**
 
 - `Ok(Vec<u8>)`: PDF file as raw bytes
 - `Err(String)`: Error message if compilation fails
 
-**Pipeline:** markdown → `markdown_to_typst()` → Typst markup → `apply_template()` → Typst compiler (`NotesageWorld`) → `typst_pdf::pdf()` → PDF bytes.
+**Images.** A Markdown image is embedded when its destination resolves to a file inside the document's folder or the project root: relative to the document's folder, then relative to the project root; a destination with a leading `/` is tried under the project root and then as a filesystem path. Percent-encoding is decoded. The path is made canonical before the check, so `..`, an absolute path or a symlink cannot make the export read a file outside those two folders, and one file written in several ways (`a.png`, `./a.png`) is read once. Any other image (a remote URL or `data:` URI, a missing file, a file outside those folders, one larger than 64 MB, or one Typst cannot decode: it reads PNG, JPEG, GIF, WebP, SVG and PDF) is replaced by a grey `[Image: <alt text or destination>]` and the export goes on. With neither `project_root` nor `document_path`, no image file is read.
+
+A folder that is too wide is not used as a base: the filesystem root, the home folder, and any folder that contains the home folder. So with `project_root` set to the home folder, or for a document saved directly in the home folder, images are found only through the other folder; a document sitting directly in the home folder with no project root that covers its images exports them as placeholders.
+
+Spaces in a local destination are accepted as the editor writes them (`![a](my photos/day 1.png)`), although CommonMark does not allow them. The rule: what stands between the parentheses is left as written when it is already valid (a destination without spaces, alone or followed by a title in `"…"`, `'…'` or `(…)`), when it is in `<…>`, and when it is an `http(s):` or `data:` URL. Otherwise all of it is the path, parentheses included (`photo (1) copy.png`), except a quoted title at the end. Code blocks, code spans, HTML blocks, front matter and an escaped `\![` are not touched. One case is ambiguous and goes to CommonMark: `![a](photo (1))` is the destination `photo` with the title `1`, not a file named `photo (1)`; write `<photo (1)>` or `photo%20(1)` for the file.
+
+**Pipeline:** markdown → `markdown_to_typst_with_images()` → Typst markup → `apply_template()` → Typst compiler (`NotesageWorld`) → `typst_pdf::pdf()` → PDF bytes.
 
 **Frontend usage:**
 

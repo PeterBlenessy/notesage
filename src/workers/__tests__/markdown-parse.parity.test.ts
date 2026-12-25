@@ -196,6 +196,7 @@ describe("markdown parse: worker pipeline matches the main-thread editor", () =>
 
   /** Fixtures that contain one or more of the divergences above. */
   const KNOWN_DIVERGENT_FIXTURES: Record<string, ReadonlyArray<keyof typeof DIVERGENCE>> = {
+    "callouts-code-links.md": ["codeBlockNewline", "linkClass"],
     "code-blocks.md": ["codeBlockNewline"],
     "complex-document.md": ["codeBlockNewline"],
     "complex-tables.md": ["linkClass"],

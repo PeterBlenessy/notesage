@@ -55,8 +55,16 @@ pub async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
 }
 
 #[tauri::command]
-pub async fn write_file(path: String, content: String) -> Result<(), String> {
-    fs::write(&path, content).map_err(|e| format!("Failed to write file {}: {}", path, e))
+pub async fn write_file(app: tauri::AppHandle, path: String, content: String) -> Result<(), String> {
+    use tauri::Manager;
+    let write = || fs::write(&path, &content).map_err(|e| format!("Failed to write file {}: {}", path, e));
+    // A save of the open document makes the unsaved text held for the exit
+    // older than the file: let the holder know (see `commands::unsaved`).
+    // Absent only where the app is built without it (some test harnesses).
+    match app.try_state::<super::unsaved::UnsavedDocumentState>() {
+        Some(unsaved) => unsaved.write_through(&path, write),
+        None => write(),
+    }
 }
 
 const MAX_DIRECTORY_DEPTH: usize = 50;
@@ -257,10 +265,17 @@ pub async fn list_files_shallow(path: String, show_hidden: Option<bool>) -> Resu
 
 #[tauri::command]
 pub async fn create_file(path: String) -> Result<(), String> {
-    fs::write(&path, "").map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => format!("File already exists: {}", path),
-        _ => format!("Failed to create file {}: {}", path, e),
-    })
+    // `create_new`: fail if the path exists. `fs::write` would truncate it,
+    // emptying a note that happens to carry the name the user typed.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map(|_| ())
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("File already exists: {}", path),
+            _ => format!("Failed to create file {}: {}", path, e),
+        })
 }
 
 #[tauri::command]
@@ -952,6 +967,31 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("/nonexistent/dir/file.txt"), "Error should contain the path: {}", err);
+    }
+
+    #[tokio::test]
+    async fn create_file_refuses_to_replace_an_existing_file() {
+        // `fs::write` truncates: creating a note under the name of one that
+        // already exists used to empty the existing note.
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join("ideas.md");
+        fs::write(&existing, "my notes").unwrap();
+
+        let result = create_file(existing.to_string_lossy().to_string()).await;
+
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "my notes");
+        let err = result.expect_err("creating over an existing file must fail");
+        assert!(err.starts_with("File already exists:"), "unexpected error: {}", err);
+    }
+
+    #[tokio::test]
+    async fn create_file_creates_an_empty_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("new.md");
+
+        create_file(path.to_string_lossy().to_string()).await.unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
     }
 
     // --- Hidden file visibility tests ---

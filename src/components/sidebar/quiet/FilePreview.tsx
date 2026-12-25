@@ -925,6 +925,9 @@ export function FilePreview({
                 // back to monospace via the `[&_code]` selector.
                 <MarkdownContent
                   content={state.body}
+                  // A document of the user's own, not model output: it shows
+                  // its images here as it does in the editor.
+                  remoteImages="load"
                   className="font-serif text-xs leading-[1.55] text-muted-foreground [&_h1]:text-sm [&_h1]:font-semibold [&_h1]:text-foreground [&_h1]:mb-1 [&_h2]:text-xs [&_h2]:font-semibold [&_h2]:text-foreground [&_h2]:mb-1 [&_h3]:text-xs [&_h3]:font-medium [&_h3]:text-foreground [&_p]:mb-2 [&_ul]:pl-4 [&_ol]:pl-4 [&_code]:font-mono [&_code]:text-[11px] [&_pre]:font-mono"
                 />
               ) : (

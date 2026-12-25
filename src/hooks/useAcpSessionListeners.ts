@@ -3,7 +3,7 @@
 
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
-import { usePermissionStore } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE } from '@/stores/permission-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { isToolCallAllowed } from '@/lib/ai/path-filter';
 import { log } from '@/lib/logger';
@@ -53,11 +53,14 @@ interface ChatListenerDeps {
   pathFilterRoots: string[];
   homeDir: string;
   /**
-   * Active connection id and project root used to scope `isAutoAllowed` lookups
-   * (#6b angle 2). An "always allow X" granted in Project A must NOT auto-approve
-   * X while the user is in Project B. Optional for backward compat with callers
-   * that haven't been updated; when undefined the lookup falls back to the
-   * legacy unscoped `(null, null)` query and behaves as before.
+   * Connection id and project root used to scope `isAutoAllowed` lookups
+   * (#6b angle 2) and stored with an "Allow always" given on the card. An
+   * "always allow X" granted in Project A must NOT auto-approve X while the
+   * user is in Project B. `activeProjectRoot` is the primary project of the
+   * conversation that owns the turn; `null`/undefined means it has none, which
+   * is a scope of its own (`NO_PROJECT_SCOPE`). With no `connectionId` only
+   * legacy "any connection" grants apply and "Allow always" is kept for the
+   * session only.
    */
   connectionId?: string | null;
   activeProjectRoot?: string | null;
@@ -498,9 +501,11 @@ export async function setupAcpChatListeners(deps: ChatListenerDeps): Promise<Acp
 
     // Scope-bound lookup (#6b angle 2): pass connection + active project so an
     // "always allow" granted for one project does not auto-approve in another.
-    // Legacy unscoped (`null, null`) entries still wildcard-match — backward compat.
+    // A chat with no project is looked up under its own scope, not `null`: a
+    // `null` project used to match a grant made in any project. Legacy
+    // unscoped (`null, null`) entries still wildcard-match — backward compat.
     const lookupConnectionId = deps.connectionId ?? null;
-    const lookupProjectRoot = deps.activeProjectRoot ?? null;
+    const lookupProjectRoot = deps.activeProjectRoot || NO_PROJECT_SCOPE;
     if (!requireAll && usePermissionStore.getState().isAutoAllowed(toolInfo.kind, lookupConnectionId, lookupProjectRoot)) {
       // Tool kinds in session or always allow-lists: auto-approve silently.
       // Activity already tagged 'auto' at creation time — no update needed.
@@ -542,6 +547,10 @@ export async function setupAcpChatListeners(deps: ChatListenerDeps): Promise<Acp
         options,
         timestamp: Date.now(),
         conversationId: cid,
+        // The scope this request was just checked under: "Allow always" on
+        // its card stores the grant with exactly this scope.
+        connectionId: lookupConnectionId,
+        projectRoot: lookupProjectRoot,
       });
     }
   });

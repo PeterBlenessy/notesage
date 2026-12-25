@@ -53,6 +53,7 @@ import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import { common, createLowlight } from "lowlight";
 import Subscript from "@tiptap/extension-subscript";
 import Superscript from "@tiptap/extension-superscript";
+import { calloutContentElement } from "@/lib/markdown-html-converters";
 
 const lowlight = createLowlight(common);
 
@@ -312,10 +313,22 @@ const Callout = Node.create({
         parseHTML: (el: HTMLElement) =>
           (el.getAttribute("data-callout-type") as "note" | "tip" | "warning" | "important") || "note",
       },
+      // The real node has it, and its serializer writes it: without it here a
+      // document parsed in the worker lost every custom title on the next save.
+      title: {
+        default: null as string | null,
+        parseHTML: (el: HTMLElement) => el.getAttribute("data-title") || null,
+      },
     };
   },
   parseHTML() {
-    return [{ tag: "div[data-callout-type]" }];
+    return [
+      {
+        tag: "div[data-callout-type]",
+        // As in the real node: a body the loader left quoted.
+        contentElement: (dom) => calloutContentElement(dom as HTMLElement),
+      },
+    ];
   },
   renderHTML({ HTMLAttributes }) {
     return [

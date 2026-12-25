@@ -1,20 +1,16 @@
 import { useCallback } from "react";
 import { tauriApi, type FileEntry } from "@/lib/tauri";
-import { useEditorStore, type ScrollToTag } from "@/stores/editor-store";
-import { useInboxStore } from "@/stores/inbox-store";
-import { useRecordingsStore } from "@/stores/recordings-store";
-import { useKnowledgeStore } from "@/stores/knowledge-store";
+import { useEditorStore } from "@/stores/editor-store";
 import { useKnowledgeDigestStore } from "@/stores/knowledge-digest-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { isHeldPath } from "@/lib/library-follow";
 import { useGitStore } from "@/stores/git-store";
-import { parseFrontmatter, serializeFrontmatter, type Frontmatter } from "@/lib/frontmatter";
+import { serializeFrontmatter } from "@/lib/frontmatter";
 import { refreshNotesTree } from "@/lib/refresh-notes-tree";
 import { useActionStore } from "@/stores/action-store";
 import { migrateProjectPath } from "@/lib/migrate-project-path";
-import { getFileType, isBinaryFileType, countFiles } from "@/lib/file-utils";
-import { setBinaryData } from "@/lib/binary-cache";
+import { countFiles } from "@/lib/file-utils";
 import { emitWorkflowEvent } from "@/lib/automations/event-bus";
 import { wasAutomationWrite } from "@/lib/automations/loop-guard";
 import { toast } from "sonner";
@@ -22,6 +18,7 @@ import { trackSelfRename } from "@/lib/self-rename-filter";
 import { t } from '@/lib/i18n';
 import { log, PERF } from '@/lib/logger';
 import { flushAllPendingSerializes } from "@/lib/pending-serialize";
+import { openDocument } from "@/lib/open-document";
 
 /** Debounced git status refresh per repo. Each repo gets its own timer. */
 const repoRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -261,7 +258,9 @@ export async function saveDocumentToDisk(
     const file = filePath.split('/').pop() ?? filePath;
     const sizeKB = Math.round(raw.length / 1024 * 10) / 10;
     log.perf(PERF.save, 'save', { file, sizeKB, serializeMs, writeMs, totalMs });
-    useEditorStore.getState().markTabClean(tabId, content);
+    useEditorStore.getState().markTabClean(tabId, content, frontmatter);
+    // An earlier failed save-before-leaving is history once a save succeeds.
+    leaveSaveFailed.delete(tabId);
     useEditorStore.getState().clearExternalChange(filePath);
     refreshGitForPath(filePath);
     // Refresh the actions dashboard for this file.
@@ -315,14 +314,21 @@ export async function saveActiveDocumentBeforeLeaving(): Promise<boolean> {
     const { activeTabId, openDocuments } = useEditorStore.getState();
     const tab = openDocuments.find((d) => d.id === activeTabId);
     if (!tab || !tab.isDirty || tab.deleted) return true;
+    // "A second time" means an attempt that STARTED after the first one had
+    // failed. A double-click is two attempts in flight together; the second
+    // used to find the first one's failure and take it for the user trying
+    // again, dropping the document while the toast said it had been kept.
+    const failedBefore = leaveSaveFailed.has(tab.id);
     try {
       await saveDocumentToDisk(tab.filePath, tab.content, tab.id);
-      leaveSaveFailed.delete(tab.id);
     } catch (error) {
-      if (leaveSaveFailed.delete(tab.id)) {
+      if (failedBefore) {
+        leaveSaveFailed.delete(tab.id);
         log.warn("save", `Leaving ${tab.filePath} with unsaved changes after a second failed save`, error);
         return true;
       }
+      // The attempt made alongside this one has already said so.
+      if (leaveSaveFailed.has(tab.id)) return false;
       leaveSaveFailed.add(tab.id);
       toast.error(t("toast.saveBeforeLeaveFailed", { name: tab.fileName, error: String(error) }), {
         duration: 10000,
@@ -430,65 +436,9 @@ export function useFileOperations() {
     });
   }, []);
 
-  // The Inbox is a mode of the document column, so showing a document means
-  // leaving it — including re-opening the file that was already active
-  // behind the list, which changes no store state the Inbox could watch.
-  const leaveInbox = () => {
-    const inbox = useInboxStore.getState();
-    if (inbox.open) inbox.closeInbox();
-    // The Recordings list is the same kind of mode, and was a trap without this.
-    useRecordingsStore.getState().closeRecordings();
-    useKnowledgeStore.getState().closeKnowledge();
-  };
-
-  const openFile = useCallback(
-    async (filePath: string, fileName: string, scrollToTag?: ScrollToTag, scrollToText?: string) => {
-      try {
-        const fileType = getFileType(fileName);
-
-        // Opening a different document evicts the current one from the store
-        // (see `openTab`), before the editor's switch pipeline gets to flush
-        // it. So the outgoing document is flushed and saved HERE, as the last
-        // thing before `openTab` — after the new file has been read, so that
-        // typing done while it was loading is included.
-        const show = async (content: string, frontmatter: Frontmatter | null) => {
-          const editor = useEditorStore.getState();
-          const active = editor.openDocuments.find((d) => d.id === editor.activeTabId);
-          if (active && active.filePath !== filePath && !(await saveActiveDocumentBeforeLeaving())) {
-            // Could not be saved: it stays open (a toast said why).
-            return;
-          }
-          useEditorStore.getState().openTab(filePath, fileName, content, frontmatter, fileType, scrollToTag, scrollToText);
-          leaveInbox();
-        };
-
-        if (fileType === "image") {
-          await show("", null);
-          return;
-        }
-
-        if (isBinaryFileType(fileType)) {
-          const bytes = await tauriApi.readBinaryFile(filePath);
-          setBinaryData(filePath, new Uint8Array(bytes));
-          await show("", null);
-          return;
-        }
-
-        // Text files (markdown, other): read as UTF-8
-        const raw = await tauriApi.readFile(filePath);
-        if (fileType === "markdown") {
-          const { frontmatter, content } = parseFrontmatter(raw);
-          await show(content, frontmatter);
-        } else {
-          await show(raw, null);
-        }
-      } catch (error) {
-        console.error("Failed to read file:", error);
-        throw error;
-      }
-    },
-    []
-  );
+  // `openDocument` is a plain function so that code which is not a hook —
+  // sidebar rows, link clicks, chat cards — opens a document the same way.
+  const openFile = openDocument;
 
   const openFileAtTag = useCallback(
     async (filePath: string, fileName: string, symbol: string, occurrenceInFile: number = 0) => {
@@ -588,7 +538,10 @@ export function useFileOperations() {
   const deletePath = useCallback(
     async (path: string) => {
       try {
-        await tauriApi.deletePath(path);
+        // The system Trash, NOT `tauriApi.deletePath` (`fs::remove_dir_all`):
+        // the only caller is the sidebar's "Move to trash", whose dialog
+        // promises the item can be restored from the system trash.
+        await tauriApi.trashPath(path);
       } catch (error) {
         console.error("Failed to delete:", error);
         // Still refresh the tree — the file may already be gone externally,

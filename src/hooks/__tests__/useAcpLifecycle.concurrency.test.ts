@@ -255,6 +255,67 @@ describe('useAcpLifecycle — retry targets the failed conversation', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Tool approvals are scoped to the conversation that owns the send
+// ---------------------------------------------------------------------------
+
+describe('useAcpLifecycle — approvals are scoped to the owning conversation\'s project', () => {
+  /** The scope the listeners of the Nth send were given. */
+  const listenerScope = (call: number) => {
+    const deps = vi.mocked(setupAcpChatListeners).mock.calls[call]?.[0];
+    return { connectionId: deps?.connectionId, activeProjectRoot: deps?.activeProjectRoot, conversationId: deps?.conversationId };
+  };
+
+  it('a send for a conversation that is not on screen uses its own project, on the first send and on a retry', async () => {
+    useChatStore.setState({
+      conversations: [
+        { ...seedConversation('conv-a'), projectPaths: ['/projects/a'] },
+        { ...seedConversation('conv-b'), projectPaths: ['/projects/b'] },
+        seedConversation('conv-loose'),
+      ],
+      // B is on screen; the send below was typed in A and deferred.
+      activeConversationId: 'conv-b',
+    });
+    let failFirst = true;
+    setMockInvokeHandler('acp_session_prompt', () => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error('Prompt failed: broken pipe');
+      }
+      return 'end_turn';
+    });
+
+    const { result } = renderLifecycle();
+    await act(async () => {
+      await result.current.acpSendChatMessage('message for A', [], { conversationId: 'conv-a' });
+    });
+
+    // The first send, then its automatic retry: both under A's project. They
+    // used to take the project of the chat on screen (B), so an "Allow
+    // always" given on A's card was looked up, and stored, for project B.
+    expect(vi.mocked(setupAcpChatListeners).mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(listenerScope(0)).toEqual({ connectionId: 'conn-test', activeProjectRoot: '/projects/a', conversationId: 'conv-a' });
+    expect(listenerScope(1)).toEqual({ connectionId: 'conn-test', activeProjectRoot: '/projects/a', conversationId: 'conv-a' });
+  });
+
+  it('a conversation with no project gets no project root, whatever is on screen', async () => {
+    useChatStore.setState({
+      conversations: [
+        { ...seedConversation('conv-b'), projectPaths: ['/projects/b'] },
+        seedConversation('conv-loose'),
+      ],
+      activeConversationId: 'conv-b',
+    });
+
+    const { result } = renderLifecycle();
+    await act(async () => {
+      await result.current.acpSendChatMessage('about a loose note', [], { conversationId: 'conv-loose' });
+    });
+
+    expect(listenerScope(0)).toEqual({ connectionId: 'conn-test', activeProjectRoot: null, conversationId: 'conv-loose' });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Stop before the prompt is sent
 // ---------------------------------------------------------------------------
 

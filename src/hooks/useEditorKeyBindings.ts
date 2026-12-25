@@ -10,6 +10,8 @@ import {
   getSearchState,
 } from "@/components/editor/extensions";
 import { getMarkdownFromEditor } from "@/lib/markdown";
+import { flushAllPendingSerializes } from "@/lib/pending-serialize";
+import { useEditorStore } from "@/stores/editor-store";
 import { toast } from "sonner";
 import { t } from '@/lib/i18n';
 
@@ -51,9 +53,16 @@ export function useEditorKeyBindings({
     const isCurrentlySource = activeTab.viewMode === "source";
 
     if (!isCurrentlySource && editor) {
-      // WYSIWYG → Source: serialize current editor state to markdown
+      // WYSIWYG → Source: serialize current editor state to markdown.
+      // The debounced serialize may not have run yet, so the editor can hold
+      // text the store has not seen: the unsaved flag is decided against the
+      // store as it is NOW, not as it was at the last render. Storing the new
+      // text with a stale "saved" flag left it unsaved and unmarked.
+      flushAllPendingSerializes();
+      const current = useEditorStore.getState().openDocuments.find((d) => d.id === activeTab.id);
       const markdown = getMarkdownFromEditor(editor);
-      updateTabContent(activeTab.id, markdown, activeTab.isDirty);
+      const wasDirty = current?.isDirty ?? activeTab.isDirty;
+      updateTabContent(activeTab.id, markdown, wasDirty || markdown !== (current?.content ?? activeTab.content));
     }
     // Source → WYSIWYG: content is already in tab store (updated by SourceEditor)
 
@@ -72,9 +81,15 @@ export function useEditorKeyBindings({
         (e.key.toLowerCase() === "s" || e.code === "KeyS")
       ) {
         e.preventDefault();
-        if (activeTab && activeTab.isDirty) {
+        if (!activeTab) return;
+        // Save what is in the editor, not what the store held at the last
+        // render: the markdown serialize is debounced, so the last words
+        // typed are not in `activeTab` yet (and may be what makes it dirty).
+        flushAllPendingSerializes();
+        const current = useEditorStore.getState().openDocuments.find((d) => d.id === activeTab.id);
+        if (current && current.isDirty) {
           try {
-            await saveFile(activeTab.filePath, activeTab.content, activeTab.id);
+            await saveFile(current.filePath, current.content, current.id);
           } catch (error) {
             toast.error(t("toast.saveFileFailed", { error: String(error) }));
           }

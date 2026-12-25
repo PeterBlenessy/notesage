@@ -4,6 +4,14 @@
 // stored hash against the current one, so ANY edit auto-disarms (the hashes
 // diverge) and re-prompts.
 //
+//
+// The same arm record also gates the AGENT steps of an automation that lives in
+// a project folder (`<project>/.notesage/automations/`). Such a file arrives
+// with the folder — a shared repo, a zip, a synced directory — and its agent
+// step runs the file author's prompt with every tool request auto-approved, so
+// it must not run before the user has looked at it. The record lives in
+// permission-store (app data, not the project), so the file cannot arm itself.
+//
 // PRD: docs/prds/2026-06-28-automations.md (Task #8)
 
 import { usePermissionStore } from '@/stores/permission-store';
@@ -14,8 +22,19 @@ export function armableSteps(automation: Automation): AutomationStep[] {
   return automation.steps.filter((s) => s.type === 'document');
 }
 
+/**
+ * Agent steps that require arming: every agent step of an automation that is
+ * not in the user's own global folder. `scope` is filled by the Rust loader
+ * from the directory the file was found in (never from the YAML); a missing
+ * scope is treated as "not global" so the gate fails closed.
+ */
+export function reviewableAgentSteps(automation: Automation): AutomationStep[] {
+  if (automation.scope === 'global') return [];
+  return automation.steps.filter((s) => s.type === 'agent');
+}
+
 export function needsArming(automation: Automation): boolean {
-  return armableSteps(automation).length > 0;
+  return armableSteps(automation).length > 0 || reviewableAgentSteps(automation).length > 0;
 }
 
 /** Human-readable write scope for the arm dialog. */
@@ -66,7 +85,8 @@ export async function computeAutomationHash(automation: Automation): Promise<str
 }
 
 /**
- * True if the automation needs no arming, or its stored approved hash matches
+ * True if the automation needs no arming (no write step, and no agent step in
+ * a project automation), or its stored approved hash matches
  * its current definition hash. (Editing the automation changes the hash, so a
  * previously-armed-but-now-edited automation reads as disarmed.)
  */

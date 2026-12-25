@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { saveBeforeExit } from "@/lib/save-before-exit";
 import { getVersion } from "@tauri-apps/api/app";
 import { useSettingsStore } from "@/stores/settings-store";
 import { isPrereleaseVersion } from "@/lib/version";
@@ -218,6 +219,10 @@ export function useAutoUpdate() {
   }, []);
 
   const restartNow = useCallback(async () => {
+    // A restart discards whatever auto-save (1 s after the last keystroke)
+    // has not written. If the save fails the document stays open with a toast
+    // saying why, and the restart waits for the user to press it again.
+    if ((await saveBeforeExit()) === "failed") return;
     await relaunch();
   }, []);
 

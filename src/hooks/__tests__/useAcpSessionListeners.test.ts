@@ -43,7 +43,8 @@ vi.mock('@/lib/ai/acp-agent-state', () => ({
 
 import { setupAcpChatListeners, STREAM_FLUSH_MS } from '@/hooks/useAcpSessionListeners';
 import { useChatStore } from '@/stores/chat-store';
-import { usePermissionStore } from '@/stores/permission-store';
+import { usePermissionStore, NO_PROJECT_SCOPE } from '@/stores/permission-store';
+import { resolveAcpPermission } from '@/lib/ai/permission-resolve';
 import type { ChatMessage, Segment } from '@/lib/ai/types';
 
 // ---------------------------------------------------------------------------
@@ -881,6 +882,128 @@ describe('setupAcpChatListeners', () => {
 
       unlisten();
       unlistenPermission();
+    });
+
+    // "Allow always" on the card stores the grant with the scope the request
+    // was checked under, so the listener has to put that scope on the request.
+    it('records the connection and project it checked on the request it shows', async () => {
+      setMockInvokeHandler('acp_permission_respond', () => undefined);
+      const deps = {
+        ...makeDeps(),
+        pathFilterRoots: [PROJECT_B],
+        homeDir: '/Users/peter',
+        connectionId: CONN_ID,
+        activeProjectRoot: PROJECT_B,
+      };
+      const { unlisten, unlistenPermission } = await setupAcpChatListeners(deps);
+
+      emitPermissionRequest(PROJECT_B + '/output.txt');
+
+      expect(usePermissionStore.getState().requests[0]).toMatchObject({
+        toolKind: 'write',
+        connectionId: CONN_ID,
+        projectRoot: PROJECT_B,
+      });
+
+      unlisten();
+      unlistenPermission();
+    });
+
+    // The finding, end to end: "Allow always" on a shell card in project A
+    // under one agent must not approve the same tool in project B under
+    // another agent.
+    it('"Allow always" on a card in one project does not approve the tool in another', async () => {
+      const responses: Array<{ requestId: unknown; optionId: unknown }> = [];
+      setMockInvokeHandler('acp_permission_respond', (args) => {
+        responses.push({ requestId: args?.requestId, optionId: args?.optionId });
+        return undefined;
+      });
+      const emitExecute = (requestId: string) => emitMockEvent('acp-permission-request', {
+        instanceId: INSTANCE_ID,
+        sessionId: 'sess-1',
+        requestId,
+        toolCall: { kind: 'execute', title: 'git status', rawInput: JSON.stringify({ command: 'git status' }) },
+        options: [{ optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' }],
+      });
+
+      const inA = await setupAcpChatListeners({
+        ...makeDeps(), pathFilterRoots: [PROJECT_A], homeDir: '/Users/peter', connectionId: CONN_ID, activeProjectRoot: PROJECT_A,
+      });
+      emitExecute('req-a');
+      const card = usePermissionStore.getState().requests[0];
+      expect(card).toBeDefined();
+      resolveAcpPermission(card, 'always', 'git status');
+      expect(responses).toEqual([{ requestId: 'req-a', optionId: 'allow_once' }]);
+      expect(usePermissionStore.getState().alwaysAllowed).toEqual([
+        expect.objectContaining({ toolName: 'execute', connectionId: CONN_ID, projectRoot: PROJECT_A }),
+      ]);
+      inA.unlisten();
+      inA.unlistenPermission();
+
+      // Project B, a different agent connection.
+      const inB = await setupAcpChatListeners({
+        ...makeDeps(), pathFilterRoots: [PROJECT_B], homeDir: '/Users/peter', connectionId: 'conn-gemini', activeProjectRoot: PROJECT_B,
+      });
+      emitExecute('req-b');
+      expect(responses).toHaveLength(1);
+      expect(usePermissionStore.getState().requests.map((r) => r.requestId)).toEqual(['req-b']);
+      inB.unlisten();
+      inB.unlistenPermission();
+
+      // Back in project A under the first agent it is still remembered.
+      usePermissionStore.setState({ requests: [] });
+      const backInA = await setupAcpChatListeners({
+        ...makeDeps(), pathFilterRoots: [PROJECT_A], homeDir: '/Users/peter', connectionId: CONN_ID, activeProjectRoot: PROJECT_A,
+      });
+      emitExecute('req-a2');
+      expect(responses[1]).toEqual({ requestId: 'req-a2', optionId: 'allow_once' });
+      expect(usePermissionStore.getState().requests).toEqual([]);
+      backInA.unlisten();
+      backInA.unlistenPermission();
+    });
+
+    // A chat with no project has a scope of its own. It used to be looked up
+    // with a `null` project, which matched a grant made in any project.
+    it('a chat with no project is not approved by a grant made in a project, and its own grant stays out of projects', async () => {
+      usePermissionStore.getState().allowAlways('execute', CONN_ID, PROJECT_A);
+      const responses: unknown[] = [];
+      setMockInvokeHandler('acp_permission_respond', (args) => {
+        responses.push(args?.optionId);
+        return undefined;
+      });
+      const emitExecute = () => emitMockEvent('acp-permission-request', {
+        instanceId: INSTANCE_ID,
+        sessionId: 'sess-1',
+        requestId: 'req-1',
+        toolCall: { kind: 'execute', title: 'git status', rawInput: JSON.stringify({ command: 'git status' }) },
+        options: [{ optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' }],
+      });
+
+      const noProject = await setupAcpChatListeners({
+        ...makeDeps(), pathFilterRoots: [], homeDir: '/Users/peter', connectionId: CONN_ID, activeProjectRoot: null,
+      });
+      emitExecute();
+      expect(responses).toEqual([]);
+      const card = usePermissionStore.getState().requests[0];
+      expect(card).toMatchObject({ connectionId: CONN_ID, projectRoot: NO_PROJECT_SCOPE });
+
+      resolveAcpPermission(card, 'always', 'git status');
+      expect(usePermissionStore.getState().alwaysAllowed).toContainEqual(
+        expect.objectContaining({ toolName: 'execute', connectionId: CONN_ID, projectRoot: NO_PROJECT_SCOPE }),
+      );
+      noProject.unlisten();
+      noProject.unlistenPermission();
+
+      // The project-less grant does not reach into project B.
+      const inB = await setupAcpChatListeners({
+        ...makeDeps(), pathFilterRoots: [PROJECT_B], homeDir: '/Users/peter', connectionId: CONN_ID, activeProjectRoot: PROJECT_B,
+      });
+      responses.length = 0;
+      emitExecute();
+      expect(responses).toEqual([]);
+      expect(usePermissionStore.getState().requests).toHaveLength(1);
+      inB.unlisten();
+      inB.unlistenPermission();
     });
 
     // Regression-lock for the documented backward-compat behavior. Legacy

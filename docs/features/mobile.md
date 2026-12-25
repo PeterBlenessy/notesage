@@ -318,7 +318,8 @@ links and documents. PRD:
   long-press offers New Folder. A brand-new empty note drops straight into
   edit mode (Notes-style). Editing is raw markdown in a full-screen textarea:
   pencil to edit (Share moves to its long-press menu), ✓ to save; back while
-  editing saves first. On save the note's TITLE (first heading / non-empty
+  editing saves first — however the note is left (see "Leaving a document is
+  the system's pop"). On save the note's TITLE (first heading / non-empty
   line, sanitized) becomes the filename via `ios_rename_file` (deduped
   natively) and the doc re-opens under the new name.
 - **Confined writes & private.** The app's write surface is exactly six
@@ -529,6 +530,36 @@ web strip came to swallow touches the system wanted (#947 → #950); and
 neither could do what the system does for free, which is show the list moving
 behind the article as it slides away — the thing that made the old gesture
 feel wrong even once it worked.
+
+**A note being edited is saved by whatever takes the screen away.** The pop
+is the system's, so the web layer hears about it afterwards (`didPop`) — and
+with the bar up the Reader has no Back control of its own, so its
+save-then-leave never runs. The Back button and the edge swipe used to discard
+the edit, and a brand-new note was never created. While a note is in edit mode
+the Reader registers a flush (`src/lib/mobile-draft-flush.ts`), and everything
+that leaves the document calls it first: the `didPop` handler, `closeDocument`,
+`jumpToFolder` (a notification tap), and the Reader's own unmount as the
+backstop for anything else. Five rules hold it together:
+
+- **Nothing waits for the write.** The screen is already gone. The write is
+  started with the text as it stands, and the listings — which were read when
+  the folder reappeared, before the write finished — are read again once it
+  has (`ios_reload_library_screens` and `notesage:library-changed`).
+- **One write per draft.** ✓ followed by a pop before the write has answered,
+  or Back followed by the unmount it causes, share one save; a second would
+  create a second note (`Title-1.md`). A ✓ that finishes after the user has
+  left does not re-open the note.
+- **An untouched new note still leaves no file.**
+- **An existing note that was not changed is not written.** Opening the
+  editor is not an edit: a write would touch (and sync) the file on every
+  Back, and the title rule would rename a note whose first line differs from
+  its file name. The explicit ✓ still saves as it always did.
+- **A failed save is reported where the user is, and the text is kept.** The
+  toast while the note is still on screen; the native sheet
+  (`reportActionError`) once it is not, since a toast is drawn by the web view
+  a native folder screen covers. The text waits in memory for the life of the
+  process and comes back in the editor the next time that note is opened — or,
+  for a note that was never created, the next "+" in the same folder.
 
 **Every list row swipes, whatever it looks like.** The action set is built
 once, by `entrySwipeActions` in `FileRow.tsx`, and used by both list rows —
@@ -1217,7 +1248,12 @@ growing for two hours inside iCloud Drive would be re-uploaded repeatedly
 and be a half-file to the Mac. The audio session is `.playAndRecord` with
 the `audio` background mode, so a locked screen does not stop it; a phone
 call pauses it, and it resumes only when iOS says it should (otherwise the
-island says *Paused — call ended · Resume*); an AirPod taken out keeps
+island says *Paused — call ended · Resume*) — and only when the call is what
+paused it: a recording the user had paused on purpose stays paused when a
+call, Siri or an alarm ends (`interruptedWhileRecording`, the recorder's
+counterpart of the players' `interruptedWhilePlaying`, spent at the end of the
+interruption that set it and cleared by any pause, resume or stop the user
+makes); an AirPod taken out keeps
 recording on the built-in mic. `AudioSessionArbiter` gives the session one
 owner: starting a recording stops read-aloud, and Listen is refused (and
 its buttons disabled) while a recording runs. Two rules make that hold
@@ -1758,6 +1794,7 @@ bad voice" and falls back — selection is verifiable, audible output is not.
 | `src/components/mobile/RecordingBar.tsx`, `RecoverRecordingSheet.tsx` | The island's web fallback; the keep-or-discard question after a force-quit (asked natively first; this sheet is the fallback) |
 | `src/components/mobile/LibraryBrowser.tsx` | Push-navigation folder browser |
 | `src/components/mobile/Reader.tsx` | Markdown / HTML / mermaid / text / image / PDF reader + iCloud download + theme re-render |
+| `src/lib/mobile-draft-flush.ts` | The open note's save-on-leave, callable by the store and the navigation shell; drafts whose save failed, kept for the next open |
 | `src/components/mobile/ArticleRow.tsx` | Read-later list row: title, `site · min left`, excerpt, thumbnail; falls back to `FileRow` |
 | `src/components/mobile/speech-text.ts` | Document → speech prose (strips markup, base64 images, URLs) |
 | `src/hooks/useSpeechPlayer.ts` | Speech controller + per-document resume position |

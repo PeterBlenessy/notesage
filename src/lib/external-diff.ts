@@ -148,10 +148,12 @@ function parseMarkdownToDoc(editor: Editor, markdown: string): PMNode | null {
     if (parser) {
       const html = parser.parse(markdown);
       if (typeof html !== "string") return null;
-      // Parse the HTML into a DOM element, then into a PM document
-      const wrapper = document.createElement("div");
-      wrapper.innerHTML = DOMPurify.sanitize(html);
-      return PMDOMParser.fromSchema(editor.schema).parse(wrapper);
+      // Parse the HTML into a DOM, then into a PM document. The DOM is built
+      // in an inert document: as the innerHTML of an element of the page's
+      // own document, every remote <img> in the new content (which an agent
+      // may have written) would start loading the moment the diff is computed.
+      const inert = new DOMParser().parseFromString(DOMPurify.sanitize(html), "text/html");
+      return PMDOMParser.fromSchema(editor.schema).parse(inert.body);
     }
   } catch {
     // Expected: markdown parser may be unavailable or fail on malformed content

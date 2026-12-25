@@ -18,22 +18,53 @@ export interface PermissionRequest {
    * (task #7). `null`/absent for legacy callers (treated as foreground).
    */
   conversationId?: string | null;
+  /**
+   * Scope the request was checked under, and the scope an "Allow always" on
+   * its card is stored with: the agent's connection and the project of the
+   * conversation that owns the request ({@link NO_PROJECT_SCOPE} when it has
+   * none). When the connection is not known, "Allow always" is remembered
+   * for the session only: nothing is stored without a scope.
+   */
+  connectionId?: string | null;
+  projectRoot?: string | null;
 }
 
 export type PermissionTier = 'none' | 'session' | 'always';
 
 /**
+ * `projectRoot` of an approval given where no project is selected (a loose
+ * note, or no document at all). It is a scope of its own: such an approval
+ * applies to other project-less chats on the same connection and to no
+ * project, and an approval given inside a project does not apply here. It is
+ * deliberately not `null`, which in a STORED approval means "any project".
+ * Not a path, so it cannot collide with a real project root.
+ */
+export const NO_PROJECT_SCOPE = 'notesage:no-project';
+
+/**
+ * The project scope an approval is stored and looked up under: the primary
+ * (first) project root of the conversation or task the tool call belongs to,
+ * or {@link NO_PROJECT_SCOPE} when it has none. Never `null`.
+ */
+export function approvalProjectScope(projectPaths: readonly string[] | null | undefined): string {
+  return projectPaths?.[0] || NO_PROJECT_SCOPE;
+}
+
+/**
  * A scoped approval entry: identifies exactly which tool/skill is approved and
  * under what connection + project scope. `null` in either field means "any"
- * (wildcard), used by the legacy migration bucket and forward-compat slots
- * for callers that don't yet pass real scope values.
+ * (wildcard). A tool-card "Allow always" never stores one: `(null, null)` is
+ * the legacy bucket (the v1 migration, and grants written before tool cards
+ * passed a scope), listed in Settings as "legacy, broad". A `null` project
+ * alone is used where an approval is meant for every project (a global MCP
+ * server's tool, searching Knowledge).
  */
 export interface ScopedApproval {
   /** For ACP this is `toolKind`; for skills, the skill name; for direct-API, the tool name. */
   toolName: string;
-  /** null = any connection (legacy bucket from v1 migration, or scope-less callers). */
+  /** null = any connection (legacy bucket). */
   connectionId: string | null;
-  /** null = any project. */
+  /** null = any project. A project-less chat stores {@link NO_PROJECT_SCOPE}. */
   projectRoot: string | null;
   /** ms since epoch; used for the Settings > Privacy > Approvals review UI. */
   grantedAt: number;
@@ -141,7 +172,8 @@ interface PermissionStore extends PermissionState {
 
   /**
    * Check if a tool kind is auto-allowed (session or any matching always entry).
-   * `null` in either query arg matches any stored scope.
+   * A `null` query arg means "scope not known": it matches only entries stored
+   * for any connection / any project, never a scoped one.
    */
   isAutoAllowed: (
     toolKind: string,
@@ -277,9 +309,13 @@ interface PermissionStore extends PermissionState {
 
 /**
  * Predicate: does a stored `ScopedApproval` match a query triple? `null` in
- * either the stored entry OR the query acts as a wildcard — so a legacy
- * (null, null) bucket matches any query, and a null-null query matches any
- * stored entry with the same toolName.
+ * the STORED entry is a wildcard, so a legacy (null, null) entry matches any
+ * query, exactly as Settings lists it ("any" connection, "any" project).
+ *
+ * `null` in the QUERY is not a wildcard: it means the caller does not know
+ * the scope, and then only an entry stored for "any" applies. It used to
+ * match every stored entry, so a caller that passed no scope was approved by
+ * a grant made for any project and any connection.
  */
 function matchesScope(
   entry: ScopedApproval,
@@ -288,12 +324,8 @@ function matchesScope(
   projectRoot: string | null,
 ): boolean {
   if (entry.toolName !== toolName) return false;
-  if (entry.connectionId !== null && connectionId !== null && entry.connectionId !== connectionId) {
-    return false;
-  }
-  if (entry.projectRoot !== null && projectRoot !== null && entry.projectRoot !== projectRoot) {
-    return false;
-  }
+  if (entry.connectionId !== null && entry.connectionId !== connectionId) return false;
+  if (entry.projectRoot !== null && entry.projectRoot !== projectRoot) return false;
   return true;
 }
 

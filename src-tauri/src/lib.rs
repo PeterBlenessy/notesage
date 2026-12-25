@@ -142,6 +142,7 @@ pub fn run() {
         .manage(McpState::new())
         .manage(TranscriptionState::new())
         .manage(RecordingState::new())
+        .manage(UnsavedDocumentState::new())
         .manage(LocalInferenceState::new())
         .manage(AiStreamState::new())
         .manage(AgentManagerState::new())
@@ -273,6 +274,9 @@ pub fn run() {
             read_file,
             read_binary_file,
             write_file,
+            stash_unsaved_document,
+            clear_unsaved_document,
+            recover_unsaved_document,
             list_directory,
             list_files_shallow,
             create_file,
@@ -735,7 +739,21 @@ pub fn run() {
             match event {
                 RunEvent::Exit => {
                     log::info!(target: "notesage::lifecycle", "App exiting — stopping child processes");
-                    // Stop a live recording first, so its WAV is valid on disk
+                    // FIRST, write the open document's unsaved text: it is one
+                    // small write, and the recording stop below may take
+                    // seconds the system does not always grant. Auto-save runs a
+                    // second after the last keystroke, and ⌘Q gives the WebView
+                    // no turn to save, so the text typed inside that second is
+                    // only held here (see `commands::unsaved`).
+                    if let Some((path, result)) =
+                        app_handle.state::<UnsavedDocumentState>().flush_for_exit()
+                    {
+                        match result {
+                            Ok(()) => log::info!(target: "notesage::lifecycle", "Saved unsaved edits on exit: {path}"),
+                            Err(e) => log::error!(target: "notesage::lifecycle", "Could not save unsaved edits on exit: {e}"),
+                        }
+                    }
+                    // Then stop a live recording, so its WAV is valid on disk
                     // before anything else can hold the exit up. Bounded: a
                     // stuck audio driver cannot block the quit. The bundle is
                     // recovered from staging on the next launch.

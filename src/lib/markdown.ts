@@ -79,8 +79,13 @@ export function preprocessForParse(markdown: string): string {
                 convertLinkPreviewsToHtml(
                   convertTocToHtml(
                     convertPageBreaksToHtml(
-                      convertCalloutsToHtml(
-                        convertMermaidToHtml(
+                      // Callouts BEFORE mermaid (and so before every other
+                      // converter): it takes the `> ` prefixes off a callout's
+                      // body, and the rest must see that body as they see the
+                      // top level. Run after mermaid, a diagram inside a
+                      // callout got `> ` on every line of its source.
+                      convertMermaidToHtml(
+                        convertCalloutsToHtml(
                           normalizeEmptyTaskItems(stripGhostTaskItems(markdown)),
                         ),
                       ),

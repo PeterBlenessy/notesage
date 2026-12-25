@@ -25,7 +25,7 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { useAutomationStore } from '@/stores/automation-store';
 import { usePermissionStore } from '@/stores/permission-store';
 import { runAutomationNow } from '@/lib/automations/run-bridge';
-import { needsArming, isArmed } from '@/lib/automations/arm';
+import { needsArming, isArmed, armableSteps } from '@/lib/automations/arm';
 import type { Automation, RunStatus, TriggerType } from '@/lib/automations/types';
 import {
   Dialog,
@@ -124,7 +124,9 @@ function AutomationItem({
                 </button>
               </TooltipTrigger>
               <TooltipContent side="top">
-                {t("autos.armTooltip")}
+                {armableSteps(automation).length > 0
+                  ? t("autos.armTooltip")
+                  : t("autos.armTooltipAgent")}
               </TooltipContent>
             </Tooltip>
           )}

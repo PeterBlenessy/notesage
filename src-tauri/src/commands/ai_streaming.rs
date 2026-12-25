@@ -3,7 +3,7 @@ use serde_json;
 use tauri::Emitter;
 use futures::StreamExt;
 use super::ChatMessage;
-use super::ai::ToolDefinition;
+use super::ai::{ToolCall, ToolDefinition};
 use super::constants;
 use super::tool_execution::*;
 use super::segment_builder::*;
@@ -51,8 +51,9 @@ pub fn ollama_response_format(rf: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Convert tool definitions to OpenAI function-calling format
-/// (used by OpenAI, Ollama, OpenAI-compatible, and local bundled providers).
+/// Convert tool definitions to the OpenAI Chat Completions function-calling
+/// format (used by Ollama, OpenAI-compatible, and local bundled providers).
+/// The OpenAI Responses API takes `tools_to_openai_responses_format` instead.
 pub fn tools_to_openai_format(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
     tools.iter().map(|t| {
         serde_json::json!({
@@ -113,6 +114,318 @@ fn tag_hold_split(buf: &str, tag: &str) -> usize {
     floor_char_boundary(buf, buf.len().saturating_sub(hold))
 }
 
+/// Whether a provider would reject `text` as empty content.
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// Result sent for a tool call the history holds no result for. Providers
+/// reject a request in which a call is left unanswered.
+const MISSING_TOOL_RESULT: &str = "No result was recorded for this tool call.";
+
+/// A tool call's arguments as a JSON object. Arguments that failed to parse
+/// reach the history as `null` (or as the raw string), and both the Messages
+/// API `input` and the Responses API `arguments` must be an object.
+fn tool_arguments_object(arguments: &serde_json::Value) -> serde_json::Value {
+    match arguments {
+        serde_json::Value::Object(_) => arguments.clone(),
+        serde_json::Value::String(raw) => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({})),
+        _ => serde_json::json!({}),
+    }
+}
+
+/// The `tool` messages that directly follow one assistant message's tool
+/// calls, sorted into what the provider needs to see.
+struct ToolTurn<'a> {
+    /// Exactly one `(call id, text, is_error)` per tool call: the results in
+    /// the order they arrived, then a stand-in for every call left unanswered.
+    results: Vec<(&'a str, &'a str, bool)>,
+    /// Text of tool messages that answer none of the calls.
+    stray: Vec<&'a str>,
+    /// How many messages of `following` belong to this turn.
+    consumed: usize,
+}
+
+fn collect_tool_turn<'a>(calls: &'a [ToolCall], following: &'a [ChatMessage]) -> ToolTurn<'a> {
+    let mut answered = vec![false; calls.len()];
+    let mut turn = ToolTurn { results: Vec::new(), stray: Vec::new(), consumed: 0 };
+
+    for message in following.iter().take_while(|m| m.role == "tool") {
+        turn.consumed += 1;
+        let call_id = message.tool_call_id.as_deref().unwrap_or("");
+        let open_call = calls
+            .iter()
+            .enumerate()
+            .position(|(i, call)| !answered[i] && call.id == call_id);
+        match open_call {
+            Some(i) => {
+                answered[i] = true;
+                turn.results.push((calls[i].id.as_str(), message.content.as_str(), false));
+            }
+            None if !is_blank(&message.content) => turn.stray.push(message.content.as_str()),
+            None => {}
+        }
+    }
+
+    for (call, _) in calls.iter().zip(&answered).filter(|(_, done)| !**done) {
+        turn.results.push((call.id.as_str(), MISSING_TOOL_RESULT, true));
+    }
+    turn
+}
+
+/// Map the chat history to the Anthropic Messages API `messages` array.
+///
+/// The frontend records a tool-calling turn the OpenAI way: an assistant
+/// message carrying `tool_calls`, then one `role: "tool"` message per result.
+/// The Messages API has no `tool` role. Tool calls are `tool_use` blocks in
+/// the assistant message, and every result of that turn is a `tool_result`
+/// block in the single user message that follows it.
+fn anthropic_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut i = 0;
+
+    while i < messages.len() {
+        let m = &messages[i];
+        i += 1;
+
+        match m.role.as_str() {
+            // Sent as the top-level `system` parameter.
+            "system" => continue,
+            // A tool message that does not follow its tool calls: a
+            // `tool_result` without a matching `tool_use` is rejected.
+            "tool" => {
+                if !is_blank(&m.content) {
+                    out.push(serde_json::json!({
+                        "role": "user",
+                        "content": [{ "type": "text", "text": m.content }]
+                    }));
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let images = m.images.as_deref().unwrap_or(&[]);
+        let calls: &[ToolCall] = if m.role == "assistant" {
+            m.tool_calls.as_deref().unwrap_or(&[])
+        } else {
+            &[]
+        };
+
+        let mut blocks: Vec<serde_json::Value> = images.iter().map(|img| {
+            serde_json::json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": img.mime_type,
+                    "data": img.data
+                }
+            })
+        }).collect();
+        // An empty text block is rejected, and so is a message with no content.
+        if !is_blank(&m.content) {
+            blocks.push(serde_json::json!({ "type": "text", "text": m.content }));
+        }
+        for call in calls {
+            blocks.push(serde_json::json!({
+                "type": "tool_use",
+                "id": call.id,
+                "name": call.name,
+                "input": tool_arguments_object(&call.arguments)
+            }));
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+
+        if images.is_empty() && calls.is_empty() {
+            out.push(serde_json::json!({ "role": m.role, "content": m.content }));
+        } else {
+            out.push(serde_json::json!({ "role": m.role, "content": blocks }));
+        }
+        if calls.is_empty() {
+            continue;
+        }
+
+        let turn = collect_tool_turn(calls, &messages[i..]);
+        i += turn.consumed;
+
+        let mut result_blocks: Vec<serde_json::Value> = turn.results.iter().map(|(call_id, text, is_error)| {
+            let mut block = serde_json::json!({ "type": "tool_result", "tool_use_id": call_id });
+            if !is_blank(text) {
+                block["content"] = serde_json::json!(text);
+            }
+            if *is_error {
+                block["is_error"] = serde_json::json!(true);
+            }
+            block
+        }).collect();
+        // Text may only come after the tool results in this message.
+        result_blocks.extend(
+            turn.stray.iter().map(|text| serde_json::json!({ "type": "text", "text": text })),
+        );
+        out.push(serde_json::json!({ "role": "user", "content": result_blocks }));
+    }
+
+    out
+}
+
+/// Convert tool definitions to the OpenAI Responses API format, where a
+/// function tool carries its name, description and parameters at the top
+/// level (Chat Completions nests them under `function`).
+fn tools_to_openai_responses_format(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
+    tools.iter().map(|t| {
+        serde_json::json!({
+            "type": "function",
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.input_schema
+        })
+    }).collect()
+}
+
+/// A plain user message item for the Responses API `input` array.
+fn openai_responses_user_text(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "message",
+        "role": "user",
+        "content": text
+    })
+}
+
+/// Build the request body for the OpenAI Responses API (`POST /v1/responses`).
+fn openai_responses_body(
+    messages: &[ChatMessage],
+    model: &str,
+    web_search_enabled: bool,
+    tools: &Option<Vec<ToolDefinition>>,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+) -> serde_json::Value {
+    // Extract system message as top-level `instructions` (Responses API pattern)
+    let instructions: Option<String> = messages
+        .iter()
+        .find(|m| m.role == "system")
+        .map(|m| m.content.clone());
+
+    // Build input array. Messages are `{ type: "message", role, content }`
+    // items; a tool call is a `function_call` item and its result a
+    // `function_call_output` item, linked by `call_id`.
+    let mut input: Vec<serde_json::Value> = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        i += 1;
+
+        match m.role.as_str() {
+            "system" => {}
+            "assistant" => {
+                if !is_blank(&m.content) {
+                    input.push(serde_json::json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": m.content
+                        }]
+                    }));
+                }
+                let calls = m.tool_calls.as_deref().unwrap_or(&[]);
+                if calls.is_empty() {
+                    continue;
+                }
+                for call in calls {
+                    input.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": tool_arguments_object(&call.arguments).to_string()
+                    }));
+                }
+                let turn = collect_tool_turn(calls, &messages[i..]);
+                i += turn.consumed;
+                for (call_id, text, _) in &turn.results {
+                    input.push(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": text
+                    }));
+                }
+                input.extend(turn.stray.iter().map(|text| openai_responses_user_text(text)));
+            }
+            // A tool message that does not follow its tool calls: an output
+            // without a matching `function_call` is rejected.
+            "tool" => {
+                if !is_blank(&m.content) {
+                    input.push(openai_responses_user_text(&m.content));
+                }
+            }
+            _ => {
+                if let Some(ref images) = m.images {
+                    if !images.is_empty() {
+                        let mut content_parts: Vec<serde_json::Value> = images.iter().map(|img| {
+                            serde_json::json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{};base64,{}", img.mime_type, img.data)
+                            })
+                        }).collect();
+                        content_parts.push(serde_json::json!({
+                            "type": "input_text",
+                            "text": m.content
+                        }));
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": content_parts
+                        }));
+                        continue;
+                    }
+                }
+                input.push(openai_responses_user_text(&m.content));
+            }
+        }
+    }
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "input": input,
+        "stream": true,
+        "store": false,
+    });
+
+    if let Some(ref inst) = instructions {
+        body["instructions"] = serde_json::json!(inst);
+    }
+
+    if let Some(temp) = temperature {
+        body["temperature"] = serde_json::json!(temp);
+    }
+    if let Some(max) = max_tokens {
+        body["max_output_tokens"] = serde_json::json!(max);
+    }
+
+    {
+        let mut all_tools: Vec<serde_json::Value> = Vec::new();
+        if web_search_enabled {
+            all_tools.push(serde_json::json!({
+                "type": constants::OPENAI_WEB_SEARCH_TOOL,
+                "search_context_size": "medium"
+            }));
+        }
+        if let Some(ref tool_defs) = tools {
+            all_tools.extend(tools_to_openai_responses_format(tool_defs));
+        }
+        if !all_tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(all_tools);
+        }
+    }
+
+    body
+}
+
 // Anthropic streaming implementation with server-side web search
 pub async fn anthropic_chat_stream(
     window: &tauri::Window,
@@ -141,38 +454,7 @@ pub async fn anthropic_chat_stream(
         .find(|m| m.role == "system")
         .map(|m| m.content.clone());
 
-    let api_messages: Vec<serde_json::Value> = messages
-        .iter()
-        .filter(|m| m.role != "system")
-        .map(|m| {
-            if let Some(ref images) = m.images {
-                if !images.is_empty() {
-                    let mut content_blocks: Vec<serde_json::Value> = images.iter().map(|img| {
-                        serde_json::json!({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": img.mime_type,
-                                "data": img.data
-                            }
-                        })
-                    }).collect();
-                    content_blocks.push(serde_json::json!({
-                        "type": "text",
-                        "text": m.content
-                    }));
-                    return serde_json::json!({
-                        "role": m.role,
-                        "content": content_blocks
-                    });
-                }
-            }
-            serde_json::json!({
-                "role": m.role,
-                "content": m.content
-            })
-        })
-        .collect();
+    let api_messages = anthropic_messages(messages);
 
     let mut body = serde_json::json!({
         "model": model,
@@ -436,88 +718,7 @@ pub async fn openai_chat_stream(
 
     let client = reqwest::Client::new();
 
-    // Extract system message as top-level `instructions` (Responses API pattern)
-    let instructions: Option<String> = messages
-        .iter()
-        .find(|m| m.role == "system")
-        .map(|m| m.content.clone());
-
-    // Build input array — Responses API uses { type: "message", role, content } items
-    let input: Vec<serde_json::Value> = messages
-        .iter()
-        .filter(|m| m.role != "system")
-        .map(|m| {
-            if m.role == "assistant" {
-                serde_json::json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{
-                        "type": "output_text",
-                        "text": m.content
-                    }]
-                })
-            } else {
-                if let Some(ref images) = m.images {
-                    if !images.is_empty() {
-                        let mut content_parts: Vec<serde_json::Value> = images.iter().map(|img| {
-                            serde_json::json!({
-                                "type": "input_image",
-                                "image_url": format!("data:{};base64,{}", img.mime_type, img.data)
-                            })
-                        }).collect();
-                        content_parts.push(serde_json::json!({
-                            "type": "input_text",
-                            "text": m.content
-                        }));
-                        return serde_json::json!({
-                            "type": "message",
-                            "role": "user",
-                            "content": content_parts
-                        });
-                    }
-                }
-                serde_json::json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": m.content
-                })
-            }
-        })
-        .collect();
-
-    let mut body = serde_json::json!({
-        "model": model,
-        "input": input,
-        "stream": true,
-        "store": false,
-    });
-
-    if let Some(ref inst) = instructions {
-        body["instructions"] = serde_json::json!(inst);
-    }
-
-    if let Some(temp) = temperature {
-        body["temperature"] = serde_json::json!(temp);
-    }
-    if let Some(max) = max_tokens {
-        body["max_output_tokens"] = serde_json::json!(max);
-    }
-
-    {
-        let mut all_tools: Vec<serde_json::Value> = Vec::new();
-        if web_search_enabled {
-            all_tools.push(serde_json::json!({
-                "type": constants::OPENAI_WEB_SEARCH_TOOL,
-                "search_context_size": "medium"
-            }));
-        }
-        if let Some(ref tool_defs) = tools {
-            all_tools.extend(tools_to_openai_format(tool_defs));
-        }
-        if !all_tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(all_tools);
-        }
-    }
+    let body = openai_responses_body(messages, model, web_search_enabled, tools, temperature, max_tokens);
 
     let response = client
         .post(&api_url)
@@ -1350,5 +1551,362 @@ mod tests {
         // with a clear message instead of silently sending null.
         let malformed = serde_json::json!({ "type": "json_schema" });
         assert_eq!(ollama_response_format(&malformed), malformed);
+    }
+
+    // --- Request-shape tests: tool calls and tool results ---
+
+    fn chat_msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            images: None,
+        }
+    }
+
+    /// An assistant message as the frontend records it after a tool-calling turn.
+    fn assistant_with_calls(content: &str, calls: &[(&str, &str, serde_json::Value)]) -> ChatMessage {
+        ChatMessage {
+            tool_calls: Some(
+                calls
+                    .iter()
+                    .map(|(id, name, arguments)| super::super::ai::ToolCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        arguments: arguments.clone(),
+                    })
+                    .collect(),
+            ),
+            ..chat_msg("assistant", content)
+        }
+    }
+
+    /// A `role: "tool"` message as the frontend sends it.
+    fn tool_result_msg(call_id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            tool_call_id: Some(call_id.to_string()),
+            ..chat_msg("tool", content)
+        }
+    }
+
+    fn sample_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn roles(messages: &[serde_json::Value]) -> Vec<&str> {
+        messages.iter().map(|m| m["role"].as_str().unwrap_or("")).collect()
+    }
+
+    #[test]
+    fn anthropic_tool_turn_becomes_tool_use_and_tool_result_blocks() {
+        let history = vec![
+            chat_msg("system", "You are helpful."),
+            chat_msg("user", "What is in notes.md?"),
+            assistant_with_calls(
+                "Let me read it.",
+                &[("toolu_1", "read_file", serde_json::json!({ "path": "notes.md" }))],
+            ),
+            tool_result_msg("toolu_1", "# Notes"),
+        ];
+
+        let out = anthropic_messages(&history);
+
+        // The Messages API has no `tool` (or `system`) role.
+        assert_eq!(roles(&out), vec!["user", "assistant", "user"]);
+        assert_eq!(out[0], serde_json::json!({ "role": "user", "content": "What is in notes.md?" }));
+        assert_eq!(
+            out[1]["content"],
+            serde_json::json!([
+                { "type": "text", "text": "Let me read it." },
+                { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": { "path": "notes.md" } }
+            ])
+        );
+        assert_eq!(
+            out[2]["content"],
+            serde_json::json!([
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "# Notes" }
+            ])
+        );
+    }
+
+    #[test]
+    fn anthropic_results_of_one_assistant_turn_share_one_user_message() {
+        let history = vec![
+            chat_msg("user", "Compare a.md and b.md"),
+            assistant_with_calls(
+                "",
+                &[
+                    ("toolu_a", "read_file", serde_json::json!({ "path": "a.md" })),
+                    ("toolu_b", "read_file", serde_json::json!({ "path": "b.md" })),
+                ],
+            ),
+            tool_result_msg("toolu_a", "A"),
+            tool_result_msg("toolu_b", "B"),
+        ];
+
+        let out = anthropic_messages(&history);
+
+        assert_eq!(roles(&out), vec!["user", "assistant", "user"]);
+        assert_eq!(
+            out[2]["content"],
+            serde_json::json!([
+                { "type": "tool_result", "tool_use_id": "toolu_a", "content": "A" },
+                { "type": "tool_result", "tool_use_id": "toolu_b", "content": "B" }
+            ])
+        );
+    }
+
+    #[test]
+    fn anthropic_empty_assistant_text_is_left_out() {
+        // The model called a tool without saying anything: an empty text block
+        // is rejected by the API, so the turn is the tool_use block alone.
+        let history = vec![
+            chat_msg("user", "Read notes.md"),
+            assistant_with_calls("", &[("toolu_1", "read_file", serde_json::json!({ "path": "notes.md" }))]),
+            tool_result_msg("toolu_1", "# Notes"),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(
+            out[1]["content"],
+            serde_json::json!([
+                { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": { "path": "notes.md" } }
+            ])
+        );
+
+        // An assistant message with neither text nor tool calls has no content
+        // to send at all.
+        let history = vec![
+            chat_msg("user", "Hi"),
+            chat_msg("assistant", "  "),
+            chat_msg("user", "Hello?"),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(roles(&out), vec!["user", "user"]);
+    }
+
+    #[test]
+    fn anthropic_failed_tool_result_stays_paired_with_its_call() {
+        // The frontend sends a failed call as an ordinary tool message whose
+        // text describes the failure.
+        let failure = "Tool 'read_file' failed:\nNo such file\n\nBefore responding, reason about why this call failed.";
+        let history = vec![
+            chat_msg("user", "Read missing.md"),
+            assistant_with_calls("", &[("toolu_1", "read_file", serde_json::json!({ "path": "missing.md" }))]),
+            tool_result_msg("toolu_1", failure),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(
+            out[2],
+            serde_json::json!({
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": failure }]
+            })
+        );
+    }
+
+    #[test]
+    fn anthropic_tool_call_without_a_result_gets_an_error_result() {
+        // Every tool_use must be answered in the next message or the API
+        // rejects the request.
+        let history = vec![
+            chat_msg("user", "Read both"),
+            assistant_with_calls(
+                "",
+                &[
+                    ("toolu_a", "read_file", serde_json::json!({ "path": "a.md" })),
+                    ("toolu_b", "read_file", serde_json::json!({ "path": "b.md" })),
+                ],
+            ),
+            tool_result_msg("toolu_a", "A"),
+            chat_msg("user", "Never mind"),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(roles(&out), vec!["user", "assistant", "user", "user"]);
+        let results = out[2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["tool_use_id"], "toolu_a");
+        assert_eq!(results[1]["type"], "tool_result");
+        assert_eq!(results[1]["tool_use_id"], "toolu_b");
+        assert_eq!(results[1]["is_error"], true);
+    }
+
+    #[test]
+    fn anthropic_tool_message_without_a_matching_call_is_sent_as_text() {
+        // A tool_result whose id matches no tool_use is rejected by the API.
+        let history = vec![
+            chat_msg("user", "Hi"),
+            tool_result_msg("toolu_gone", "stale output"),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(roles(&out), vec!["user", "user"]);
+        assert_eq!(out[1]["content"], serde_json::json!([{ "type": "text", "text": "stale output" }]));
+    }
+
+    #[test]
+    fn anthropic_two_tool_rounds_keep_each_result_after_its_own_call() {
+        let history = vec![
+            chat_msg("user", "Find and read the note"),
+            assistant_with_calls("Searching.", &[("toolu_1", "search", serde_json::json!({ "q": "note" }))]),
+            tool_result_msg("toolu_1", "notes.md"),
+            assistant_with_calls("Reading.", &[("toolu_2", "read_file", serde_json::json!({ "path": "notes.md" }))]),
+            tool_result_msg("toolu_2", "# Notes"),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(roles(&out), vec!["user", "assistant", "user", "assistant", "user"]);
+        assert_eq!(out[2]["content"][0]["tool_use_id"], "toolu_1");
+        assert_eq!(out[4]["content"][0]["tool_use_id"], "toolu_2");
+    }
+
+    #[test]
+    fn anthropic_tool_use_input_is_always_an_object() {
+        // Arguments that failed to parse arrive as null; `input` must be an object.
+        let history = vec![
+            chat_msg("user", "Go"),
+            assistant_with_calls("", &[("toolu_1", "list_files", serde_json::Value::Null)]),
+            tool_result_msg("toolu_1", "a.md"),
+        ];
+        let out = anthropic_messages(&history);
+        assert_eq!(out[1]["content"][0]["input"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn anthropic_images_come_before_the_text_of_a_message() {
+        let image = super::super::ai::ImageData {
+            data: "QUJD".to_string(),
+            mime_type: "image/png".to_string(),
+        };
+        let with_text = ChatMessage {
+            images: Some(vec![image.clone()]),
+            ..chat_msg("user", "What is this?")
+        };
+        let image_only = ChatMessage {
+            images: Some(vec![image]),
+            ..chat_msg("user", "")
+        };
+
+        let out = anthropic_messages(&[with_text, image_only]);
+
+        let image_block = serde_json::json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/png", "data": "QUJD" }
+        });
+        assert_eq!(
+            out[0]["content"],
+            serde_json::json!([image_block.clone(), { "type": "text", "text": "What is this?" }])
+        );
+        // No empty text block next to an image sent without a caption.
+        assert_eq!(out[1]["content"], serde_json::json!([image_block]));
+    }
+
+    #[test]
+    fn openai_responses_body_sends_function_tools_in_the_flat_shape() {
+        let body = openai_responses_body(
+            &[chat_msg("system", "Be brief."), chat_msg("user", "Hi")],
+            "gpt-test",
+            true,
+            &Some(vec![sample_tool()]),
+            None,
+            Some(1000),
+        );
+
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["type"], constants::OPENAI_WEB_SEARCH_TOOL);
+        // The Responses API takes name/description/parameters at the top level
+        // of the tool, not nested under `function` as Chat Completions does.
+        assert_eq!(
+            tools[1],
+            serde_json::json!({
+                "type": "function",
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            })
+        );
+
+        assert_eq!(body["model"], "gpt-test");
+        assert_eq!(body["instructions"], "Be brief.");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["max_output_tokens"], 1000);
+        assert_eq!(
+            body["input"],
+            serde_json::json!([{ "type": "message", "role": "user", "content": "Hi" }])
+        );
+    }
+
+    #[test]
+    fn openai_responses_body_links_tool_calls_and_outputs_by_call_id() {
+        let history = vec![
+            chat_msg("user", "Compare a.md and b.md"),
+            assistant_with_calls(
+                "Reading both.",
+                &[
+                    ("call_a", "read_file", serde_json::json!({ "path": "a.md" })),
+                    ("call_b", "read_file", serde_json::json!({ "path": "b.md" })),
+                ],
+            ),
+            tool_result_msg("call_a", "A"),
+            tool_result_msg("call_b", "B"),
+        ];
+
+        let body = openai_responses_body(&history, "gpt-test", false, &Some(vec![sample_tool()]), None, None);
+
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                { "type": "message", "role": "user", "content": "Compare a.md and b.md" },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Reading both." }]
+                },
+                { "type": "function_call", "call_id": "call_a", "name": "read_file", "arguments": "{\"path\":\"a.md\"}" },
+                { "type": "function_call", "call_id": "call_b", "name": "read_file", "arguments": "{\"path\":\"b.md\"}" },
+                { "type": "function_call_output", "call_id": "call_a", "output": "A" },
+                { "type": "function_call_output", "call_id": "call_b", "output": "B" }
+            ])
+        );
+    }
+
+    #[test]
+    fn openai_responses_body_keeps_calls_and_outputs_balanced() {
+        // No text with the call: no empty assistant message item. A call that
+        // never got a result and a result that matches no call would both be
+        // rejected by the API.
+        let history = vec![
+            chat_msg("user", "Go"),
+            assistant_with_calls("", &[("call_1", "read_file", serde_json::Value::Null)]),
+            tool_result_msg("call_other", "stale output"),
+        ];
+
+        let body = openai_responses_body(&history, "gpt-test", false, &None, None, None);
+        let input = body["input"].as_array().unwrap();
+
+        assert_eq!(input.len(), 4);
+        assert_eq!(
+            input[1],
+            serde_json::json!({ "type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{}" })
+        );
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(
+            input[3],
+            serde_json::json!({ "type": "message", "role": "user", "content": "stale output" })
+        );
+        assert!(body.get("tools").is_none());
     }
 }

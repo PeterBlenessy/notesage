@@ -13,6 +13,7 @@ import {
 } from "@/lib/ios-api";
 import { t } from "@/lib/i18n";
 import { log } from "@/lib/logger";
+import { flushOpenDraft } from "@/lib/mobile-draft-flush";
 import { setNavigationGate, useMobileStore } from "@/stores/mobile-store";
 
 import {
@@ -216,6 +217,14 @@ export function useNativeNavShell(active: boolean): void {
       const detail = (e as CustomEvent<{ type?: string; screenId?: string }>).detail;
       if (detail?.type !== "didPop" || detail.screenId === undefined) return;
       const screenId = detail.screenId;
+      // The pop has ALREADY happened: UIKit performed it and this is the
+      // report. With the bar up the Reader has no Back control of its own, so
+      // its save-then-leave never runs — a note being edited has to be saved
+      // from here, before the store drops the document and the Reader with
+      // it. Done once, ahead of every branch below, rather than in each: with
+      // no note being edited it does nothing, and a pop that turns out to
+      // leave the document open has merely saved it.
+      flushOpenDraft();
       const target = storeStateForScreen(nativeStack.current, screenId);
       if (!target) {
         // The two sides disagree about what is on the stack. Guessing which is

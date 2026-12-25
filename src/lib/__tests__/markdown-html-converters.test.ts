@@ -486,6 +486,27 @@ describe("extractTableColumnMetadata", () => {
     expect(metadata.size).toBe(0);
   });
 
+  it("counts a table in a quote or a callout, and keeps the quote markers of its header", () => {
+    const md = [
+      "> [!note]",
+      "> | A | B |",
+      "> | --- | --- |",
+      "> | 1 | 2 |",
+      "",
+      "> > | Name | Price <!-- type:number --> |",
+      "> > | --- | --- |",
+      "",
+      "| C | D <!-- summary:sum --> |",
+      "| --- | --- |",
+    ].join("\n");
+    const { cleaned, metadata } = extractTableColumnMetadata(md);
+    expect([...metadata.keys()]).toEqual([1, 2]);
+    expect(metadata.get(1)?.get(1)).toEqual({ colType: "number" });
+    expect(metadata.get(2)?.get(1)).toEqual({ colAggregation: "sum" });
+    expect(cleaned.split("\n")[5]).toBe("> > | Name | Price |");
+    expect(cleaned.split("\n")[8]).toBe("| C | D |");
+  });
+
   it("extracts per-column metadata and strips the comment from the header", () => {
     const md =
       "| Name | Price <!-- type:number,currency:USD,summary:sum --> |\n| --- | --- |\n| Apple | 1.50 |";

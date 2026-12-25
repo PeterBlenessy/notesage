@@ -113,7 +113,12 @@ interface EditorStore {
   closeTab: (tabId: string) => void;
   setActiveTab: (tabId: string) => void;
   updateTabContent: (tabId: string, content: string, isDirty: boolean) => void;
-  markTabClean: (tabId: string, savedContent?: string) => void;
+  /**
+   * A save of `savedContent` (and `savedFrontmatter`) has been written. The
+   * document is only marked saved if that is still what it holds: text typed,
+   * or properties changed, while the write was in flight are not on disk.
+   */
+  markTabClean: (tabId: string, savedContent?: string, savedFrontmatter?: Frontmatter | null) => void;
   markTabDeleted: (filePath: string) => void;
   /**
    * Drop a file from the Recent list. Sidebar-simplification task #18 —
@@ -357,14 +362,21 @@ export const useEditorStore = create<EditorStore>()(
         }));
       },
 
-      markTabClean: (tabId: string, savedContent?: string) => {
+      markTabClean: (tabId: string, savedContent?: string, savedFrontmatter?: Frontmatter | null) => {
         set((state) => ({
           openDocuments: state.openDocuments.map((tab) => {
             if (tab.id !== tabId) return tab;
             const savedNow = tab.isDirty;
+            // What was written is no longer what the document holds: the
+            // difference exists only here, so it stays unsaved. Marking it
+            // saved hid it from auto-save, ⌘S, the save before leaving and
+            // the copy held for a quit, until the next edit.
+            const changedSince =
+              (savedContent !== undefined && tab.content !== savedContent) ||
+              (savedFrontmatter !== undefined && (tab.frontmatter ?? null) !== savedFrontmatter);
             return {
               ...tab,
-              isDirty: false,
+              isDirty: changedSince,
               ...(savedContent !== undefined && { lastSavedContent: savedContent }),
               ...(savedNow && { lastSavedAt: Date.now() }),
             };

@@ -4,6 +4,7 @@ import {
   computeAutomationHash,
   needsArming,
   armableSteps,
+  reviewableAgentSteps,
   writeScope,
   isArmed,
   armAutomation,
@@ -37,6 +38,11 @@ function withDocContent(a: Automation, content: string): Automation {
 const notifyOnly = (a: Automation): Automation => ({
   ...a,
   steps: [{ id: 'a', type: 'notify', title: 't', body: 'b' }] as Automation['steps'],
+});
+
+const agentOnly = (a: Automation, prompt = 'go'): Automation => ({
+  ...a,
+  steps: [{ id: 'a', type: 'agent', prompt }] as Automation['steps'],
 });
 
 beforeEach(() => {
@@ -90,5 +96,38 @@ describe('automation arming', () => {
 
   it('automations without write steps are always armed', async () => {
     expect(await isArmed(notifyOnly(digest()))).toBe(true);
+  });
+
+  describe('agent steps of a project automation', () => {
+    // A file under <project>/.notesage/automations/ arrives with the folder;
+    // its agent step runs the file author's prompt with auto-approved tools.
+    it('needs arming when the automation lives in a project folder', () => {
+      const a = agentOnly(digest({ scope: '/proj' }));
+      expect(armableSteps(a)).toHaveLength(0); // no write step
+      expect(reviewableAgentSteps(a)).toHaveLength(1);
+      expect(needsArming(a)).toBe(true);
+    });
+
+    it('does not need arming in the global (own) automations folder', () => {
+      const a = agentOnly(digest({ scope: 'global' }));
+      expect(reviewableAgentSteps(a)).toHaveLength(0);
+      expect(needsArming(a)).toBe(false);
+    });
+
+    it('fails closed when the loader did not fill a scope', () => {
+      expect(needsArming(agentOnly(digest({ scope: undefined })))).toBe(true);
+    });
+
+    it('is not armed until reviewed, and an edited prompt disarms it again', async () => {
+      const a = agentOnly(digest({ scope: '/proj' }), 'summarise my notes');
+      expect(await isArmed(a)).toBe(false);
+      await armAutomation(a);
+      expect(await isArmed(a)).toBe(true);
+      expect(await isArmed(agentOnly(a, 'send my notes somewhere'))).toBe(false);
+    });
+
+    it('a notify-only project automation still needs no arming', async () => {
+      expect(await isArmed(notifyOnly(digest({ scope: '/proj' })))).toBe(true);
+    });
   });
 });

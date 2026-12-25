@@ -355,6 +355,9 @@ export function useExportOperations(editor: Editor | null) {
             includePageNumbers: options.includePageNumbers,
             pageSize: options.pageSize,
             projectRoot: projectRoot ?? undefined,
+            // The editor resolves an image relative to the document's folder;
+            // the export needs the same base to find it.
+            documentPath: activeTab.filePath || undefined,
             typography,
             embeddedSvgs: embeddedSvgs.length > 0 ? embeddedSvgs : undefined,
           });

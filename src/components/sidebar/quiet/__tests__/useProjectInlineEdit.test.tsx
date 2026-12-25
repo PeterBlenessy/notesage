@@ -8,6 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
+import { toast } from 'sonner';
 import { useProjectInlineEdit } from '../useProjectInlineEdit';
 import { useQuietSidebarStore } from '@/stores/quiet-sidebar-store';
 import type { WorkspaceProject } from '@/stores/workspace-store';
@@ -19,6 +20,10 @@ const mockCreateFolder = vi.fn();
 const mockOpenFile = vi.fn();
 
 const noopSetExpandedPaths = vi.fn();
+
+vi.mock('sonner', () => ({
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
 
 function makeFile(name: string, path: string): FileEntry {
   return { name, path, is_directory: false, hidden: false };
@@ -133,5 +138,34 @@ describe('useProjectInlineEdit', () => {
       });
     });
     expect(result.current.pendingCreateProjectPath).toBe('/Users/me/Notesage/alpha');
+  });
+
+  it('reports a name that is already taken and does not open the existing note', async () => {
+    // `create_file` refuses a path that exists instead of emptying the file.
+    mockCreateFile.mockRejectedValueOnce('File already exists: /Users/me/Notesage/alpha/note.md');
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.success).mockClear();
+    const { result } = renderHook(() =>
+      useProjectInlineEdit({
+        projects: [alpha],
+        visibleChildPaths: new Set<string>(),
+        setExpandedPaths: noopSetExpandedPaths,
+        renamePath: mockRenamePath,
+        createFile: mockCreateFile,
+        createFolder: mockCreateFolder,
+        openFile: mockOpenFile,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleCreateCommit('/Users/me/Notesage/alpha', 'note');
+    });
+
+    expect(mockCreateFile).toHaveBeenCalledWith('/Users/me/Notesage/alpha', 'note.md');
+    expect(toast.error).toHaveBeenCalledWith(
+      'Failed to create: File already exists: /Users/me/Notesage/alpha/note.md',
+    );
+    expect(mockOpenFile).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 });

@@ -139,49 +139,21 @@ fn scan_comments(
         // Resolve the document's actual file path from the index
         let resolved_file_path = doc_index.get(document_id).cloned();
 
-        // If the referenced file no longer exists, clean up the orphaned comment sidecar
+        // A scan only reads. It used to delete a sidecar whose indexed
+        // document was missing, and to drop comments whose anchor text was
+        // not a substring of the raw Markdown. Both destroyed live comments:
+        // doc-index.json goes stale when a document is renamed or moved, and
+        // an anchor is the editor's plain text, which differs from the file
+        // wherever it crosses formatting, an escape or a paragraph break.
         if let Some(ref resolved) = resolved_file_path {
             if !Path::new(resolved).exists() {
-                let _ = fs::remove_file(&path);
+                // Leave the entries out: the only path known for them cannot
+                // be opened. They are listed again once the index is rebuilt.
                 continue;
             }
         }
 
-        // Read the document content to check if comment anchors still exist
-        let doc_content = resolved_file_path.as_ref()
-            .and_then(|p| fs::read_to_string(p).ok());
-
-        // Filter out comments whose anchor text is no longer in the file
-        let mut needs_cleanup = false;
-        let mut surviving_comments: Vec<&serde_json::Value> = Vec::new();
         for comment in &comments {
-            let anchor_text = comment.get("anchorText")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            // If we have the doc content and a non-empty anchor, check it still exists
-            if let Some(ref content) = doc_content {
-                if !anchor_text.is_empty() && !content.contains(anchor_text) {
-                    needs_cleanup = true;
-                    continue; // skip this orphaned comment
-                }
-            }
-            surviving_comments.push(comment);
-        }
-
-        // Write back the cleaned-up comment list if any were removed
-        if needs_cleanup {
-            if surviving_comments.is_empty() {
-                let _ = fs::remove_file(&path);
-                continue;
-            } else {
-                let cleaned: Vec<&serde_json::Value> = surviving_comments.iter().copied().collect();
-                if let Ok(json) = serde_json::to_string_pretty(&cleaned) {
-                    let _ = fs::write(&path, json);
-                }
-            }
-        }
-
-        for comment in &surviving_comments {
             let status_str = comment.get("status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("open");
@@ -249,5 +221,118 @@ fn scan_comments(
                 metadata: Some(serde_json::Value::Object(metadata)),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const DOC_ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// A project with one document, its comment sidecar and a doc-index entry
+    /// that points `DOC_ID` at `indexed_path`. Returns the sidecar path.
+    fn project_with_comments(
+        root: &Path,
+        doc_name: &str,
+        doc_content: &str,
+        indexed_path: &Path,
+        comments: &serde_json::Value,
+    ) -> std::path::PathBuf {
+        fs::create_dir_all(root.join(".notesage/comments")).unwrap();
+        fs::write(root.join(doc_name), doc_content).unwrap();
+        let index = serde_json::json!({
+            "entries": { DOC_ID: indexed_path.to_string_lossy() }
+        });
+        fs::write(root.join(".notesage/doc-index.json"), index.to_string()).unwrap();
+        let sidecar = root.join(".notesage/comments").join(format!("{DOC_ID}.json"));
+        fs::write(&sidecar, serde_json::to_string_pretty(comments).unwrap()).unwrap();
+        sidecar
+    }
+
+    fn comment(id: &str, anchor: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "anchorText": anchor,
+            "body": format!("body of {id}"),
+            "status": status,
+            "createdAt": 1_700_000_000_000_i64,
+            "replies": [],
+        })
+    }
+
+    async fn scan(root: &Path) -> Vec<ActionItem> {
+        scan_actions(vec![root.to_string_lossy().to_string()], None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scan_keeps_a_comment_whose_anchor_is_not_in_the_raw_markdown() {
+        // The anchor is the editor's plain text; on disk the same words carry
+        // Markdown syntax, so the anchor is not a substring of the file.
+        let tmp = TempDir::new().unwrap();
+        let doc = tmp.path().join("a.md");
+        let comments = serde_json::json!([comment("c1", "The quick brown", "open")]);
+        let sidecar =
+            project_with_comments(tmp.path(), "a.md", "The **quick** brown fox\n", &doc, &comments);
+        let before = fs::read_to_string(&sidecar).unwrap();
+
+        let items = scan(tmp.path()).await;
+
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), before, "sidecar must be untouched");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, format!("comment:{DOC_ID}:c1"));
+        assert_eq!(items[0].file_path, doc.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_rewrite_a_sidecar_to_drop_some_of_its_comments() {
+        // One anchor is in the raw file, two are not (a paragraph break, and a
+        // resolved comment on formatted text): the sidecar used to be
+        // rewritten with only the first.
+        let tmp = TempDir::new().unwrap();
+        let doc = tmp.path().join("a.md");
+        let comments = serde_json::json!([
+            comment("c1", "plain words", "open"),
+            comment("c2", "first\nsecond", "open"),
+            comment("c3", "a link", "resolved"),
+        ]);
+        let sidecar = project_with_comments(
+            tmp.path(),
+            "a.md",
+            "plain words\n\nfirst\n\nsecond\n\n[a](http://x) link\n",
+            &doc,
+            &comments,
+        );
+        let before = fs::read_to_string(&sidecar).unwrap();
+
+        let items = scan(tmp.path()).await;
+
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), before, "sidecar must be untouched");
+        let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![format!("comment:{DOC_ID}:c1"), format!("comment:{DOC_ID}:c2")],
+            "open comments are listed, the resolved one is not"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_keeps_the_sidecar_of_a_document_the_index_no_longer_finds() {
+        // The document was renamed; doc-index.json still names the old path.
+        let tmp = TempDir::new().unwrap();
+        let stale = tmp.path().join("a.md");
+        let comments = serde_json::json!([comment("c1", "words", "open")]);
+        let sidecar = project_with_comments(tmp.path(), "b.md", "words\n", &stale, &comments);
+        let before = fs::read_to_string(&sidecar).unwrap();
+
+        let items = scan(tmp.path()).await;
+
+        assert!(sidecar.exists(), "a scan must never delete a comment sidecar");
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), before);
+        // Its entries are left out: the only path known for them cannot be opened.
+        assert!(items.is_empty());
     }
 }

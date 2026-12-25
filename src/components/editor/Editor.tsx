@@ -53,6 +53,7 @@ import { SidebarStatusBar } from "./StatusBar";
 import { FrontmatterBlock } from "./FrontmatterBlock";
 import { DocumentOutline } from "@/components/DocumentOutline";
 import { getDocumentDir } from "@/lib/image-utils";
+import { applyEditorUpdate } from "@/lib/editor-update";
 import { toast } from "sonner";
 import "@/styles/editor.css";
 
@@ -137,21 +138,9 @@ export function Editor({ onNewNote, onNewProject, onOpenFolder, onOpenProject, o
   const paddingLeft = `${marginLeft * PX_PER_CM}px`;
   const paddingRight = `${marginRight * PX_PER_CM}px`;
 
-  // `documentId` is the document the edit was typed into, captured by
-  // `useEditor` at keystroke time. The serialize is debounced and the editor
-  // instance is shared by every document, so writing under the render-time
-  // `activeTab` here is what let document A receive document B's text.
-  const handleUpdate = useCallback(
-    (content: string, documentId: string | null) => {
-      if (!documentId) return;
-      const tab = useEditorStore.getState().openDocuments.find((t) => t.id === documentId);
-      if (!tab) return;
-      // Check if content has actually changed
-      const hasChanged = content !== tab.content;
-      updateTabContent(tab.id, content, hasChanged);
-    },
-    [updateTabContent]
-  );
+  // Stores what the editor serialized, under the document the edit was typed
+  // into (captured by `useEditor` at keystroke time). See `applyEditorUpdate`.
+  const handleUpdate = applyEditorUpdate;
 
   // The document whose content the editor currently holds: the last one the
   // switch pipeline loaded, or — before its first run — the one the editor

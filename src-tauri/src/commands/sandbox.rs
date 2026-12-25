@@ -126,15 +126,22 @@ pub(crate) fn agent_config_entries(agent_binary: &str) -> Vec<SandboxEntry> {
 /// - `.notesage/runtime`: the portable Node.js the app runs `node` / `npm` from.
 /// - `.config/git`: git's XDG global config (`core.fsmonitor`, pagers, textconv
 ///   drivers), read by the `git status` the app runs on every opened folder.
+/// - `.notesage/automations`: the user's global automations. The app runs
+///   their agent steps without the arming review a project automation gets,
+///   with every tool request approved, so a file planted here is a prompt
+///   that runs outside the sandbox on its schedule.
 ///
 /// Only the app's own installer (agent_manager.rs, never sandboxed) writes the
-/// first four; nothing sandboxed has a reason to write any of them.
+/// first four, and only the automation builder (the `save_automation`
+/// command, in the main process) writes the last; nothing sandboxed has a
+/// reason to write any of them.
 pub(crate) const EXEC_PROTECTED_SUBPATHS: &[&str] = &[
     ".notesage/agents/bin",
     ".notesage/agents/lib",
     ".notesage/agents/dist",
     ".notesage/runtime",
     ".config/git",
+    ".notesage/automations",
 ];
 
 // KNOWN GAP (audit 2026-11-22, issue #1096): these subpath rules can be
@@ -185,6 +192,58 @@ pub(crate) fn private_data_deny(home: &str) -> String {
         .collect();
     let lines = lines.join("\n");
     format!("(deny file-read*\n{lines})\n(deny file-write*\n{lines})")
+}
+
+/// `$HOME`-relative directories every sandboxed process may READ: language
+/// runtimes, package managers and their caches ("Bucket B"). Reading only:
+/// the file-write allow is a separate list (of these, it holds `.config`).
+///
+/// The Python and Ruby entries are for skill scripts, whose interpreter and
+/// packages may be installed under the home directory (pyenv, conda, the
+/// user site-packages, rbenv, `gem install --user-install`). Only
+/// `.gem/ruby`, not `.gem`: `~/.gem/credentials` is the RubyGems API key.
+/// `~/go` is left out because it holds source trees as well as a toolchain.
+pub(crate) const TOOLING_READ_SUBPATHS: &[&str] = &[
+    ".npm",
+    ".npm-global",
+    ".nvm",
+    ".volta",
+    ".fnm",
+    ".asdf",
+    ".yarn",
+    ".pnpm",
+    ".bun",
+    ".deno",
+    ".cargo",
+    ".rustup",
+    ".local",
+    ".config",
+    ".cache",
+    "Library/Caches",
+    "Library/Application Support",
+    "Library/Preferences",
+    ".pyenv",
+    "miniconda3",
+    "anaconda3",
+    "miniforge3",
+    "Library/Python",
+    ".rbenv",
+    ".gem/ruby",
+];
+
+/// The Seatbelt rule that re-allows reading [`TOOLING_READ_SUBPATHS`] and
+/// git's two global config files, after the `$HOME` read deny.
+///
+/// Not `cfg(macos)`-gated so its text can be unit-tested on any host.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn tooling_read_allow(home: &str) -> String {
+    let mut lines: Vec<String> = TOOLING_READ_SUBPATHS
+        .iter()
+        .map(|rel| format!("  (subpath \"{}/{}\")", home, rel))
+        .collect();
+    lines.push(format!("  (literal \"{}/.gitconfig\")", home));
+    lines.push(format!("  (literal \"{}/.gitignore_global\")", home));
+    format!("(allow file-read*\n{})", lines.join("\n"))
 }
 
 /// Generate a macOS Seatbelt (.sb) sandbox profile for an agent process.
@@ -411,6 +470,8 @@ pub fn generate_seatbelt_profile(
 ;;   ~/.npm, ~/.npm-global, ~/.nvm, ~/.volta, ~/.fnm, ~/.asdf
 ;;   ~/.yarn, ~/.pnpm, ~/.bun, ~/.deno
 ;;   ~/.cargo, ~/.rustup                (ripgrep etc. if built from source)
+;;   ~/.pyenv, ~/miniconda3, ~/anaconda3, ~/miniforge3, ~/Library/Python,
+;;   ~/.rbenv, ~/.gem/ruby              (Python / Ruby for skill scripts)
 ;;   ~/.local, ~/.config, ~/.cache      (XDG)
 ;;   ~/.gitconfig, ~/.ssh/known_hosts?  (git ops — note ~/.ssh is denied below,
 ;;                                      known_hosts reads handled by git-over-
@@ -450,27 +511,7 @@ pub fn generate_seatbelt_profile(
 ;;     Bucket C (per-agent config + Copilot keychain literal) is emitted
 ;;     separately below, driven by the agent_binary identifier (task #24)
 ;;     so each agent only gets its own config dir.
-(allow file-read*
-  (subpath "{home}/.npm")
-  (subpath "{home}/.npm-global")
-  (subpath "{home}/.nvm")
-  (subpath "{home}/.volta")
-  (subpath "{home}/.fnm")
-  (subpath "{home}/.asdf")
-  (subpath "{home}/.yarn")
-  (subpath "{home}/.pnpm")
-  (subpath "{home}/.bun")
-  (subpath "{home}/.deno")
-  (subpath "{home}/.cargo")
-  (subpath "{home}/.rustup")
-  (subpath "{home}/.local")
-  (subpath "{home}/.config")
-  (subpath "{home}/.cache")
-  (subpath "{home}/Library/Caches")
-  (subpath "{home}/Library/Application Support")
-  (subpath "{home}/Library/Preferences")
-  (literal "{home}/.gitconfig")
-  (literal "{home}/.gitignore_global"))
+{tooling_read_allow}
 
 {agent_config_read_allow}
 
@@ -544,6 +585,7 @@ pub fn generate_seatbelt_profile(
         agent_config_write_allow = agent_config_write_allow,
         exec_protected_write_deny = exec_protected_write_deny(&home_str),
         private_data_deny = private_data_deny(&home_str),
+        tooling_read_allow = tooling_read_allow(&home_str),
         home = home_str,
         network_block = network_block,
     );
@@ -752,6 +794,53 @@ mod tests {
         assert!(!rule.contains("(literal "), "unexpected literal rule:\n{}", rule);
     }
 
+    #[test]
+    fn global_automations_are_closed_to_sandboxed_writes() {
+        // An automation in the global folder runs its agent steps without the
+        // arming review, with every tool approved.
+        let rule = exec_protected_write_deny("/Users/t");
+        assert!(
+            rule.contains("(subpath \"/Users/t/.notesage/automations\")"),
+            "missing the automations folder in:\n{}",
+            rule
+        );
+    }
+
+    #[test]
+    fn tooling_read_allow_keeps_the_runtime_and_package_manager_dirs() {
+        let rule = tooling_read_allow("/Users/t");
+        assert!(rule.starts_with("(allow file-read*\n"), "got: {}", rule);
+        assert!(rule.ends_with(')'));
+        for rel in [
+            ".npm", ".npm-global", ".nvm", ".volta", ".fnm", ".asdf", ".yarn", ".pnpm", ".bun",
+            ".deno", ".cargo", ".rustup", ".local", ".config", ".cache", "Library/Caches",
+            "Library/Application Support", "Library/Preferences",
+        ] {
+            let needle = format!("(subpath \"/Users/t/{}\")", rel);
+            assert!(rule.contains(&needle), "missing `{}` in:\n{}", needle, rule);
+        }
+        assert!(rule.contains("(literal \"/Users/t/.gitconfig\")"));
+        assert!(rule.contains("(literal \"/Users/t/.gitignore_global\")"));
+    }
+
+    #[test]
+    fn tooling_read_allow_covers_python_and_ruby_installed_under_home() {
+        // A skill script's `python3` or `ruby` may live under the home
+        // directory, which is otherwise unreadable inside the sandbox.
+        let rule = tooling_read_allow("/Users/t");
+        for rel in [
+            ".pyenv", "miniconda3", "anaconda3", "miniforge3", "Library/Python", ".rbenv",
+            ".gem/ruby",
+        ] {
+            let needle = format!("(subpath \"/Users/t/{}\")", rel);
+            assert!(rule.contains(&needle), "missing `{}` in:\n{}", needle, rule);
+        }
+        // Not the whole of `~/.gem`: `~/.gem/credentials` is the RubyGems API key.
+        assert!(!rule.contains("(subpath \"/Users/t/.gem\")"));
+        // Not `~/go`: it holds source trees, not only a toolchain.
+        assert!(!rule.contains("/Users/t/go\""));
+    }
+
     // -------------------------------------------------------------------------
     // macOS-only tests (Seatbelt profile generation)
     // -------------------------------------------------------------------------
@@ -799,8 +888,39 @@ mod tests {
             }
         }
 
+        /// The interpreter directories are re-allowed for reading, after the
+        /// `$HOME` read deny, and are in no file-write allow.
+        #[test]
+        fn tooling_dirs_are_readable_and_not_writable() {
+            let home = dirs::home_dir().unwrap();
+            let home = home.to_string_lossy();
+            let id = "test-tooling-read";
+            let path = generate_seatbelt_profile(id, "skill-script", &[], None, false)
+                .expect("should generate profile");
+            let content = std::fs::read_to_string(&path).unwrap();
+            cleanup_profile(id);
+
+            let allow = tooling_read_allow(&home);
+            let allow_at = content.find(&allow).expect("tooling read allow present");
+            let deny_at = content
+                .find(&format!("(deny file-read* (subpath \"{}\"))", home))
+                .expect("profile denies reading $HOME");
+            assert!(allow_at > deny_at, "the re-allow must follow the $HOME read deny");
+
+            let write_at = content.find("(allow file-write*").unwrap();
+            let write_block = &content[write_at..content[write_at..].find("(deny file-read*").unwrap() + write_at];
+            for rel in [".pyenv", "miniconda3", "anaconda3", "miniforge3", "Library/Python", ".rbenv", ".gem"] {
+                assert!(
+                    !write_block.contains(&format!("{}/{}", home, rel)),
+                    "{} must not be writable:\n{}",
+                    rel,
+                    write_block
+                );
+            }
+        }
+
         /// A project folder the user made writable stays writable; only the
-        /// five protected trees are carved out.
+        /// protected trees are carved out.
         #[test]
         fn exec_protected_deny_does_not_touch_writable_projects() {
             let id = "test-exec-deny-project";
