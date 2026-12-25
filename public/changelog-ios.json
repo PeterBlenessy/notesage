@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "0.68.2",
+      "date": "2026-12-25",
+      "previousVersion": "0.68.1",
+      "sections": {
+        "features": [
+          "**Leaving a note with Back keeps what you wrote.** Tapping the Back button or swiping back while editing used to throw the text away, and a new note was never created.",
+          "**A recording you paused stays paused.** After a phone call, Siri or an alarm it used to start recording again by itself."
+        ]
+      }
+    },
+    {
       "version": "0.68.0",
       "date": "2026-12-21",
       "previousVersion": "0.67.0",
