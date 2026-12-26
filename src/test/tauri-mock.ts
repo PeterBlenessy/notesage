@@ -44,6 +44,21 @@ import { vi, beforeEach } from 'vitest';
  */
 const invokeHandlers = new Map<string, (args?: Record<string, unknown>) => unknown>();
 
+// Persisted stores hydrate as they are imported, which is before a test file
+// has had the chance to register anything. A read that fails there does two
+// things no test asked for: it blocks that store's writes for the whole file,
+// and it schedules the "Some saved data could not be loaded" toast for 1.5 s
+// later, which then lands in whichever test happens to be running. On a slow
+// machine that was a test asserting `toast.error` was never called, and the
+// v0.68.2 release run failed on it (2026-12-25).
+//
+// So a store that is read before any handler exists finds an empty disk. A
+// file that wants a failing or a populated store registers its own handler,
+// which replaces these; `clearMockInvokeHandlers` removes them like any other.
+invokeHandlers.set('store_read', () => null);
+invokeHandlers.set('store_read_batch', () => ({}));
+invokeHandlers.set('store_write', () => undefined);
+
 /**
  * Register a mock handler for a specific Tauri invoke command.
  * The handler receives the args object and should return the resolved value

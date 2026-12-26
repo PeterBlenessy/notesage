@@ -164,12 +164,15 @@ describe('incrementalUpdate', () => {
 
   it('makes no IPC call and opens no window for paths that cannot hold actions', async () => {
     const store = useActionStore.getState();
+    // Counted against what is already pending: a persisted store's own
+    // throttled write, set off by the setup above, is not a scan window.
+    const timersBefore = vi.getTimerCount();
     await store.incrementalUpdate('/lib/Inbox/saved-page.html');
     await store.incrementalUpdate(`${A}/photo.png`);
     await store.incrementalUpdate(`${A}/.notesage/project.json`);
     await store.incrementalUpdate(`${A}/.notesage/doc-index.json`);
 
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(timersBefore);
     await passWindow();
     expect(ipcCalls()).toBe(0);
   });
