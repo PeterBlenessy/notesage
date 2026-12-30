@@ -48,6 +48,28 @@ pub use types::*;
 // Tauri commands
 // ---------------------------------------------------------------------------
 
+/// The error for an agent that is not started because a protection the user
+/// turned on is not available. The frontend recognises the opening words
+/// (`AGENT_NOT_STARTED` in src/lib/ai/errors.ts), shows the text as it is and
+/// does not retry.
+fn not_started(reason: &str) -> String {
+    format!(
+        "Agent not started: {reason}. Try again, or change the protection under \
+         Settings → Connections."
+    )
+}
+
+/// The network rule is on, so the agent needs its proxy: without one it would
+/// reach every address.
+fn require_proxy<T>(started: Result<T, String>) -> Result<T, String> {
+    started.map_err(|e| {
+        log::error!(target: "notesage::acp", "Failed to start network proxy: {}", e);
+        not_started(&format!(
+            "the network rule is on for this connection and its proxy could not be started ({e})"
+        ))
+    })
+}
+
 /// Spawn an ACP agent subprocess, initialize the connection, and return an instance ID.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -132,45 +154,38 @@ pub async fn acp_agent_spawn(
         let domains = network_allowed_domains
             .unwrap_or_else(|| crate::commands::network_proxy::default_allowed_domains(&agent_binary));
 
-        match network_proxy_state
-            .start_proxy(&instance_id, &agent_binary, domains, app.clone())
-            .await
-        {
-            Ok(mut config) => {
-                // Direct-localhost allows (e.g. the bundled llama-server port
-                // for the Goose preset) — reachable without the proxy under
-                // kernel network deny. Empty for ordinary agents.
-                if let Some(ports) = extra_localhost_ports.clone() {
-                    config.extra_localhost_ports = ports;
-                }
-                // Inject proxy env vars into the agent's environment
-                let proxy_url = format!("http://{}", config.proxy_addr);
-                env.insert("HTTP_PROXY".to_string(), proxy_url.clone());
-                env.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
-                env.insert("http_proxy".to_string(), format!("http://{}", config.proxy_addr));
-                env.insert("https_proxy".to_string(), format!("http://{}", config.proxy_addr));
-                env.insert("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string());
-                env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
-                log::info!(target: "notesage::acp",
-                    "Network proxy started for {} at {}",
-                    agent_binary, config.proxy_addr
-                );
-                Some(config)
-            }
-            Err(e) => {
-                log::warn!(target: "notesage::acp",
-                    "Failed to start network proxy for {}: {} — spawning without network sandbox",
-                    agent_binary, e
-                );
-                None
-            }
+        let mut config = require_proxy(
+            network_proxy_state
+                .start_proxy(&instance_id, &agent_binary, domains, app.clone())
+                .await,
+        )?;
+        // Direct-localhost allows (e.g. the bundled llama-server port
+        // for the Goose preset) — reachable without the proxy under
+        // kernel network deny. Empty for ordinary agents.
+        if let Some(ports) = extra_localhost_ports.clone() {
+            config.extra_localhost_ports = ports;
         }
+        // Inject proxy env vars into the agent's environment
+        let proxy_url = format!("http://{}", config.proxy_addr);
+        env.insert("HTTP_PROXY".to_string(), proxy_url.clone());
+        env.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
+        env.insert("http_proxy".to_string(), format!("http://{}", config.proxy_addr));
+        env.insert("https_proxy".to_string(), format!("http://{}", config.proxy_addr));
+        env.insert("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string());
+        env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
+        log::info!(target: "notesage::acp",
+            "Network proxy started for {} at {}",
+            agent_binary, config.proxy_addr
+        );
+        Some(config)
     } else {
         None
     };
 
     let has_network_sandbox = network_config.is_some();
-    let knd = kernel_network_deny.unwrap_or(false);
+    // The kernel rule closes everything but the proxy, so it takes the proxy.
+    // A connection with the network rule off may still have it saved as on.
+    let knd = has_network_sandbox && kernel_network_deny.unwrap_or(false);
 
     let (init_tx, init_rx) = oneshot::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel(32);

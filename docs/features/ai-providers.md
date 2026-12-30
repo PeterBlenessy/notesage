@@ -228,6 +228,7 @@ Two-layer network filtering for agent subprocesses: kernel-level enforcement via
 - Adding an agent: start it with `(allow mach-lookup (with report))` in its profile and read the lookups from `log stream --predicate 'eventMessage CONTAINS "Sandbox:"'`.
 - **Layer 2 — Proxy enforcement:** Rust HTTP proxy server (`network_proxy.rs`) binds to a random localhost port. Agent subprocesses have `HTTP_PROXY`/`HTTPS_PROXY` env vars set. All outbound requests are checked against the connection's domain allowlist. Unknown domains trigger a `domain-approval-request` Tauri event.
 - Sandbox profiles are passed to `/usr/bin/sandbox-exec` as an argument (`-p`); nothing is written to disk
+- A protection that is on but unavailable stops the start: when the sandbox cannot be created, or the network rule is on and its proxy cannot be started, the agent is not started and the chat shows why (`agent_command` and `require_proxy` in `commands/acp/`; the frontend passes messages that open with "Agent not started: " through as they are). A connection with the protection turned off is not affected. On Linux this means that an agent with the sandbox on needs bubblewrap (`bwrap`).
 
 **Domain allowlists:**
 

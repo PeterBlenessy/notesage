@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { friendlyAIError } from '@/lib/ai/errors';
+import { friendlyAcpError, friendlyAIError, isAcpConnectionError } from '@/lib/ai/errors';
+import { isAuthError } from '@/lib/ai/reauth';
 
 // `friendlyAIError` runs inside the chat hooks' `catch` blocks, BEFORE they
 // clear the loading flag. If it throws, the chat stays stuck loading and the
@@ -35,5 +36,30 @@ describe('friendlyAIError — non-string message fields', () => {
     expect(() => { result = friendlyAIError(raw, 'Agent'); }).not.toThrow();
     // Falls back to the outer (string) message rather than an object.
     expect(result).toContain('{"detail":{"a":1},"message":7}');
+  });
+});
+
+describe('an agent the backend did not start for lack of its protection', () => {
+  // As `not_started` in src-tauri/src/commands/acp/mod.rs words it. The reasons
+  // hold words the pattern lists look for ("timed out", "not found", "EOF").
+  const messages = [
+    'the sandbox is on for this connection and could not be created (bubblewrap (bwrap) not found, spawn failed)',
+    'the network rule is on for this connection and its proxy could not be started (bind timed out: unexpected EOF)',
+  ].map((reason) => `Agent not started: ${reason}. Try again, or change the protection under Settings → Connections.`);
+
+  it.each(messages)('is shown with its reason: %s', (message) => {
+    expect(friendlyAcpError(message, 'Codex')).toBe(message);
+    expect(friendlyAcpError(new Error(message), 'Codex')).toBe(message);
+    expect(friendlyAcpError(`Error: ${message}`, 'Codex')).toBe(message);
+  });
+
+  it.each(messages)('is not retried or taken for a sign-in problem: %s', (message) => {
+    expect(isAcpConnectionError(message)).toBe(false);
+    expect(isAuthError(message)).toBe(false);
+  });
+
+  it('leaves other agent errors as they were', () => {
+    expect(isAcpConnectionError('unexpected EOF')).toBe(true);
+    expect(friendlyAcpError('spawn: binary not found', 'Codex')).toContain('is not installed');
   });
 });

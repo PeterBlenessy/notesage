@@ -537,22 +537,25 @@ fn seatbelt_profile(
     //   That includes both ways to the resolver, its socket in /var/run and its
     //   Mach service (see `mach_lookup_rules`): the proxy looks names up.
     //
-    // When kernel_network_deny is false or no proxy configured:
+    // When kernel_network_deny is false:
     //   `network_open_rules` permits all network. Proxy env vars are the only enforcement.
-    let network_open = !kernel_network_deny || network_config.is_none();
+    //
+    // When kernel_network_deny is true without a proxy, there is no profile:
+    //   opening the network instead would drop the rule without telling anyone.
     let network_block = if kernel_network_deny {
-        if let Some(nc) = network_config {
-            // Extra direct-localhost allows (e.g. the bundled llama-server port
-            // for the Goose preset). Each is a loopback service the agent
-            // reaches without the proxy; ordinary agents have none, so the
-            // confinement to {proxy port} is unchanged for them.
-            let extra_port_allows: String = nc
-                .extra_localhost_ports
-                .iter()
-                .map(|p| format!("\n(allow network-outbound (remote ip \"localhost:{}\"))", p))
-                .collect();
-            format!(
-                r#";; Network: kernel-enforced deny (deny default blocks all network)
+        let nc = network_config
+            .ok_or_else(|| "The kernel network rule needs a proxy".to_string())?;
+        // Extra direct-localhost allows (e.g. the bundled llama-server port
+        // for the Goose preset). Each is a loopback service the agent
+        // reaches without the proxy; ordinary agents have none, so the
+        // confinement to {proxy port} is unchanged for them.
+        let extra_port_allows: String = nc
+            .extra_localhost_ports
+            .iter()
+            .map(|p| format!("\n(allow network-outbound (remote ip \"localhost:{}\"))", p))
+            .collect();
+        format!(
+            r#";; Network: kernel-enforced deny (deny default blocks all network)
 ;; Only the proxy port (+ any explicit extra localhost ports) is reachable.
 ;; No rule here or below reaches the resolver (its socket in /var/run, its Mach
 ;; service), so names are looked up by the proxy, outside the sandbox.
@@ -573,13 +576,8 @@ fn seatbelt_profile(
 
 ;; Kernel event socket (safe, non-network)
 (allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))"#,
-                port = nc.proxy_port
-            )
-        } else {
-            // kernel_network_deny is true but no proxy configured — fall back to allow-all
-            // (can't enforce deny without a proxy to route through)
-            format!(";; Network: no proxy configured, allowing all network\n{}", network_open_rules())
-        }
+            port = nc.proxy_port
+        )
     } else {
         format!(
             ";; Network: legacy mode (proxy env vars provide domain filtering)\n{}",
@@ -730,7 +728,7 @@ fn seatbelt_profile(
         tooling_read_allow = tooling_read_allow(&home_str),
         home = home_str,
         network_block = network_block,
-        mach_lookup_rules = mach_lookup_rules(agent_binary, network_open),
+        mach_lookup_rules = mach_lookup_rules(agent_binary, !kernel_network_deny),
     ))
 }
 
@@ -828,10 +826,8 @@ pub fn should_sandbox_by_default(binary_path: &str) -> bool {
 ///
 /// Reached only on iOS, which cannot spawn subprocesses at all — so the ACP
 /// agent and skill-script paths that call this are unreachable there. Returns
-/// an error rather than silently running unsandboxed: every caller already
-/// documents a degradation path for "sandbox unavailable" (matching a Linux
-/// box without `bwrap`), and the error keeps that behaviour explicit instead
-/// of inventing a fourth, unsandboxed spawn mode.
+/// an error, as on a Linux box without `bwrap`: an ACP agent is then not
+/// started.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn sandboxed_command(
     _instance_id: &str,
@@ -1589,17 +1585,12 @@ mod tests {
         }
 
         #[test]
-        fn network_allow_all_fallback_no_proxy() {
-            let id = "test-no-proxy-fallback";
-            let result = generate_seatbelt_profile(id, "claude-agent-acp", &[], None, true);
-            let path = result.expect("should generate profile");
-            let content = std::fs::read_to_string(&path).unwrap();
-            cleanup_profile(id);
-
-            assert!(
-                content.contains("(allow network*)"),
-                "Profile must fallback to allow-all when kernel deny is true but no proxy configured"
-            );
+        fn kernel_network_rule_without_a_proxy_gives_no_profile() {
+            // Never a profile with the network open instead.
+            for binary in ["claude-agent-acp", "goose", "/opt/custom/my-agent"] {
+                assert!(sandboxed_command("test-no-proxy", binary, &[], None, true).is_err());
+                assert!(sandboxed_command("test-no-proxy", binary, &[], None, false).is_ok());
+            }
         }
 
         #[test]
