@@ -118,44 +118,51 @@ pub(crate) fn agent_config_entries(agent_binary: &str) -> Vec<SandboxEntry> {
     entries
 }
 
-/// `$HOME`-relative directories whose contents the UNSANDBOXED app later
-/// executes or lets git execute. Every sandboxed process can otherwise write
-/// them — `~/.notesage` and `~/.config` are write-allowed — which turns "write
-/// a file" into "run code outside the sandbox":
+/// `$HOME`-relative paths the UNSANDBOXED app later executes, lets git execute
+/// or takes its own settings from. A sandboxed process that could write them
+/// would turn "write a file" into "run code outside the sandbox":
 ///
 /// - `.notesage/agents/{bin,lib,dist}`: managed agent binaries and their npm
-///   trees. The app runs `<binary> --version` unsandboxed whenever the Connect
-///   Agent view opens, and spawns them on connect.
+///   trees, which the app spawns on connect.
+/// - `.notesage/agents/versions.json`: which versions those are.
+/// - `.notesage/agents/pids`: the processes the app ends at its next start.
 /// - `.notesage/runtime`: the portable Node.js the app runs `node` / `npm` from.
-/// - `.config/git`: git's XDG global config (`core.fsmonitor`, pagers, textconv
-///   drivers), read by the `git status` the app runs on every opened folder.
+/// - `.notesage/state`: the app's own settings, among them each connection's
+///   sandbox switches and the "always allow" answers.
+/// - `.notesage/mcp.json`: the commands of the global MCP servers, which run
+///   outside the sandbox. A new entry starts disabled, but an entry the user
+///   has enabled stays enabled when its command changes.
 /// - `.notesage/automations`: the user's global automations. The app runs
 ///   their agent steps without the arming review a project automation gets,
 ///   with every tool request approved, so a file planted here is a prompt
 ///   that runs outside the sandbox on its schedule.
+/// - `.config/git`: git's XDG global config (`core.fsmonitor`, pagers, textconv
+///   drivers), read by the `git status` the app runs on every opened folder.
+///   Only writable at all when the user adds `~/.config` to the writable paths.
 ///
-/// Only the app's own installer (agent_manager.rs, never sandboxed) writes the
-/// first four, and only the automation builder (the `save_automation`
-/// command, in the main process) writes the last; nothing sandboxed has a
-/// reason to write any of them.
+/// Only the app itself (never sandboxed) writes the `.notesage` entries;
+/// nothing sandboxed has a reason to write any of them.
 pub(crate) const EXEC_PROTECTED_SUBPATHS: &[&str] = &[
     ".notesage/agents/bin",
     ".notesage/agents/lib",
     ".notesage/agents/dist",
+    ".notesage/agents/versions.json",
+    ".notesage/agents/pids",
     ".notesage/runtime",
-    ".config/git",
+    ".notesage/state",
+    ".notesage/mcp.json",
     ".notesage/automations",
+    ".config/git",
 ];
 
-// KNOWN GAP (audit 2026-11-22, issue #1096): these subpath rules can be
-// sidestepped by renaming an ANCESTOR directory (`~/.notesage/agents`,
-// `~/.config`) aside and moving a prepared tree into its place. Pinning the
-// ancestor nodes with `literal` denies would close that, but changes what a
-// sandboxed tool may do to `~/.config` and `~/.notesage` themselves and could
-// not be exercised on a real Mac when this was written, so it is deliberately
-// not done here.
+/// The directories above [`EXEC_PROTECTED_SUBPATHS`] and
+/// [`PRIVATE_DATA_SUBPATHS`]. Their contents stay as writable as they were,
+/// but the directories themselves cannot be moved, removed or replaced: a rule
+/// on a path says nothing about a prepared tree put in the place of its parent.
+pub(crate) const PROTECTED_ANCESTORS: &[&str] = &[".notesage", ".notesage/agents", ".config"];
 
-/// The Seatbelt rule that makes [`EXEC_PROTECTED_SUBPATHS`] read-only.
+/// The Seatbelt rule that makes [`EXEC_PROTECTED_SUBPATHS`] read-only and pins
+/// [`PROTECTED_ANCESTORS`] in place.
 ///
 /// Seatbelt applies the LAST matching rule, so this must be emitted after the
 /// `(allow file-write* …)` block — the same ordering the `.git` write-deny
@@ -163,11 +170,14 @@ pub(crate) const EXEC_PROTECTED_SUBPATHS: &[&str] = &[
 ///
 /// Not `cfg(macos)`-gated so its text can be unit-tested on any host.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn exec_protected_write_deny(home: &str) -> String {
-    let lines: Vec<String> = EXEC_PROTECTED_SUBPATHS
+pub fn exec_protected_write_deny(home: &str) -> String {
+    let contents = EXEC_PROTECTED_SUBPATHS
         .iter()
-        .map(|rel| format!("  (subpath \"{}/{}\")", home, rel))
-        .collect();
+        .map(|rel| format!("  (subpath \"{}/{}\")", home, rel));
+    let ancestors = PROTECTED_ANCESTORS
+        .iter()
+        .map(|rel| format!("  (literal \"{}/{}\")", home, rel));
+    let lines: Vec<String> = contents.chain(ancestors).collect();
     format!("(deny file-write*\n{})", lines.join("\n"))
 }
 
@@ -178,9 +188,7 @@ pub(crate) fn exec_protected_write_deny(home: &str) -> String {
 /// remembered voices of speaker identification are biometric data that must
 /// not leave this Mac, so their folder is carved out of that grant.
 ///
-/// The same ancestor-rename gap as for [`EXEC_PROTECTED_SUBPATHS`] applies
-/// to WRITES (issue #1096); a renamed-aside folder is still unreadable,
-/// because everything else under `$HOME` is denied by default.
+/// `~/.notesage` itself is pinned in place by [`PROTECTED_ANCESTORS`].
 pub(crate) const PRIVATE_DATA_SUBPATHS: &[&str] = &[".notesage/voice-profiles"];
 
 /// The Seatbelt rules that close [`PRIVATE_DATA_SUBPATHS`]. Must be emitted
@@ -199,7 +207,7 @@ pub(crate) fn private_data_deny(home: &str) -> String {
 
 /// `$HOME`-relative directories every sandboxed process may READ: language
 /// runtimes, package managers and their caches ("Bucket B"). Reading only:
-/// the file-write allow is a separate list (of these, it holds `.config`).
+/// the file-write allow is a separate list, which holds none of these.
 ///
 /// The Python and Ruby entries are for skill scripts, whose interpreter and
 /// packages may be installed under the home directory (pyenv, conda, the
@@ -383,9 +391,6 @@ pub(crate) fn network_open_rules() -> &'static str {
 
 /// Generate a macOS Seatbelt (.sb) sandbox profile for an agent process.
 ///
-/// The profile is written to a temp file tied to the agent's instance ID.
-/// It is ephemeral — deleted when the agent exits (see `cleanup_profile`).
-///
 /// The profile:
 /// - Allows reading all files (agents need system libraries, binaries, configs)
 /// - Allows writing only to the specified paths, /tmp, and /dev device nodes
@@ -405,13 +410,12 @@ pub(crate) fn network_open_rules() -> &'static str {
 /// (per-agent config) narrowing from task #24 — the profile emits only
 /// the subpaths for this specific agent.
 #[cfg(target_os = "macos")]
-pub fn generate_seatbelt_profile(
-    instance_id: &str,
+fn seatbelt_profile(
     agent_binary: &str,
     writable_paths: &[String],
     network_config: Option<&NetworkSandboxConfig>,
     kernel_network_deny: bool,
-) -> Result<PathBuf, String> {
+) -> Result<String, String> {
     let home = dirs::home_dir()
         .ok_or_else(|| "Cannot determine home directory".to_string())?;
 
@@ -459,9 +463,6 @@ pub fn generate_seatbelt_profile(
     } else {
         agent_write_lines.join("\n")
     };
-
-    // Write to temp dir — profile lives only as long as the agent process.
-    let profile_path = std::env::temp_dir().join(format!("notesage-sandbox-{}.sb", instance_id));
 
     // Build writable subpath entries (used by both file-write and file-read allow blocks)
     let writable_entries: Vec<String> = writable_paths
@@ -586,7 +587,7 @@ pub fn generate_seatbelt_profile(
         )
     };
 
-    let profile = format!(
+    Ok(format!(
         r#"(version 1)
 (deny default)
 
@@ -674,7 +675,6 @@ pub fn generate_seatbelt_profile(
   (subpath "/tmp")
   (subpath "/private/tmp")
   (subpath "/private/var/folders")
-  (subpath "{home}/.config")
 {agent_config_write_allow}
   (literal "/dev/null")
   (literal "/dev/tty")
@@ -696,9 +696,9 @@ pub fn generate_seatbelt_profile(
 (deny file-write*
   (regex #".*\/\.git($|\/.*)"))
 
-;; Protect what the UNSANDBOXED app later executes: managed agent binaries,
-;; the portable Node runtime and git's global XDG config. Comes after the
-;; file-write allow above so it overrides the ~/.notesage and ~/.config grants.
+;; Protect what the UNSANDBOXED app later executes or takes its settings from
+;; (see EXEC_PROTECTED_SUBPATHS). Comes after the file-write allow above so it
+;; overrides the ~/.notesage grant and any writable path the user added.
 {exec_protected_write_deny}
 
 ;; Remembered voices (speaker identification) are biometric data: no agent
@@ -731,16 +731,24 @@ pub fn generate_seatbelt_profile(
         home = home_str,
         network_block = network_block,
         mach_lookup_rules = mach_lookup_rules(agent_binary, network_open),
-    );
+    ))
+}
 
+/// Write the profile [`sandboxed_command`] would use to a file in the temp
+/// dir, for the tests that read it or run commands under it. The app does not
+/// start anything from this file. Remove it with [`cleanup_profile`].
+#[cfg(target_os = "macos")]
+pub fn generate_seatbelt_profile(
+    instance_id: &str,
+    agent_binary: &str,
+    writable_paths: &[String],
+    network_config: Option<&NetworkSandboxConfig>,
+    kernel_network_deny: bool,
+) -> Result<PathBuf, String> {
+    let profile = seatbelt_profile(agent_binary, writable_paths, network_config, kernel_network_deny)?;
+    let profile_path = std::env::temp_dir().join(format!("notesage-sandbox-{}.sb", instance_id));
     std::fs::write(&profile_path, &profile)
         .map_err(|e| format!("Failed to write sandbox profile: {}", e))?;
-
-    log::info!(target: "notesage::sandbox",
-        "Generated Seatbelt profile for {} at {} (kernel_deny={})",
-        instance_id, profile_path.display(), kernel_network_deny
-    );
-
     Ok(profile_path)
 }
 
@@ -748,7 +756,11 @@ pub fn generate_seatbelt_profile(
 /// Returns (program, prefix_args) that should be prepended to the actual agent command.
 ///
 /// `agent_binary` drives per-agent config subpath narrowing (task #24).
-/// Pass the raw command name, not the resolved absolute path.
+///
+/// The profile is handed over as an argument, not as a file: the temp dir is
+/// writable for every sandboxed process, so one that is already running could
+/// swap the file before `sandbox-exec` reads it. `sandbox-exec` is named by its
+/// full path because the spawn looks bare names up in the user's shell PATH.
 #[cfg(target_os = "macos")]
 pub fn sandboxed_command(
     instance_id: &str,
@@ -757,17 +769,18 @@ pub fn sandboxed_command(
     network_config: Option<&NetworkSandboxConfig>,
     kernel_network_deny: bool,
 ) -> Result<(String, Vec<String>), String> {
-    let profile_path = generate_seatbelt_profile(instance_id, agent_binary, writable_paths, network_config, kernel_network_deny)?;
+    let profile = seatbelt_profile(agent_binary, writable_paths, network_config, kernel_network_deny)?;
+    log::info!(target: "notesage::sandbox",
+        "Generated Seatbelt profile for {} (kernel_deny={})",
+        instance_id, kernel_network_deny
+    );
     Ok((
-        "sandbox-exec".to_string(),
-        vec![
-            "-f".to_string(),
-            profile_path.to_string_lossy().to_string(),
-        ],
+        "/usr/bin/sandbox-exec".to_string(),
+        vec!["-p".to_string(), profile],
     ))
 }
 
-/// Delete a sandbox profile temp file after the agent exits.
+/// Delete a file written by `generate_seatbelt_profile`.
 pub fn cleanup_profile(instance_id: &str) {
     let profile_path = std::env::temp_dir().join(format!("notesage-sandbox-{}.sb", instance_id));
     if profile_path.exists() {
@@ -778,7 +791,7 @@ pub fn cleanup_profile(instance_id: &str) {
 }
 
 /// Remove the legacy ~/.notesage/sandbox/profiles/ directory (one-time startup cleanup).
-/// Profiles are now written to temp files and cleaned up on agent exit.
+/// Profiles are now passed to `sandbox-exec` as an argument.
 pub fn cleanup_legacy_profiles() {
     if let Some(home) = dirs::home_dir() {
         let legacy_dir = home.join(".notesage/sandbox/profiles");
@@ -1012,7 +1025,11 @@ mod tests {
             "(subpath \"/Users/t/.notesage/agents/bin\")",
             "(subpath \"/Users/t/.notesage/agents/lib\")",
             "(subpath \"/Users/t/.notesage/agents/dist\")",
+            "(subpath \"/Users/t/.notesage/agents/versions.json\")",
+            "(subpath \"/Users/t/.notesage/agents/pids\")",
             "(subpath \"/Users/t/.notesage/runtime\")",
+            "(subpath \"/Users/t/.notesage/state\")",
+            "(subpath \"/Users/t/.notesage/mcp.json\")",
             "(subpath \"/Users/t/.config/git\")",
         ] {
             assert!(rule.contains(needle), "missing `{}` in:\n{}", needle, rule);
@@ -1022,8 +1039,8 @@ mod tests {
     #[test]
     fn exec_protected_deny_leaves_the_rest_of_notesage_and_config_writable() {
         let rule = exec_protected_write_deny("/Users/t");
-        // Blanket denies here would break skills, agent state and every tool
-        // that keeps its settings under ~/.config.
+        // Blanket denies here would break skills, agent state and Goose, which
+        // keeps its settings under ~/.config.
         for too_broad in [
             "(subpath \"/Users/t/.notesage\")",
             "(subpath \"/Users/t/.notesage/agents\")",
@@ -1031,8 +1048,23 @@ mod tests {
         ] {
             assert!(!rule.contains(too_broad), "`{}` is too broad:\n{}", too_broad, rule);
         }
-        // And no rule on the directory nodes themselves (see KNOWN GAP above).
-        assert!(!rule.contains("(literal "), "unexpected literal rule:\n{}", rule);
+    }
+
+    /// A rule on `~/.notesage/state` says nothing about a prepared
+    /// `~/.notesage` moved into the place of the real one.
+    #[test]
+    fn every_parent_of_a_protected_path_is_pinned_in_place() {
+        let rule = exec_protected_write_deny("/Users/t");
+        for rel in EXEC_PROTECTED_SUBPATHS.iter().chain(PRIVATE_DATA_SUBPATHS) {
+            for parent in Path::new(rel).ancestors().skip(1) {
+                let parent = parent.to_string_lossy();
+                if parent.is_empty() {
+                    continue; // $HOME itself is not writable.
+                }
+                let needle = format!("(literal \"/Users/t/{}\")", parent);
+                assert!(rule.contains(&needle), "`{}` is not pinned:\n{}", parent, rule);
+            }
+        }
     }
 
     #[test]
@@ -1608,11 +1640,34 @@ mod tests {
                 .expect("sandboxed_command should succeed");
             cleanup_profile(id);
 
-            assert_eq!(program, "sandbox-exec", "Program must be sandbox-exec");
-            assert!(
-                args.contains(&"-f".to_string()),
-                "Args must contain -f flag"
-            );
+            // A bare name would be looked up in the user's shell PATH.
+            assert_eq!(program, "/usr/bin/sandbox-exec");
+            // The rules themselves, not the name of a file in the temp dir,
+            // which every sandboxed process may write.
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[0], "-p");
+            assert!(args[1].starts_with("(version 1)"), "got: {}", args[1]);
+            assert!(!std::env::temp_dir().join(format!("notesage-sandbox-{}.sb", id)).exists());
+        }
+
+        /// `~/.config` holds settings of programs that run outside the sandbox
+        /// (a login shell, git, editors). Goose gets its own folder there.
+        #[test]
+        fn dot_config_is_not_writable_as_a_whole() {
+            let home = dirs::home_dir().unwrap();
+            let home = home.to_string_lossy();
+            for agent in ["claude-agent-acp", "codex-acp", "gemini", "goose", "skill-script"] {
+                let content = profile_contents("test-dot-config", agent);
+                let from = content.find("(allow file-write*").unwrap();
+                let to = content.find(&exec_protected_write_deny(&home)).unwrap();
+                let allow = &content[from..to];
+                assert!(!allow.contains(&format!("(subpath \"{}/.config\")", home)), "{}", agent);
+                assert_eq!(
+                    allow.contains(&format!("(subpath \"{}/.config/goose\")", home)),
+                    agent == "goose",
+                    "{}", agent
+                );
+            }
         }
 
         // ---------------------------------------------------------------------

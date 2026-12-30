@@ -209,7 +209,7 @@ Multi-layer defense: the Seatbelt profile denies reads and writes by default in 
 
 **Filesystem policy (write):**
 
-- Writable subpaths = command bar's selected projects (respawn on change) — plus `/tmp`, `/private/tmp`, `/private/var/folders`, `~/.config`, agent's own config dir, and a short list of device nodes (`/dev/null`, `/dev/tty`, etc.)
+- Writable subpaths = command bar's selected projects (respawn on change) — plus `/tmp`, `/private/tmp`, `/private/var/folders`, agent's own config dir, and a short list of device nodes (`/dev/null`, `/dev/tty`, etc.)
 - Keychain literal is read-only — filtered out of the write-allow list
 
 **Writable scope:** `getChatSandboxScope(conv, connection, crossProjectMode)` computes the set. Default mode returns `conv.projectPaths ∪ connection.extraWritablePaths`. Cross-project mode (opt-in) unions all workspace folders. `sandboxScopeKey` in `acp-agent-state.ts` triggers a respawn when the scope changes.
@@ -227,7 +227,7 @@ Two-layer network filtering for agent subprocesses: kernel-level enforcement via
 - **System sockets:** of the sockets in `/var/run`, a profile with an open network reaches the resolver's only, and a profile with the network rule on reaches none.
 - Adding an agent: start it with `(allow mach-lookup (with report))` in its profile and read the lookups from `log stream --predicate 'eventMessage CONTAINS "Sandbox:"'`.
 - **Layer 2 — Proxy enforcement:** Rust HTTP proxy server (`network_proxy.rs`) binds to a random localhost port. Agent subprocesses have `HTTP_PROXY`/`HTTPS_PROXY` env vars set. All outbound requests are checked against the connection's domain allowlist. Unknown domains trigger a `domain-approval-request` Tauri event.
-- Sandbox profiles are ephemeral temp files (`$TMPDIR/notesage-sandbox-<instanceId>.sb`), cleaned up on agent exit
+- Sandbox profiles are passed to `/usr/bin/sandbox-exec` as an argument (`-p`); nothing is written to disk
 
 **Domain allowlists:**
 

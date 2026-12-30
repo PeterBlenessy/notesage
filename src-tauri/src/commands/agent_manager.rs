@@ -403,7 +403,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn agents_base_dir() -> PathBuf {
+pub(crate) fn agents_base_dir() -> PathBuf {
     #[cfg(test)]
     {
         if let Some(base) = TEST_AGENTS_BASE.with(|c| c.borrow().clone()) {
@@ -462,6 +462,11 @@ fn read_versions() -> VersionsFile {
         }
     }
     VersionsFile::default()
+}
+
+/// The version recorded when the app installed `agent_id`, if it did.
+pub(crate) fn recorded_version(agent_id: &str) -> Option<String> {
+    read_versions().agents.get(agent_id).map(|entry| entry.version.clone())
 }
 
 fn write_versions(versions: &VersionsFile) -> Result<(), String> {

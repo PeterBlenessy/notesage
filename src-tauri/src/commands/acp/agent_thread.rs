@@ -1051,9 +1051,4 @@ pub(crate) fn run_agent_thread(
         &proxy_instance_id,
         captured_pid.load(std::sync::atomic::Ordering::Relaxed),
     );
-
-    // Clean up sandbox profile temp file
-    if sandbox_enabled {
-        crate::commands::sandbox::cleanup_profile(&proxy_instance_id);
-    }
 }

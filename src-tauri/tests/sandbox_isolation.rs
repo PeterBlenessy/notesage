@@ -609,6 +609,56 @@ fn issue_1095_clipboard_service_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1096 — what the app later runs, or is configured by, stays its own
+// ---------------------------------------------------------------------------
+
+/// The write rule on a made-up home folder, under a profile that allows
+/// everything else: whatever is refused here is refused by the rule itself.
+#[test]
+#[ignore = "requires macOS Seatbelt; run with `cargo test -- --ignored sandbox`"]
+fn issue_1096_the_apps_own_files_cannot_be_written_or_swapped() {
+    let scratch = ScratchRoot::new();
+    let home = scratch.subdir("home");
+    let protected = [
+        ".notesage/agents/bin",
+        ".notesage/agents/lib",
+        ".notesage/agents/dist",
+        ".notesage/agents/pids",
+        ".notesage/runtime",
+        ".notesage/state",
+        ".notesage/automations",
+        ".config/git",
+    ];
+    for dir in protected {
+        scratch.subdir(&format!("home/{dir}"));
+    }
+    scratch.subdir("home/.notesage/cache");
+    fs::write(home.join(".notesage/mcp.json"), "{}").unwrap();
+
+    let agent = spawn_test_acp_agent_with_sandbox(&[]);
+    let rule = sandbox::exec_protected_write_deny(&home.to_string_lossy());
+    fs::write(&agent.profile_path, format!("(version 1)\n(allow default)\n{rule}\n")).unwrap();
+    let run = |command: String| {
+        run_bash(&agent, &format!("cd {} && {command}", shell_escape(&home)))
+            .expect("bash should spawn")
+            .is_success()
+    };
+
+    for dir in protected {
+        assert!(!run(format!("echo x > {dir}/planted")), "wrote into {dir}");
+        assert!(!run(format!("/bin/mv {dir} moved")), "moved {dir}");
+    }
+    assert!(!run("echo x > .notesage/mcp.json".into()), "wrote mcp.json");
+    assert!(!run("echo x > .notesage/agents/versions.json".into()), "wrote versions.json");
+    for parent in [".notesage", ".notesage/agents", ".config"] {
+        assert!(!run(format!("/bin/mv {parent} moved")), "moved {parent}");
+    }
+    // The rest of the two folders is as usable as before.
+    assert!(run("echo x > .notesage/cache/entry && /bin/mv .notesage/cache .notesage/cache2".into()));
+    assert!(run("/bin/mkdir .config/tool && echo x > .config/tool/settings".into()));
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
