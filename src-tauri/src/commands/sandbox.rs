@@ -38,6 +38,18 @@ pub(crate) enum SandboxEntry {
     Literal(&'static str),
 }
 
+/// The command basename, so callers can pass either the raw name or a resolved
+/// absolute path. Seatbelt spawns receive the resolved path (see
+/// acp/agent_thread.rs) — matching on the full path would miss every per-agent
+/// rule and silently strip Bucket C, denying ~/.codex, ~/.copilot, etc.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn agent_command_name(agent_binary: &str) -> &str {
+    Path::new(agent_binary)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(agent_binary)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn agent_config_entries(agent_binary: &str) -> Vec<SandboxEntry> {
     // Always include Notesage's own config dir — the app itself writes
@@ -45,16 +57,7 @@ pub(crate) fn agent_config_entries(agent_binary: &str) -> Vec<SandboxEntry> {
     // may need to reach those regardless of provider.
     let mut entries = vec![SandboxEntry::Subpath(".notesage")];
 
-    // Extract the command basename so callers can pass either the raw name
-    // or a resolved absolute path. Seatbelt spawns receive the resolved path
-    // (see acp.rs:run_agent_thread) — matching on the full path would miss
-    // every arm and silently strip Bucket C, denying ~/.codex, ~/.copilot, etc.
-    let cmd = Path::new(agent_binary)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(agent_binary);
-
-    match cmd {
+    match agent_command_name(agent_binary) {
         // Anthropic Claude Code via claude-agent-acp. The agent also reads a
         // sibling FILE ~/.claude.json (project state, ~41KB) at session/new
         // time; missing the file causes its internal `query()` subprocess to
@@ -246,6 +249,138 @@ pub(crate) fn tooling_read_allow(home: &str) -> String {
     format!("(allow file-read*\n{})", lines.join("\n"))
 }
 
+/// System services every sandboxed process may look up.
+///
+/// The list was measured, not guessed: each installed agent (Claude Code,
+/// Codex, Copilot, Gemini, Goose, the pi bridge) and the tools they commonly
+/// run (git, curl, node, python, a shell) were started with every lookup
+/// logged, and what they do without is left out. Anything not listed is
+/// refused by `(deny default)`. Left out on purpose:
+///
+/// - `com.apple.dnssd.service` and mDNSResponder's socket: name lookups. See
+///   [`network_open_rules`] for the mode that has them.
+/// - `com.apple.coreservices.launchservicesd`, `com.apple.lsd.*` and
+///   `com.apple.CoreServices.coreservicesd`: starting apps, which then run
+///   outside the sandbox.
+/// - `com.apple.pasteboard.*`: the user's clipboard.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BASE_MACH_SERVICES: &[&str] = &[
+    // libc: change notifications (time zone, user database).
+    "com.apple.system.notification_center",
+    // libc: user name, home directory and group membership.
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    // System log.
+    "com.apple.logd",
+    // Reading preferences. The service refuses a sandboxed caller's writes.
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+    // Reading the network configuration (proxy and resolver settings). These
+    // two hand out settings; neither looks a name up.
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.SystemConfiguration.DNSConfiguration",
+    // Node's recursive `fs.watch`.
+    "com.apple.FSEvents",
+];
+
+/// The keychain service. Reaching it does not open a keychain: that also takes
+/// read access to the keychain FILE, which only the agents that sign in from
+/// it get (see [`agent_config_entries`]).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const KEYCHAIN_MACH_SERVICE: &str = "com.apple.SecurityServer";
+
+/// The certificate check of Security.framework.
+///
+/// It runs outside the sandbox with network access of its own, which the
+/// domain list does not cover. Under the kernel network rule it is therefore
+/// given only to agents that cannot make a TLS connection without it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TRUST_MACH_SERVICE: &str = "com.apple.trustd.agent";
+
+/// Refused like everything else that is not listed, but without a log entry:
+/// Node looks the first three up in every start (setting the process title),
+/// and each would show up as a sandbox violation in the agent's activity.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const QUIETLY_DENIED_MACH_SERVICES: &[&str] = &[
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.lsd.modifydb",
+    "com.apple.diagnosticd",
+    "com.apple.analyticsd",
+];
+
+/// Whether the agent uses the keychain service: Claude Code and Copilot sign
+/// in from the login keychain, Codex reads the trusted root certificates
+/// through it and cannot make a TLS connection otherwise.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn agent_uses_keychain_service(agent_binary: &str) -> bool {
+    matches!(
+        agent_command_name(agent_binary),
+        "claude-agent-acp" | "copilot" | "copilot-language-server" | "codex-acp"
+    )
+}
+
+/// Whether the agent brings its own certificate check, so that it works
+/// without [`TRUST_MACH_SERVICE`]: the agents that run on Node or Bun do.
+/// Codex and Goose do not (measured: every TLS handshake fails), and a binary
+/// this table does not know gets the benefit of the doubt.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn agent_checks_certificates_itself(agent_binary: &str) -> bool {
+    matches!(
+        agent_command_name(agent_binary),
+        "claude-agent-acp"
+            | "copilot"
+            | "copilot-language-server"
+            | "gemini"
+            | "pi"
+            | "notesage-acp-pi"
+    )
+}
+
+/// The Seatbelt rules for looking up system services: a list of names, never
+/// a bare `(allow mach-lookup)`.
+///
+/// `network_open` is true when the profile leaves the network open. Name
+/// lookups and the certificate service are then no wider than the network
+/// itself.
+///
+/// Not `cfg(macos)`-gated so its text can be unit-tested on any host.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mach_lookup_rules(agent_binary: &str, network_open: bool) -> String {
+    let mut services = BASE_MACH_SERVICES.to_vec();
+    if agent_uses_keychain_service(agent_binary) {
+        services.push(KEYCHAIN_MACH_SERVICE);
+    }
+    if network_open || !agent_checks_certificates_itself(agent_binary) {
+        services.push(TRUST_MACH_SERVICE);
+    }
+    if network_open {
+        services.push("com.apple.dnssd.service");
+    }
+    let names = |list: &[&str]| -> String {
+        list.iter()
+            .map(|name| format!("  (global-name \"{}\")", name))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "(allow mach-lookup\n{})\n(deny mach-lookup (with no-log)\n{})",
+        names(&services),
+        names(QUIETLY_DENIED_MACH_SERVICES)
+    )
+}
+
+/// The network rules of a profile that does not enforce the network rule in
+/// the kernel: every address is reachable, but of the system's own sockets in
+/// `/var/run` only the resolver's. The others belong to services that act
+/// outside the sandbox, such as the ssh-agent, whose keys `~/.ssh` is closed
+/// to protect.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn network_open_rules() -> &'static str {
+    r#"(allow network*)
+(deny network-outbound (remote unix-socket (subpath "/private/var/run")))
+(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))"#
+}
+
 /// Generate a macOS Seatbelt (.sb) sandbox profile for an agent process.
 ///
 /// The profile is written to a temp file tied to the agent's instance ID.
@@ -259,8 +394,10 @@ pub(crate) fn tooling_read_allow(home: &str) -> String {
 /// - Denies writing to code the unsandboxed app later runs
 ///   (see [`EXEC_PROTECTED_SUBPATHS`])
 /// - Network: when `kernel_network_deny` is true and a proxy is configured,
-///   (deny default) blocks all network and only the proxy port is allowed.
-///   When false, (allow network*) permits all network (proxy env vars are the only enforcement).
+///   (deny default) blocks all network and only the proxy port is allowed;
+///   the resolver is out of reach too, so names are looked up by the proxy.
+///   When false, all network is open (proxy env vars are the only enforcement).
+/// - System services: only the named ones (see [`mach_lookup_rules`])
 /// - Allows process execution (agents spawn git, grep, etc.)
 ///
 /// `agent_binary` is the raw command name (e.g. `"claude-agent-acp"`,
@@ -396,10 +533,12 @@ pub fn generate_seatbelt_profile(
     //   (deny default) at the top already blocks all network. We add targeted allows
     //   for the proxy port only. This is the Anthropic sandbox-runtime pattern —
     //   NO explicit (deny network*) rule, which would create precedence conflicts.
-    //   DNS is intentionally blocked; resolution happens through the proxy.
+    //   That includes both ways to the resolver, its socket in /var/run and its
+    //   Mach service (see `mach_lookup_rules`): the proxy looks names up.
     //
     // When kernel_network_deny is false or no proxy configured:
-    //   (allow network*) permits all network. Proxy env vars are the only enforcement.
+    //   `network_open_rules` permits all network. Proxy env vars are the only enforcement.
+    let network_open = !kernel_network_deny || network_config.is_none();
     let network_block = if kernel_network_deny {
         if let Some(nc) = network_config {
             // Extra direct-localhost allows (e.g. the bundled llama-server port
@@ -414,7 +553,8 @@ pub fn generate_seatbelt_profile(
             format!(
                 r#";; Network: kernel-enforced deny (deny default blocks all network)
 ;; Only the proxy port (+ any explicit extra localhost ports) is reachable.
-;; DNS is blocked — resolution happens through the proxy outside the sandbox.
+;; No rule here or below reaches the resolver (its socket in /var/run, its Mach
+;; service), so names are looked up by the proxy, outside the sandbox.
 
 ;; Allow connecting to the proxy port
 (allow network-outbound (remote ip "localhost:{port}")){extra_port_allows}
@@ -424,15 +564,11 @@ pub fn generate_seatbelt_profile(
 (allow network-bind (local ip "*:*"))
 (allow network-inbound (local ip "*:*"))
 
-;; Unix domain sockets for system IPC (mDNSResponder, etc.)
+;; Unix domain sockets for the agent's own IPC. None of the system's sockets in
+;; /var/run is allowed: the only one an agent was seen to use is the resolver's.
 (allow system-socket (socket-domain AF_UNIX))
-(allow network-outbound (remote unix-socket (subpath "/var/run")))
-(allow network-outbound (remote unix-socket (subpath "/private/var/run")))
 (allow network-bind (local unix-socket (subpath "/tmp")))
 (allow network-bind (local unix-socket (subpath "/private/tmp")))
-
-;; Go TLS cert verification (needed by Go-based agents like Codex)
-(allow mach-lookup (global-name "com.apple.trustd.agent"))
 
 ;; Kernel event socket (safe, non-network)
 (allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))"#,
@@ -441,10 +577,13 @@ pub fn generate_seatbelt_profile(
         } else {
             // kernel_network_deny is true but no proxy configured — fall back to allow-all
             // (can't enforce deny without a proxy to route through)
-            ";; Network: no proxy configured, allowing all network\n(allow network*)".to_string()
+            format!(";; Network: no proxy configured, allowing all network\n{}", network_open_rules())
         }
     } else {
-        ";; Network: legacy mode (proxy env vars provide domain filtering)\n(allow network*)".to_string()
+        format!(
+            ";; Network: legacy mode (proxy env vars provide domain filtering)\n{}",
+            network_open_rules()
+        )
     };
 
     let profile = format!(
@@ -574,9 +713,12 @@ pub fn generate_seatbelt_profile(
 
 ;; Allow standard IPC and system info
 (allow sysctl-read)
-(allow mach-lookup)
 (allow signal)
 (allow ipc-posix-shm*)
+
+;; System services, by name. Everything else is refused, among it what starts
+;; apps outside the sandbox.
+{mach_lookup_rules}
 "#,
         writable_block = writable_block,
         writable_read_allow = writable_read_allow,
@@ -588,6 +730,7 @@ pub fn generate_seatbelt_profile(
         tooling_read_allow = tooling_read_allow(&home_str),
         home = home_str,
         network_block = network_block,
+        mach_lookup_rules = mach_lookup_rules(agent_binary, network_open),
     );
 
     std::fs::write(&profile_path, &profile)
@@ -759,6 +902,104 @@ mod tests {
             let dir = crate::commands::speakers::profiles::default_profiles_dir();
             let home = dirs::home_dir().unwrap();
             assert_eq!(dir, home.join(PRIVATE_DATA_SUBPATHS[0]));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // System services (host-independent: checks the rule text only)
+    // -------------------------------------------------------------------------
+
+    const EVERY_AGENT: &[&str] = &[
+        "claude-agent-acp",
+        "codex-acp",
+        "copilot",
+        "copilot-language-server",
+        "gemini",
+        "goose",
+        "notesage-acp-pi",
+        "skill-script",
+        "/opt/tools/some-custom-agent",
+    ];
+
+    /// The `(allow mach-lookup …)` half of the rules, up to the silent deny.
+    fn allowed_services(agent: &str, network_open: bool) -> String {
+        let rules = mach_lookup_rules(agent, network_open);
+        let (allow, deny) = rules
+            .split_once("(deny mach-lookup (with no-log)")
+            .expect("an allow block followed by a deny block");
+        assert!(!deny.contains("(allow"), "nothing is allowed after the deny:\n{}", rules);
+        allow.to_string()
+    }
+
+    #[test]
+    fn mach_lookup_is_a_list_of_names_for_every_agent() {
+        for agent in EVERY_AGENT {
+            for open in [true, false] {
+                let allow = allowed_services(agent, open);
+                assert!(
+                    allow.starts_with("(allow mach-lookup\n  (global-name \"com.apple."),
+                    "{} got a lookup rule without names:\n{}",
+                    agent, allow
+                );
+                assert_eq!(allow.matches("(allow").count(), 1);
+                for service in BASE_MACH_SERVICES {
+                    assert!(allow.contains(&format!("\"{}\"", service)), "{} lost {}", agent, service);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mach_lookup_never_reaches_what_starts_apps_or_reads_the_clipboard() {
+        for agent in EVERY_AGENT {
+            for open in [true, false] {
+                let allow = allowed_services(agent, open);
+                for refused in [
+                    "launchservicesd",
+                    "com.apple.lsd",
+                    "coreservicesd",
+                    "appleevents",
+                    "pasteboard",
+                    // Looks names up for whoever asks.
+                    "SCNetworkReachability",
+                ] {
+                    assert!(!allow.contains(refused), "{} may look up {}:\n{}", agent, refused, allow);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn name_lookup_service_only_comes_with_an_open_network() {
+        for agent in EVERY_AGENT {
+            assert!(allowed_services(agent, true).contains("com.apple.dnssd.service"));
+            assert!(!allowed_services(agent, false).contains("dnssd"), "{}", agent);
+        }
+    }
+
+    #[test]
+    fn certificate_service_under_the_network_rule_is_limited_to_agents_that_need_it() {
+        for agent in ["claude-agent-acp", "copilot", "copilot-language-server", "gemini", "notesage-acp-pi"] {
+            assert!(!allowed_services(agent, false).contains("trustd"), "{}", agent);
+        }
+        // Without it every TLS handshake of these two fails; an unknown agent
+        // may be built the same way.
+        for agent in ["codex-acp", "goose", "/opt/tools/some-custom-agent"] {
+            assert!(allowed_services(agent, false).contains(TRUST_MACH_SERVICE), "{}", agent);
+        }
+        for agent in EVERY_AGENT {
+            assert!(allowed_services(agent, true).contains(TRUST_MACH_SERVICE), "{}", agent);
+        }
+    }
+
+    #[test]
+    fn keychain_service_is_limited_to_agents_that_use_it() {
+        // A resolved absolute path must match as the bare name does.
+        for agent in ["claude-agent-acp", "/opt/homebrew/bin/copilot", "/Users/t/.notesage/agents/bin/codex-acp"] {
+            assert!(allowed_services(agent, false).contains(KEYCHAIN_MACH_SERVICE), "{}", agent);
+        }
+        for agent in ["gemini", "goose", "notesage-acp-pi", "skill-script", "/opt/tools/some-custom-agent"] {
+            assert!(!allowed_services(agent, true).contains(KEYCHAIN_MACH_SERVICE), "{}", agent);
         }
     }
 
@@ -1266,6 +1507,38 @@ mod tests {
                 !content.contains("(allow network*)"),
                 "Profile must NOT contain allow-all network when kernel deny is true with proxy"
             );
+        }
+
+        #[test]
+        fn network_rule_profile_has_no_way_to_the_resolver() {
+            let id = "test-no-resolver";
+            let nc = make_network_config(8080);
+            let path = generate_seatbelt_profile(id, "claude-agent-acp", &[], Some(&nc), true)
+                .expect("should generate profile");
+            let content = std::fs::read_to_string(&path).unwrap();
+            cleanup_profile(id);
+
+            for line in content.lines().filter(|l| !l.trim_start().starts_with(";;")) {
+                assert!(!line.contains("/var/run"), "a system socket is reachable: {}", line);
+                assert!(!line.contains("dnssd"), "the resolver's service is reachable: {}", line);
+            }
+            assert!(!content.contains("(allow mach-lookup)"), "every service is reachable");
+        }
+
+        #[test]
+        fn open_network_profile_reaches_only_the_resolver_socket_in_var_run() {
+            let content = profile_contents("test-var-run", "claude-agent-acp");
+            let sockets: Vec<&str> = content.lines().filter(|l| l.contains("unix-socket")).collect();
+            assert_eq!(
+                sockets,
+                [
+                    r#"(deny network-outbound (remote unix-socket (subpath "/private/var/run")))"#,
+                    r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))"#,
+                ]
+            );
+            // The last matching rule wins, so the deny must follow the allow-all.
+            assert!(content.find("(allow network*)").unwrap() < content.find(sockets[0]).unwrap());
+            assert!(!content.contains("(allow mach-lookup)"), "every service is reachable");
         }
 
         #[test]

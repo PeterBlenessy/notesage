@@ -516,7 +516,7 @@ Most isolation work is covered by PRD `2026-04-18-project-data-isolation.md` and
 **Network Sandboxing:**
 
 - **Two layers of enforcement:**
-  - **Kernel-level (Seatbelt):** `(deny default)` blocks all network; only the proxy port on localhost is allowed. Agents physically cannot bypass the proxy. Enabled via `kernelNetworkDeny` toggle per connection (default: on for new connections).
+  - **Kernel-level (Seatbelt):** `(deny default)` blocks all network; only the proxy port on localhost is allowed, and the system resolver is out of reach. System services are allowed by name (`mach_lookup_rules` in `sandbox.rs`); the certificate service has network access of its own, so only agents that need it get it (see `docs/features/ai-providers.md`). Enabled via `kernelNetworkDeny` toggle per connection (default: on for new connections).
   - **Proxy-level:** HTTP proxy on localhost (`network_proxy.rs`) filters by domain, prompts for unknown domains. This is the domain-aware filtering layer.
 - Per-agent domain allowlists: built-in defaults per provider + user-configurable additions
 - Domain approval cards in chat UI: allow once / allow for session / allow always / deny

@@ -51,7 +51,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tauri_app_lib::{sandbox, sandbox_monitor};
+use tauri_app_lib::{network_proxy::NetworkSandboxConfig, sandbox, sandbox_monitor};
 
 // ---------------------------------------------------------------------------
 // TestAgent: a scoped Seatbelt profile with cleanup on drop
@@ -95,14 +95,37 @@ pub fn spawn_test_acp_agent_with_sandbox_for(
     agent_binary: &str,
     writable_paths: &[&str],
 ) -> TestAgent {
+    spawn_test_agent(agent_binary, writable_paths, None)
+}
+
+/// Variant with the kernel network rule on. `proxy_port` stands for the
+/// per-agent proxy; nothing has to listen there for a denial test.
+pub fn spawn_test_acp_agent_with_network_rule(
+    agent_binary: &str,
+    writable_paths: &[&str],
+    proxy_port: u16,
+) -> TestAgent {
+    let config = NetworkSandboxConfig {
+        proxy_addr: format!("127.0.0.1:{proxy_port}"),
+        proxy_port,
+        extra_localhost_ports: Vec::new(),
+    };
+    spawn_test_agent(agent_binary, writable_paths, Some(&config))
+}
+
+fn spawn_test_agent(
+    agent_binary: &str,
+    writable_paths: &[&str],
+    network: Option<&NetworkSandboxConfig>,
+) -> TestAgent {
     let instance_id = format!("notesage-test-{}", uuid::Uuid::new_v4());
     let writable: Vec<String> = writable_paths.iter().map(|p| (*p).to_string()).collect();
     let profile_path = sandbox::generate_seatbelt_profile(
         &instance_id,
         agent_binary,
         &writable,
-        None,
-        false,
+        network,
+        network.is_some(),
     )
     .expect("failed to generate Seatbelt profile");
     let spawned_at = SystemTime::now()
@@ -523,6 +546,66 @@ fn leak_6d_sibling_path_at_neutral_home_location_is_denied() {
             result.stdout,
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1095 — system services and sockets are named, not open
+// ---------------------------------------------------------------------------
+
+/// Connects to a unix socket and prints `connected` or the error. A denied
+/// connect is EPERM; a socket that does not exist on this machine is ENOENT.
+const CONNECT_UNIX: &str = r#"/usr/bin/perl -MSocket -e 'for $t (SOCK_STREAM, SOCK_DGRAM) { socket(S, PF_UNIX, $t, 0); if (connect(S, sockaddr_un($ARGV[0]))) { print "connected"; exit } $e = $! } print $e'"#;
+
+#[test]
+#[ignore = "requires macOS Seatbelt; run with `cargo test -- --ignored sandbox`"]
+fn issue_1095_network_rule_closes_the_resolver() {
+    let scratch = ScratchRoot::new();
+    let project = scratch.subdir("project");
+    // Port 9 (discard): nothing listens there.
+    let agent =
+        spawn_test_acp_agent_with_network_rule("claude-agent-acp", &[&project.to_string_lossy()], 9);
+
+    let result = run_bash(&agent, &format!("{CONNECT_UNIX} /private/var/run/mDNSResponder"))
+        .expect("bash should spawn");
+    assert_eq!(result.stdout, "Operation not permitted", "stderr={}", result.stderr);
+
+    // The library call every program uses. `localhost` comes from /etc/hosts
+    // and needs no resolver, so it shows the call itself still works.
+    let lookup = |name: &str| {
+        let script = format!(
+            r#"/usr/bin/perl -MSocket -e 'print inet_aton("{name}") ? "resolved" : "refused"'"#
+        );
+        run_bash(&agent, &script).expect("bash should spawn").stdout
+    };
+    assert_eq!(lookup("localhost"), "resolved");
+    assert_eq!(lookup("example.com"), "refused");
+}
+
+#[test]
+#[ignore = "requires macOS Seatbelt; run with `cargo test -- --ignored sandbox`"]
+fn issue_1095_open_network_reaches_only_the_resolver_socket() {
+    let scratch = ScratchRoot::new();
+    let project = scratch.subdir("project");
+    let agent = spawn_test_acp_agent_with_sandbox(&[&project.to_string_lossy()]);
+
+    let connect = |socket: &str| {
+        run_bash(&agent, &format!("{CONNECT_UNIX} {socket}"))
+            .expect("bash should spawn")
+            .stdout
+    };
+    assert_eq!(connect("/private/var/run/mDNSResponder"), "connected");
+    assert_eq!(connect("/private/var/run/syslog"), "Operation not permitted");
+}
+
+#[test]
+#[ignore = "requires macOS Seatbelt; run with `cargo test -- --ignored sandbox`"]
+fn issue_1095_clipboard_service_is_refused() {
+    let scratch = ScratchRoot::new();
+    let project = scratch.subdir("project");
+    let agent = spawn_test_acp_agent_with_sandbox(&[&project.to_string_lossy()]);
+
+    let result = run_bash(&agent, "/usr/bin/pbpaste > /dev/null").expect("bash should spawn");
+    assert!(!result.is_success(), "a sandboxed agent can read the clipboard");
 }
 
 // ---------------------------------------------------------------------------
