@@ -598,6 +598,30 @@ fn auth_method_to_info(m: &AuthMethod) -> AuthMethodInfo {
 // Agent thread: owns the (now Send) ConnectionTo<Agent>
 // ---------------------------------------------------------------------------
 
+/// The program and arguments that start the agent. `sandbox` is `None` when the
+/// user has turned the sandbox off for the connection, else what
+/// `sandboxed_command` returned.
+///
+/// A sandbox that is on but cannot be created is an error: the agent is never
+/// started without the protection the user asked for.
+pub(super) fn agent_command(
+    agent_binary: &str,
+    agent_args: &[String],
+    sandbox: Option<Result<(String, Vec<String>), String>>,
+) -> Result<(String, Vec<String>), String> {
+    let Some(sandbox) = sandbox else {
+        return Ok((agent_binary.to_string(), agent_args.to_vec()));
+    };
+    let (program, mut args) = sandbox.map_err(|e| {
+        super::not_started(&format!(
+            "the sandbox is on for this connection and could not be created ({e})"
+        ))
+    })?;
+    args.push(agent_binary.to_string());
+    args.extend_from_slice(agent_args);
+    Ok((program, args))
+}
+
 /// Runs on a dedicated OS thread with a single-threaded tokio runtime.
 ///
 /// As of agent-client-protocol 0.12 the connection handle (`ConnectionTo<Agent>`)
@@ -671,29 +695,22 @@ pub(crate) fn run_agent_thread(
 
         // Spawn agent process — optionally wrapped in OS-level sandbox
         // Inject login shell PATH so the agent (and child processes) can find tools
-        let mut spawn_cmd = if sandbox_enabled {
-            match crate::commands::sandbox::sandboxed_command(&sandbox_instance_id, &agent_binary, &sandbox_writable_paths, network_config.as_ref(), kernel_network_deny) {
-                Ok((program, prefix_args)) => {
-                    log::info!(target: "notesage::acp", "Spawning {} in sandbox ({})", agent_binary, program);
-                    let mut cmd = tokio::process::Command::new(&program);
-                    cmd.args(&prefix_args);
-                    cmd.arg(&agent_binary);
-                    cmd.args(&agent_args);
-                    cmd
-                }
-                Err(e) => {
-                    log::warn!(target: "notesage::acp", "Sandbox unavailable, spawning unsandboxed: {}", e);
-                    let mut cmd = tokio::process::Command::new(&agent_binary);
-                    cmd.args(&agent_args);
-                    cmd
-                }
+        let sandbox = sandbox_enabled.then(|| {
+            crate::commands::sandbox::sandboxed_command(&sandbox_instance_id, &agent_binary, &sandbox_writable_paths, network_config.as_ref(), kernel_network_deny)
+        });
+        let (program, program_args) = match agent_command(&agent_binary, &agent_args, sandbox) {
+            Ok(command) => command,
+            Err(e) => {
+                log::error!(target: "notesage::acp", "{} ({})", e, agent_binary);
+                let _ = init_tx.send(Err(e));
+                // Leaves this block, not the thread: the cleanup below it runs.
+                return;
             }
-        } else {
-            let mut cmd = tokio::process::Command::new(&agent_binary);
-            cmd.args(&agent_args);
-            cmd
         };
+        log::info!(target: "notesage::acp", "Spawning {} (sandbox: {})", agent_binary, sandbox_enabled);
+        let mut spawn_cmd = tokio::process::Command::new(&program);
         spawn_cmd
+            .args(&program_args)
             .current_dir(&working_directory)
             .envs(&env_vars)
             // Prevent "nested session" detection when Notesage is launched from Claude Code
@@ -1051,9 +1068,4 @@ pub(crate) fn run_agent_thread(
         &proxy_instance_id,
         captured_pid.load(std::sync::atomic::Ordering::Relaxed),
     );
-
-    // Clean up sandbox profile temp file
-    if sandbox_enabled {
-        crate::commands::sandbox::cleanup_profile(&proxy_instance_id);
-    }
 }

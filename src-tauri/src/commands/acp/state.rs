@@ -108,7 +108,7 @@ impl AcpState {
 /// behind whatever request the agent is not answering — and before
 /// `initialize` completes there is no loop to read it at all. Killing the
 /// child closes its stdout, which fails the request in flight and lets the
-/// thread run its cleanup (network proxy, PID file, sandbox profile).
+/// thread run its cleanup (network proxy, PID file).
 pub(crate) fn sigkill_agent_child(child_pid: &std::sync::atomic::AtomicU32) -> Option<u32> {
     let pid = child_pid.load(std::sync::atomic::Ordering::Relaxed);
     if pid == 0 {

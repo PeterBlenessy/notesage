@@ -209,7 +209,7 @@ Multi-layer defense: the Seatbelt profile denies reads and writes by default in 
 
 **Filesystem policy (write):**
 
-- Writable subpaths = command bar's selected projects (respawn on change) — plus `/tmp`, `/private/tmp`, `/private/var/folders`, `~/.config`, agent's own config dir, and a short list of device nodes (`/dev/null`, `/dev/tty`, etc.)
+- Writable subpaths = command bar's selected projects (respawn on change) — plus `/tmp`, `/private/tmp`, `/private/var/folders`, agent's own config dir, and a short list of device nodes (`/dev/null`, `/dev/tty`, etc.)
 - Keychain literal is read-only — filtered out of the write-allow list
 
 **Writable scope:** `getChatSandboxScope(conv, connection, crossProjectMode)` computes the set. Default mode returns `conv.projectPaths ∪ connection.extraWritablePaths`. Cross-project mode (opt-in) unions all workspace folders. `sandboxScopeKey` in `acp-agent-state.ts` triggers a respawn when the scope changes.
@@ -222,9 +222,13 @@ Two-layer network filtering for agent subprocesses: kernel-level enforcement via
 
 **Architecture:**
 
-- **Layer 1 — Kernel enforcement (Seatbelt):** The sandbox profile uses `(deny default)` which blocks all network. Only `(allow network-outbound (remote ip "localhost:<proxy_port>"))` is permitted. Agents physically cannot bypass the proxy, even if they ignore `HTTP_PROXY` env vars. Uses `"*:*"` for bind/inbound (IPv6 dual-stack compatibility). DNS is intentionally blocked — resolution happens through the proxy.
+- **Layer 1 — Kernel enforcement (Seatbelt):** The sandbox profile uses `(deny default)` which blocks all network. Only `(allow network-outbound (remote ip "localhost:<proxy_port>"))` is permitted. Agents physically cannot bypass the proxy, even if they ignore `HTTP_PROXY` env vars. Uses `"*:*"` for bind/inbound (IPv6 dual-stack compatibility). Neither way to the system resolver is allowed (its socket in `/var/run`, its Mach service), so names are looked up by the proxy, outside the sandbox.
+- **System services (`mach_lookup_rules` in `sandbox.rs`):** a list of named Mach services, measured per agent — never a bare `(allow mach-lookup)`. Launch services and the clipboard are not on it. The keychain service goes to Claude Code, Copilot and Codex only. With the network rule on, the certificate service (`com.apple.trustd.agent`) goes only to agents that cannot make a TLS connection without it: Codex, Goose, and custom binaries, which nobody has measured. It runs outside the sandbox with network access of its own, which the domain list does not cover. In the other agents, a command-line tool that relies on the service (programs written in Go, such as `gh`) cannot verify certificates while the network rule is on.
+- **System sockets:** of the sockets in `/var/run`, a profile with an open network reaches the resolver's only, and a profile with the network rule on reaches none.
+- Adding an agent: start it with `(allow mach-lookup (with report))` in its profile and read the lookups from `log stream --predicate 'eventMessage CONTAINS "Sandbox:"'`.
 - **Layer 2 — Proxy enforcement:** Rust HTTP proxy server (`network_proxy.rs`) binds to a random localhost port. Agent subprocesses have `HTTP_PROXY`/`HTTPS_PROXY` env vars set. All outbound requests are checked against the connection's domain allowlist. Unknown domains trigger a `domain-approval-request` Tauri event.
-- Sandbox profiles are ephemeral temp files (`$TMPDIR/notesage-sandbox-<instanceId>.sb`), cleaned up on agent exit
+- Sandbox profiles are passed to `/usr/bin/sandbox-exec` as an argument (`-p`); nothing is written to disk
+- A protection that is on but unavailable stops the start: when the sandbox cannot be created, or the network rule is on and its proxy cannot be started, the agent is not started and the chat shows why (`agent_command` and `require_proxy` in `commands/acp/`; the frontend passes messages that open with "Agent not started: " through as they are). A connection with the protection turned off is not affected. On Linux this means that an agent with the sandbox on needs bubblewrap (`bwrap`).
 
 **Domain allowlists:**
 

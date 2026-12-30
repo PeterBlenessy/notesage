@@ -288,10 +288,10 @@ pub(crate) struct LoadedConfig {
 fn entry_to_config(name: String, entry: McpConfigEntry, source: &McpConfigSource) -> McpServerConfig {
     // All discovered MCP servers default to disabled for security,
     // regardless of source. A sandboxed agent can write its own entry
-    // into ~/.notesage/mcp.json (the one $HOME dir it is always allowed
-    // to write), and MCP servers are spawned UNSANDBOXED — so an
-    // enabled-by-default global/external entry would be a kernel-sandbox
-    // escape. Requiring an explicit user toggle (persisted as an
+    // into <project>/.notesage/mcp.json (the global file is closed to it,
+    // see EXEC_PROTECTED_SUBPATHS in sandbox.rs), and MCP servers are
+    // spawned UNSANDBOXED — so an enabled-by-default entry would be a
+    // kernel-sandbox escape. Requiring an explicit user toggle (persisted as an
     // enabledOverride in mcp-store) before the first spawn closes that
     // path. The frontend merge in mcp-store applies the user's override
     // on top of this default, so previously user-enabled servers are

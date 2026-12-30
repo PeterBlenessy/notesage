@@ -39,13 +39,23 @@ pub struct DiffHunk {
 }
 
 /// Config overrides passed to every git invocation, ahead of the subcommand.
+/// `-c` on the command line outranks every config file.
 ///
 /// `core.fsmonitor` names a program git runs on `status`, `diff`, `add`, … The
 /// app runs `git status` by itself on every folder it opens, unsandboxed, so a
 /// config file an agent can write (the repo's, or `~/.config/git/config`)
-/// would otherwise be a way to run code outside the sandbox. `-c` on the
-/// command line outranks every config file.
-const GIT_SAFE_CONFIG: [&str; 2] = ["-c", "core.fsmonitor=false"];
+/// would otherwise be a way to run code outside the sandbox.
+///
+/// `safe.bareRepository=explicit`: an agent cannot write inside a `.git`, but
+/// git also takes a folder for a repository when it merely looks like a bare
+/// one, and then reads that folder's own `config`, filter programs included.
+/// The app only works with ordinary repositories and worktrees.
+const GIT_SAFE_CONFIG: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "safe.bareRepository=explicit",
+];
 
 /// `git diff` flags that stop it running configured programs: external diff
 /// drivers (`diff.external`, `diff.<driver>.command`) and textconv filters.
@@ -970,7 +980,10 @@ diff --git a/file.txt b/file.txt
 
     #[test]
     fn safe_config_disables_fsmonitor() {
-        assert_eq!(GIT_SAFE_CONFIG, ["-c", "core.fsmonitor=false"]);
+        assert_eq!(
+            GIT_SAFE_CONFIG,
+            ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"]
+        );
     }
 
     #[test]
@@ -1066,6 +1079,46 @@ diff --git a/file.txt b/file.txt
             !marker.exists(),
             "git ran the fsmonitor program from the repo config"
         );
+    }
+
+    /// Git also takes a folder for a repository when it looks like a bare one
+    /// (HEAD, objects, refs, config), and that folder's config is then as good
+    /// as a `.git/config`, but outside every `.git` write protection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_that_looks_like_a_bare_repo_is_not_used_as_one() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = tempfile::tempdir().unwrap();
+        let marker = scripts.path().join("filter-ran");
+        let filter = marker_script(scripts.path(), "filter.sh", &marker);
+        let git = |args: &[&str]| {
+            let out = Command::new("git").current_dir(dir.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "--bare", "."]);
+        let here = dir.path().to_string_lossy().to_string();
+        git(&["config", "core.bare", "false"]);
+        git(&["config", "core.worktree", &here]);
+        std::fs::write(dir.path().join(".gitattributes"), "*.md filter=f\n").unwrap();
+        std::fs::write(dir.path().join("note.md"), "one\n").unwrap();
+        git(&["add", "note.md", ".gitattributes"]);
+        git(&["config", "filter.f.clean", &filter]);
+        // Same size, newer time: git has to run the filter to compare.
+        std::fs::write(dir.path().join("note.md"), "two\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("note.md"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        assert!(!git_is_repo(here.clone()).await.unwrap_or(false));
+        let _ = git_status(here).await;
+        assert!(!marker.exists(), "git ran a filter from a folder posing as a repository");
     }
 
     #[cfg(unix)]

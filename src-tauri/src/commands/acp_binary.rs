@@ -147,6 +147,21 @@ pub fn resolve_agent_binary(agent_id: &str, app: &AppHandle) -> Option<String> {
     None
 }
 
+/// The version of an installed agent.
+///
+/// For an agent the app installed itself (anything under `managed_dir`) this is
+/// the version recorded at install: the check runs unsandboxed whenever the
+/// connections screen opens, and starting a program is more than it needs. An
+/// agent the user installed is asked with `--version`.
+fn agent_version(binary: &Path, managed_dir: &Path, recorded: Option<String>) -> Option<String> {
+    if binary.starts_with(managed_dir) {
+        return recorded;
+    }
+    let output = Command::new(binary).arg("--version").output().ok()?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !version.is_empty()).then_some(version)
+}
+
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
@@ -174,19 +189,11 @@ pub async fn acp_agent_check_availability(
     }
 
     let binary = path.as_deref().unwrap();
-    let version = match Command::new(binary).arg("--version").output() {
-        Ok(output) if output.status.success() => {
-            let v = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .to_string();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        }
-        _ => None,
-    };
+    let version = agent_version(
+        Path::new(binary),
+        &super::agent_manager::agents_base_dir(),
+        super::agent_manager::recorded_version(&agent_id),
+    );
 
     Ok(AgentAvailability {
         installed: true,
@@ -198,6 +205,31 @@ pub async fn acp_agent_check_availability(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_agent_is_not_started_to_learn_its_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("agents");
+        std::fs::create_dir_all(managed.join("bin")).unwrap();
+        // Prints a version and leaves a trace next to itself when it runs.
+        let script = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\ntouch \"$0.ran\"\necho 9.9.9\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let own = managed.join("bin/codex-acp");
+        script(&own);
+        let recorded = Some("0.12.0".to_string());
+        assert_eq!(agent_version(&own, &managed, recorded.clone()), recorded);
+        assert_eq!(agent_version(&own, &managed, None), None);
+        assert!(!managed.join("bin/codex-acp.ran").exists(), "the managed binary was started");
+
+        let system = dir.path().join("codex-acp");
+        script(&system);
+        assert_eq!(agent_version(&system, &managed, recorded), Some("9.9.9".to_string()));
+    }
 
     // -------------------------------------------------------------------------
     // Absolute-path resolution (resolve_absolute_binary)

@@ -218,6 +218,21 @@ export function friendlyAIError(error: unknown, provider?: string, connectionId?
   return prefix + friendly + (hint ? `\n\n${hint}` : '');
 }
 
+/**
+ * Opening words of the backend's error when it does not start an agent because
+ * its sandbox or network proxy is on but unavailable (`not_started` in
+ * src-tauri/src/commands/acp/mod.rs). Starting again gives the same answer, and
+ * the text names the reason, so it is neither retried nor replaced.
+ */
+const AGENT_NOT_STARTED = 'Agent not started: ';
+
+/** The backend's "not started" message inside `error`, or null. */
+function agentNotStartedMessage(error: unknown): string | null {
+  const raw = error instanceof Error ? error.message : String(error);
+  const at = raw.indexOf(AGENT_NOT_STARTED);
+  return at === -1 ? null : raw.slice(at);
+}
+
 /** Error patterns that indicate a dead or broken agent connection (retryable). */
 const ACP_CONNECTION_ERROR_PATTERNS = [
   'query closed',
@@ -233,6 +248,7 @@ const ACP_CONNECTION_ERROR_PATTERNS = [
  * Check if an error is a retryable ACP connection error (dead agent, broken pipe, etc.).
  */
 export function isAcpConnectionError(error: unknown): boolean {
+  if (agentNotStartedMessage(error)) return false;
   const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return ACP_CONNECTION_ERROR_PATTERNS.some((pattern) => msg.includes(pattern));
 }
@@ -242,6 +258,8 @@ export function isAcpConnectionError(error: unknown): boolean {
  * Returns null if the error doesn't match any known ACP pattern (fall through to generic handling).
  */
 export function friendlyAcpError(error: unknown, agentLabel?: string): string {
+  const notStarted = agentNotStartedMessage(error);
+  if (notStarted) return notStarted;
   const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
   const agent = agentLabel || 'the agent';
 

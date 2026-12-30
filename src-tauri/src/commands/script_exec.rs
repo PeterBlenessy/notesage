@@ -270,10 +270,7 @@ pub async fn execute_skill_script(
     let mut child = command
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| {
-            cleanup_skill_profile(&profile_id);
-            format!("Failed to spawn '{}': {}", program, e)
-        })?;
+        .map_err(|e| format!("Failed to spawn '{}': {}", program, e))?;
 
     // Read stdout/stderr via separate tasks, wait for exit with timeout
     let stdout_handle = child.stdout.take();
@@ -296,7 +293,7 @@ pub async fn execute_skill_script(
         }
     });
 
-    let result = match tokio::time::timeout(timeout, child.wait()).await {
+    match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             // The script is done; its readers get a short grace to reach EOF.
             // The timeout above covers only `wait()`, so an unbounded await
@@ -347,10 +344,7 @@ pub async fn execute_skill_script(
                 timed_out: true,
             })
         }
-    };
-
-    cleanup_skill_profile(&profile_id);
-    result
+    }
 }
 
 /// Refuse a directory the sandbox profile cannot name. The path is written
@@ -451,12 +445,6 @@ fn sandbox_invocation(
             (program.to_string(), cmd_args.to_vec())
         }
     }
-}
-
-/// Remove the Seatbelt profile temp file for a skill-script spawn (no-op when
-/// the spawn was unsandboxed or the platform writes no profile file).
-fn cleanup_skill_profile(profile_id: &str) {
-    crate::commands::sandbox::cleanup_profile(profile_id);
 }
 
 /// Resolve the interpreter for a script.

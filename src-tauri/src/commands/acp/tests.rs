@@ -4,6 +4,7 @@
 
 use super::helpers::{build_acp_mcp_servers, extract_model_info};
 use super::state::parse_acp_pid_file;
+use super::{agent_thread, require_proxy};
 use super::types::{AcpMcpServerInput, AuthEnvVar, AuthMethodInfo, SmokeStage, SmokeTestReport};
 use crate::commands::mcp::{McpEnvValue, McpTransport};
 use agent_client_protocol::schema::McpServer;
@@ -935,4 +936,52 @@ mod stop {
         let status = child.wait().expect("the child was killed, so wait returns");
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
+}
+
+// ---------------------------------------------------------------------------
+// A protection that is on but unavailable stops the start
+// ---------------------------------------------------------------------------
+
+/// The opening words the frontend looks for (`AGENT_NOT_STARTED` in
+/// src/lib/ai/errors.ts). Change both together.
+const NOT_STARTED: &str = "Agent not started: ";
+
+#[test]
+fn an_unavailable_sandbox_stops_the_agent_and_says_why() {
+    let err = agent_thread::agent_command(
+        "/opt/tools/agent",
+        &["--acp".to_string()],
+        Some(Err("bubblewrap (bwrap) not found".to_string())),
+    )
+    .expect_err("the agent must not start without its sandbox");
+    assert!(err.starts_with(NOT_STARTED), "{err}");
+    assert!(err.contains("sandbox"), "{err}");
+    assert!(err.contains("bubblewrap (bwrap) not found"), "{err}");
+}
+
+#[test]
+fn a_sandbox_wraps_the_agent_and_a_sandbox_turned_off_does_not() {
+    let args = ["--acp".to_string()];
+    let launcher = ("/usr/bin/sandbox-exec".to_string(), vec!["-p".to_string(), "rules".to_string()]);
+    assert_eq!(
+        agent_thread::agent_command("/opt/tools/agent", &args, Some(Ok(launcher))).unwrap(),
+        (
+            "/usr/bin/sandbox-exec".to_string(),
+            ["-p", "rules", "/opt/tools/agent", "--acp"].map(String::from).to_vec()
+        )
+    );
+    assert_eq!(
+        agent_thread::agent_command("/opt/tools/agent", &args, None).unwrap(),
+        ("/opt/tools/agent".to_string(), args.to_vec())
+    );
+}
+
+#[test]
+fn an_unavailable_proxy_stops_the_agent_and_says_why() {
+    let err = require_proxy::<()>(Err("Failed to bind: address in use".to_string()))
+        .expect_err("the agent must not start without its proxy");
+    assert!(err.starts_with(NOT_STARTED), "{err}");
+    assert!(err.contains("network rule"), "{err}");
+    assert!(err.contains("Failed to bind: address in use"), "{err}");
+    assert_eq!(require_proxy(Ok(7)), Ok(7));
 }
